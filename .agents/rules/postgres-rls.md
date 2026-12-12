@@ -1,9 +1,6 @@
 ---
 trigger: glob
-globs:
-  - "**/*.sql"
-  - "backend/alembic/**/*.py"
-  - "backend/app/db/**/*.py"
+globs: "**/*.sql, backend/alembic/**/*.py, backend/app/db/**/*.py"
 ---
 
 <context>

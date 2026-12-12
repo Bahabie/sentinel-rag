@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "command": "./scripts/antigravity/block_unsafe_sql_and_secrets.sh"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "command": "if [ -d backend ] || [ -d worker ]; then uv run ruff check --fix --quiet . && uv run ruff format --quiet .; fi"
+      }
+    ]
+  }
+}

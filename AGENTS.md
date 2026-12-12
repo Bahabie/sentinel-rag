@@ -11,11 +11,12 @@
 
 ## Validation before finishing
 Run only the checks relevant to modified areas before reporting completion:
-- Python lint & format: `ruff check . && ruff format --check .`
-- Python types: `mypy backend/app worker/app`
-- Unit & RLS integration tests: `pytest backend/tests worker/tests`
-- RLS catalog audit (when DB schema changes): `python .agents/skills/rls-audit/check_rls.py`
-- Cross-tenant canary suite (when retrieval, auth, or caching changes): `pytest evals/canaries/`
+- Alembic migrations (when DB schema changes): `uv run alembic -c backend/alembic.ini upgrade head`
+- Python lint & format: `uv run ruff check . && uv run ruff format --check .`
+- Python types: `uv run mypy backend/app` (include `worker/app` once Phase 2 populates `worker/`)
+- Unit & RLS integration tests: `uv run pytest backend/tests` (include `worker/tests` once populated)
+- RLS catalog audit (when DB schema changes): `uv run python .agents/skills/rls-audit/check_rls.py`
+- Cross-tenant canary suite (when retrieval, auth, or caching changes): `uv run pytest evals/canaries/`
 - Frontend build (when `web/` changes): `pnpm --dir web typecheck && pnpm --dir web build`
 
 ## Repo-specific conventions
@@ -28,7 +29,8 @@ Run only the checks relevant to modified areas before reporting completion:
 ## Important locations
 - `.agents/rules/` — Scoped rules (`postgres-rls.md`, `eval-and-testing.md`, `release-gate.md`)
 - `.agents/skills/` — Reusable procedures (`rls-audit`, `cross-tenant-canary`, `rag-ablation`, `adr-author`, `security-audit`, `optimization-audit`)
-- `backend/app/db/` — Tenant transaction middleware, RLS session helpers, Alembic migrations
+- `backend/app/db/` & `backend/alembic/` — RLS session helpers, composite-key models, Alembic migrations
+- `deploy/postgres/init/` — Bootstrap script provisioning `migration_owner`, least-privilege `app_user`, and isolated `openfga` DB/role
 - `evals/canaries/` — Mandatory 6-test cross-tenant isolation suite (`PROJECT-FALCON` vs `PROJECT-ORION`)
 - `scripts/antigravity/` — Deterministic `PreToolUse` safety hooks
 
@@ -42,6 +44,7 @@ Run only the checks relevant to modified areas before reporting completion:
 - PostgreSQL table owners bypass RLS silently unless `FORCE ROW LEVEL SECURITY` is enabled on the table.
 - Foreign keys and `UNIQUE` constraints bypass RLS; non-composite keys leak record existence across tenants.
 - `SET LOCAL` outside an explicit `BEGIN ... COMMIT` block silently fails under PgBouncer transaction pooling and leaves stale tenant state on pooled connections.
+- `asyncpg` behind PgBouncer `transaction` pooling requires SQLAlchemy `NullPool` and `statement_cache_size=0` (`prepared_statement_cache_size=0`) to avoid cross-backend prepared-statement collisions.
 - Qdrant `is_tenant: true` payload indexes must be created before vector ingestion; adding them later breaks co-located tenant storage.
 - Never deduplicate vectors across different tenants; SHA-256 content deduplication is strictly intra-tenant.
 

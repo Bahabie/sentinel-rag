@@ -1,0 +1,152 @@
+services:
+  postgres:
+    image: postgres:17.4-alpine3.21
+    container_name: sentinel-postgres
+    restart: unless-stopped
+    command:
+      - "postgres"
+      - "-c"
+      - "password_encryption=scram-sha-256"
+      - "-c"
+      - "max_connections=100"
+    environment:
+      POSTGRES_USER: ${POSTGRES_SUPERUSER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-sentinel}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+      MIGRATION_DB_USER: ${MIGRATION_DB_USER:-migration_owner}
+      MIGRATION_DB_PASSWORD: ${MIGRATION_DB_PASSWORD:?MIGRATION_DB_PASSWORD is required}
+      APP_DB_USER: ${APP_DB_USER:-app_user}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}
+      OPENFGA_DB_USER: ${OPENFGA_DB_USER:-openfga_user}
+      OPENFGA_DB_PASSWORD: ${OPENFGA_DB_PASSWORD:?OPENFGA_DB_PASSWORD is required}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./deploy/postgres/init/01-init-roles-and-dbs.sh:/docker-entrypoint-initdb.d/01-init-roles-and-dbs.sh:ro
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p1
+    container_name: sentinel-pgbouncer
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${POSTGRES_DB:-sentinel}
+      DB_USER: ${APP_DB_USER:-app_user}
+      DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}
+      LISTEN_PORT: "6432"
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      DEFAULT_POOL_SIZE: "10"
+      MAX_CLIENT_CONN: "200"
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits,options,search_path
+    ports:
+      - "127.0.0.1:${PGBOUNCER_PORT:-6432}:6432"
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "PGPASSWORD=\"$${DB_PASSWORD}\" psql -h 127.0.0.1 -p 6432 -U \"$${DB_USER}\" -d \"$${DB_NAME}\" -c 'SELECT 1' -tAq | grep -q '^1$$'"
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.3
+    container_name: sentinel-qdrant
+    restart: unless-stopped
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY is required}
+    ports:
+      - "127.0.0.1:${QDRANT_HTTP_PORT:-6333}:6333"
+      - "127.0.0.1:${QDRANT_GRPC_PORT:-6334}:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test:
+        - "CMD"
+        - "bash"
+        - "-c"
+        - "exec 3<>/dev/tcp/127.0.0.1/6333 && printf 'GET /readyz HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\napi-key: %s\\r\\nConnection: close\\r\\n\\r\\n' \"$${QDRANT__SERVICE__API_KEY}\" >&3 && grep -q '200 OK' <&3"
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  redis:
+    image: redis/redis-stack-server:7.4.0-v8
+    container_name: sentinel-redis
+    restart: unless-stopped
+    environment:
+      REDIS_ARGS: "--requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD is required} --appendonly yes"
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "redis-cli -h 127.0.0.1 -p 6379 ping | grep -q '^PONG$$'"
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  openfga-migrate:
+    image: openfga/openfga:v1.8.9
+    container_name: sentinel-openfga-migrate
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["migrate"]
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: "postgres://${OPENFGA_DB_USER:-openfga_user}:${OPENFGA_DB_PASSWORD:?OPENFGA_DB_PASSWORD is required}@postgres:5432/openfga?sslmode=disable"
+
+  openfga:
+    image: openfga/openfga:v1.8.9
+    container_name: sentinel-openfga
+    restart: unless-stopped
+    depends_on:
+      openfga-migrate:
+        condition: service_completed_successfully
+    command: ["run"]
+    environment:
+      OPENFGA_DATASTORE_ENGINE: postgres
+      OPENFGA_DATASTORE_URI: "postgres://${OPENFGA_DB_USER:-openfga_user}:${OPENFGA_DB_PASSWORD:?OPENFGA_DB_PASSWORD is required}@postgres:5432/openfga?sslmode=disable"
+      OPENFGA_DATASTORE_MAX_OPEN_CONNS: "25"
+      OPENFGA_PLAYGROUND_ENABLED: "false"
+      OPENFGA_AUTHN_METHOD: preshared
+      OPENFGA_AUTHN_PRESHARED_KEYS: ${OPENFGA_API_TOKEN:?OPENFGA_API_TOKEN is required}
+    ports:
+      - "127.0.0.1:${OPENFGA_HTTP_PORT:-8080}:8080"
+      - "127.0.0.1:${OPENFGA_GRPC_PORT:-8081}:8081"
+    healthcheck:
+      test:
+        - "CMD"
+        - "/usr/local/bin/grpc_health_probe"
+        - "-addr=127.0.0.1:8081"
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  postgres_data:
+  qdrant_data:
+  redis_data:

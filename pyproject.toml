@@ -2,9 +2,10 @@
 name = "sentinel-rag"
 version = "0.1.0"
 description = "Zero-trust multi-tenant RAG platform monorepo workspace"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.13"
 dependencies = [
     "sentinel-backend",
+    "sentinel-worker",
 ]
 
 [dependency-groups]
@@ -13,6 +14,7 @@ dev = [
     "mypy>=1.14.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
+    "reportlab>=4.2.5",
     "ruff>=0.9.0",
 ]
 
@@ -22,10 +24,12 @@ package = false
 [tool.uv.workspace]
 members = [
     "backend",
+    "worker",
 ]
 
 [tool.uv.sources]
 sentinel-backend = { workspace = true }
+sentinel-worker = { workspace = true }
 
 [tool.ruff]
 target-version = "py312"
@@ -36,6 +40,7 @@ select = ["E", "F", "I", "B", "UP", "S", "ASYNC"]
 
 [tool.ruff.lint.per-file-ignores]
 "backend/tests/**/*.py" = ["S101", "S105", "S106"]
+"worker/tests/**/*.py" = ["S101", "S105", "S106"]
 ".agents/skills/**/*.py" = ["S105", "S106"]
 
 [tool.mypy]
@@ -45,8 +50,20 @@ explicit_package_bases = true
 namespace_packages = true
 plugins = ["pydantic.mypy"]
 
+[[tool.mypy.overrides]]
+module = [
+    "docling.*",
+    "docling_core.*",
+    "reportlab.*",
+]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
-testpaths = ["backend/tests"]
+testpaths = ["backend/tests", "worker/tests"]
+filterwarnings = [
+    "ignore:`force_full_page_ocr` is deprecated:DeprecationWarning",
+    "ignore:This field is deprecated\\. Use `generate_page_images=True`:DeprecationWarning:docling\\..*",
+]

@@ -1,0 +1,108 @@
+"""Typed worker ingestion settings loaded from environment boundaries."""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from worker.app.chunking.types import ChunkingConfig
+from worker.app.parsers.types import (
+    MAX_ALLOWED_DOCUMENT_TIMEOUT_SECONDS,
+    MAX_ALLOWED_FILE_SIZE_BYTES,
+    MAX_ALLOWED_PAGE_COUNT,
+    MAX_ALLOWED_TOTAL_IMAGE_BYTES,
+    ParseOptions,
+)
+
+
+class WorkerSettings(BaseSettings):
+    """Configuration flags controlling parser and chunker behavior."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        env_prefix="WORKER_",
+        extra="ignore",
+        frozen=True,
+    )
+
+    do_ocr: bool = False
+    do_table_structure: bool = True
+    generate_page_images: bool = False
+    images_scale: float = Field(default=2.0, gt=0.0, le=4.0)
+    max_file_size_bytes: int = Field(
+        default=50 * 1024 * 1024,
+        gt=0,
+        le=MAX_ALLOWED_FILE_SIZE_BYTES,
+    )
+    max_page_count: int = Field(default=500, gt=0, le=MAX_ALLOWED_PAGE_COUNT)
+    document_timeout_seconds: float = Field(
+        default=120.0,
+        gt=0.0,
+        le=MAX_ALLOWED_DOCUMENT_TIMEOUT_SECONDS,
+    )
+    max_total_image_bytes: int = Field(
+        default=64 * 1024 * 1024,
+        gt=0,
+        le=MAX_ALLOWED_TOTAL_IMAGE_BYTES,
+    )
+    artifacts_path: Path | None = None
+
+    parent_min_tokens: int = Field(default=512, ge=1)
+    parent_target_tokens: int = Field(default=768, ge=1)
+    parent_max_tokens: int = Field(default=1024, ge=1)
+    child_target_tokens: int = Field(default=192, ge=1)
+    child_max_tokens: int = Field(default=256, ge=1)
+    child_overlap_tokens: int = Field(default=32, ge=0)
+
+    @model_validator(mode="after")
+    def validate_token_hierarchy_bounds(self) -> "WorkerSettings":
+        """Enforce Parent-Child token ordering invariants matching ChunkingConfig."""
+        if not (1 <= self.parent_min_tokens <= self.parent_target_tokens <= self.parent_max_tokens):
+            msg = (
+                "Parent token bounds must satisfy "
+                "1 <= parent_min_tokens <= parent_target_tokens <= parent_max_tokens."
+            )
+            raise ValueError(msg)
+        if not (1 <= self.child_target_tokens <= self.child_max_tokens <= self.parent_max_tokens):
+            msg = (
+                "Child token bounds must satisfy "
+                "1 <= child_target_tokens <= child_max_tokens <= parent_max_tokens."
+            )
+            raise ValueError(msg)
+        if not (0 <= self.child_overlap_tokens < self.child_max_tokens):
+            msg = "child_overlap_tokens must satisfy 0 <= child_overlap_tokens < child_max_tokens."
+            raise ValueError(msg)
+        return self
+
+    def to_parse_options(self) -> ParseOptions:
+        """Project validated settings into immutable ParseOptions."""
+        return ParseOptions(
+            do_ocr=self.do_ocr,
+            do_table_structure=self.do_table_structure,
+            generate_page_images=self.generate_page_images,
+            images_scale=self.images_scale,
+            max_file_size_bytes=self.max_file_size_bytes,
+            max_page_count=self.max_page_count,
+            document_timeout_seconds=self.document_timeout_seconds,
+            max_total_image_bytes=self.max_total_image_bytes,
+            artifacts_path=self.artifacts_path,
+        )
+
+    def to_chunking_config(self) -> ChunkingConfig:
+        """Project validated settings into immutable ChunkingConfig."""
+        return ChunkingConfig(
+            parent_min_tokens=self.parent_min_tokens,
+            parent_target_tokens=self.parent_target_tokens,
+            parent_max_tokens=self.parent_max_tokens,
+            child_target_tokens=self.child_target_tokens,
+            child_max_tokens=self.child_max_tokens,
+            child_overlap_tokens=self.child_overlap_tokens,
+        )
+
+
+@lru_cache(maxsize=1)
+def get_worker_settings() -> WorkerSettings:
+    """Return cached validated WorkerSettings instance."""
+    return WorkerSettings()

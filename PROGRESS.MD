@@ -31,27 +31,45 @@ Remediated all findings from the Phase 1 `security-audit` (3 High, 4 Medium, 1 L
 - **RLS audit gate (High)**: `check_rls.py` audits all non-system relations against an allowlist, flags single-column `UNIQUE` indexes, requires exact canonical predicates (no `OR` widening, no `PUBLIC` policies), enforces per-table grants (read-only `tenants`, append-only `audit_logs`, zero grants on `alembic_version`), checks role timeouts, requires explicit `MIGRATION_DATABASE_URL`, and uses `statement_cache_size=0`.
 - **Regression tests**: 6 new tests (13 total) covering append-only audit logs, read-only tenants, suspended/unprovisioned tenants, mid-request commit/rollback guard, principal/role/sub validation and HMAC key length settings, and documents RBAC/pagination/production OpenAPI.
 
-## Verification Results (2026-12-12, post-audit hardening — fresh volumes via `docker compose down -v`)
-- `docker compose up -d --wait`: All 5 runtime services `healthy`, every port published on `127.0.0.1` only; `sentinel-openfga-migrate` exited `0`.
-- Auth enforcement: Qdrant `/collections` → `401` without/with wrong key, `200` with key; OpenFGA `/stores` → `401` without/with wrong token, `200` with token.
-- `uv run alembic -c backend/alembic.ini upgrade head`: Applied `0001_initial_rls_core` cleanly as `migration_owner`.
-- `uv run python .agents/skills/rls-audit/check_rls.py`: Passed (`exit 0`) across 3 tenant-scoped tables with relation allowlist, grants, unique-index, and canonical-predicate checks.
-- `uv run pytest backend/tests/test_rls_isolation.py -v`: `13 passed` (7 original + 6 security regression) against PgBouncer (`:6432`) as `app_user`.
-- `uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app`: Zero lint, format, or strict type errors (`mypy backend/tests` also clean).
+### Phase 2A — Document Parsing, Visual Grounding, Parent-Child Chunking & Intra-Tenant Deduplication (Completed — 2026-12-13)
+- **Worker `uv` Workspace (`pyproject.toml`, `worker/pyproject.toml`, `worker/app/config.py`)**:
+  - Registered `worker` (`sentinel-worker`) in `[tool.uv.workspace].members = ["backend", "worker"]` constrained to Python 3.12 (`>=3.12,<3.13`) on macOS ARM64 / CPU-friendly wheels (zero NVIDIA CUDA packages).
+  - Extended `ruff`, `mypy --strict`, and `pytest` across both `backend/` and `worker/`.
+- **RLS-Enforced Version & Chunk Schema (`backend/app/db/models.py`, `backend/alembic/versions/0002_ingestion_chunks_rls.py`)**:
+  - Added `document_versions` and `document_chunks` with composite `(tenant_id, id)` PKs, composite 3-column `(tenant_id, document_id, version_id)` integrity FK, self-referencing `(tenant_id, parent_chunk_id)` composite FK with `ck_document_chunks_no_self_parent` and `ck_document_chunks_hierarchy`, `section_path TEXT[]`, `content_sha256 CHAR(64)`, `chunk_fingerprint CHAR(64)`, `page_no`, normalized top-left `bboxes JSONB`, `ENABLE` + `FORCE ROW LEVEL SECURITY`, and canonical `app_user` policies.
+- **IBM Docling Layout Parser & Visual Grounding (`worker/app/parsers/`)**:
+  - Implemented `DocumentParser` protocol and `DoclingParser` supporting PDF, Markdown, and strict UTF-8 plain text with `allowed_formats=[InputFormat.PDF, InputFormat.MD]`, `%PDF-` signature validation, hierarchical `TitleItem` / `SectionHeaderItem` breadcrumb tracking, `TableItem` Markdown table extraction, `[0.0, 1.0]` normalized top-left bounding boxes (`prov.bbox.to_top_left_origin`), and config-gated `generate_page_images`.
+- **Parent-Child Chunking, Contextual Hook & Two-Tier Intra-Tenant Deduplication (`worker/app/chunking/`, `worker/app/dedup/`, `worker/app/ingestion/`)**:
+  - Implemented UTF-8 BOM/NFC/newline text canonicalization, two-tier SHA-256 hashing, and tenant-isolated deterministic UUIDv5 chunk IDs.
+  - Implemented `HierarchicalChunker` (~512–1024 token parents, ~128–256 token children with 32-token bounded intra-parent overlap and split-table Markdown header retention) plus pluggable `ContextEnricher` (`NoOpContextEnricher` default).
+  - Implemented fail-closed intra-tenant `compute_chunk_diff` (`CrossTenantDeduplicationError` on any cross-tenant input) and out-of-transaction `TenantIngestionPipeline` protecting PgBouncer `15s` idle-transaction timeouts.
+- **Tests & Architecture Decision Record**:
+  - Added programmatic PDF visual grounding, Parent-Child chunking, and live PgBouncer `FORCE RLS` delta/isolation test suites in `worker/tests/` (18 worker tests including post-audit security regressions; 31 total across `backend/tests` + `worker/tests`).
+  - Authored `docs/decisions/ADR-004-docling-parser-and-visual-grounding.md` in MADR v4 format comparing IBM Docling vs Marker and MinerU code/weights licensing.
+
+### Phase 2A.1 — Post-Audit Security Hardening (Completed — 2026-12-13)
+Remediated all findings from the Phase 2A `security-audit` (2 High, 4 Medium, 1 Low, and 3 actionable Phase 2A observations):
+- **ReDoS & Circular Import Elimination (High)**: Replaced `_TRAILING_LINE_SPACE_RE` (`r"[ \t]+$"`, quadratic $O(N^2)$ backtracking on non-trailing whitespace) in `worker/app/dedup/hashing.py` with $O(N)$ line-wise `line.rstrip(" \t")` (`64 KB` adversarial line completes in `< 1 ms`), decoupled `ChunkLevel` + lazy PEP 562 `DoclingParser` export so `import worker.app.dedup.hashing` succeeds standalone with zero circular import, separated `SENTINEL_VERSION_NAMESPACE` from `SENTINEL_CHUNK_NAMESPACE`, and enforced runtime `isinstance(..., UUID)` / non-nil / integer bounds on `compute_deterministic_chunk_id` and `compute_deterministic_version_id`.
+- **DoclingParser Archive-Smuggling, DoS, SSRF & Concurrency Hardening (High/Medium)**: Added `max_page_count` (`500`), `document_timeout_seconds` (`120.0`), `max_total_image_bytes` (`64 MB`), `artifacts_path`, and hard upper ceilings to `ParseOptions` and `WorkerSettings`; rejected ZIP/TAR/GZIP archive signatures across all formats; routed Markdown through strict null-byte/UTF-8 validation and `DocumentConverter.convert_string(format=InputFormat.MD)` so magic-byte archive unpackers cannot be triggered; passed `max_num_pages`, `max_file_size`, and `document_timeout` on PDF conversions; enforced pixel/PNG byte caps in `_extract_page_images`; explicitly pinned `enable_remote_fetch=False`, `enable_local_fetch=False`, `fetch_images=False`, `enable_remote_services=False`, and `allow_external_plugins=False`; guarded lazy `_converter` init with `threading.Lock()`; and raised `worker/pyproject.toml` to `docling>=2.158.0,<3.0.0`.
+- **Append-Only Snapshot RLS Grants, 4-Column Parent FK & Catalog Audit (Medium)**: Scoped `app_user` on `document_versions` and `document_chunks` to strictly append-only (`FOR SELECT` + `FOR INSERT` policies and `GRANT SELECT, INSERT` only — zero `UPDATE`/`DELETE`), added `uq_document_chunks_tenant_doc_ver_id`, tightened `fk_document_chunks_parent_chunk` to `(tenant_id, document_id, version_id, parent_chunk_id)` to block intra-tenant cross-document OpenFGA parent-expansion bypasses at DDL level, and updated `.agents/skills/rls-audit/check_rls.py` (`APPEND_ONLY_TENANT_RELATIONS`) to reject `UPDATE`/`DELETE` grants on `audit_logs`, `document_versions`, and `document_chunks`.
+- **WorkerSettings Wiring, Pre-DB Payload Guards, First-Version Lock & Multiplicity Diffing (Medium/Low)**: Wired `get_worker_settings()` into `TenantIngestionPipeline`, validated `IngestionRequest` types, non-nil UUIDs, string lengths, and `max_file_size_bytes` *before* SHA-256 hashing or PgBouncer DB checkout, serialized initial v1 creation via transaction-scoped `pg_advisory_xact_lock` keyed on `(tenant_id, document_id)`, annotated the Phase 2B Presidio redaction boundary prior to `ContextEnricher`, and upgraded `compute_chunk_diff` with FIFO multiplicity tracking plus `superseded_chunk_ids` / `retired_chunk_ids`.
+- **Security Regression Suite**: Added 7 new regression tests across `worker/tests/` verifying 64 KB linear `normalize_text` runtime, standalone `hashing` import, UUID/namespace boundary checks, `.md`-disguised ZIP smuggling rejection + pinned remote options, append-only `permission denied` on `document_versions`/`document_chunks`, cross-document `parent_chunk_id` FK rejection, pre-DB oversized payload rejection, and concurrent v1 advisory lock serialization.
+
+## Verification Results (2026-12-13 — Phase 2A.1 Post-Audit Hardening)
+- `uv run alembic -c backend/alembic.ini upgrade head`: Downgraded to `0001_initial_rls_core` and cleanly applied hardened `0002_ingestion_chunks_rls` as `migration_owner`.
+- `uv run python .agents/skills/rls-audit/check_rls.py`: Passed (`exit 0`) across all 5 tenant-scoped tables (`tenants`, `documents`, `audit_logs`, `document_versions`, `document_chunks`), enforcing read-only `tenants` and append-only `audit_logs`, `document_versions`, and `document_chunks`.
+- `uv run pytest backend/tests worker/tests -v`: `31 passed` (`13` backend + `18` worker) in ~13.1s with zero warnings and zero skipped RLS checks.
+- `uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app`: Zero lint, format, or strict type errors (`mypy backend/tests worker/tests` also clean).
 - Note: DB-touching gates must run outside the agent sandbox (sandbox blocks local TCP to Postgres/PgBouncer and the Colima Docker context).
 
 ## Active Blockers
-- None. Phase 1 + 1.1 hardening staged for commit (not yet committed).
+- None.
 
-## Next Concrete Step — Phase 2 (Ingestion & Visual Grounding)
-- **Phase 2 In-Scope Deliverables**:
-  - Register `worker/` as a workspace member in root `pyproject.toml`.
-  - Hatchet DAG ingestion workflow with per-tenant fair queueing.
-  - IBM Docling document parser extracting normalized PDF page bounding-box coordinates (`prov.bbox`) for visual citation grounding.
-  - Microsoft Presidio PII scrubbing pipeline paired with an encrypted pseudonymization vault before persistence/embedding.
-  - Intra-tenant SHA-256 document and chunk content deduplication.
-  - Parent-Child hierarchical chunking + Contextual Retrieval chunk enrichment.
-  - Atomic `active_version` document pointer swap on re-ingestion.
+## Next Concrete Step — Phase 2B (PII Vault, Hatchet Orchestration & Lifecycle Controls)
+- **Phase 2B In-Scope Deliverables**:
+  - Microsoft Presidio PII scrubbing pipeline paired with an encrypted tenant-scoped pseudonymization vault before persistence/embedding.
+  - Hatchet DAG ingestion workflow orchestration with per-tenant fair queueing and idempotent step retries.
+  - Atomic `active_version` document pointer swap in background jobs upon re-ingestion completion.
   - `DOCUMENT_DELETED` tombstone emission and bulk-delete circuit breaker.
 - **Explicit Phase Boundary (Deferred to Phase 3)**:
   - Qdrant Tiered Multi-Tenancy (`m=0`, `payload_m=16`, `is_tenant: true`), OpenFGA `BatchCheck` pre-rerank filtering, Cross-Encoder Reranker, RedisVL `@acl_scope_hash`-scoped semantic cache, and the 6 mandatory cross-tenant isolation canaries (`evals/canaries/`) belong strictly to **Phase 3**, not Phase 2.
@@ -71,10 +89,10 @@ Remediated all findings from the Phase 1 `security-audit` (3 High, 4 Medium, 1 L
   - `127.0.0.1:6379` — Redis Stack 7.4.0-v8
   - `127.0.0.1:8080` — OpenFGA v1.8.9 HTTP API (`8081` gRPC)
 
-### Phase 1 Validation Commands
+### Validation Commands
 ```bash
 uv run alembic -c backend/alembic.ini upgrade head
 uv run python .agents/skills/rls-audit/check_rls.py
-uv run pytest backend/tests/test_rls_isolation.py -v
-uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app
+uv run pytest backend/tests worker/tests -v
+uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app
 ```

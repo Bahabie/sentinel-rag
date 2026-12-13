@@ -20,6 +20,14 @@ from dotenv import load_dotenv
 
 ALLOWED_NON_TENANT_RELATIONS: frozenset[str] = frozenset({"public.alembic_version"})
 
+APPEND_ONLY_TENANT_RELATIONS: frozenset[str] = frozenset(
+    {
+        "public.audit_logs",
+        "public.document_versions",
+        "public.document_chunks",
+    }
+)
+
 CANONICAL_FAIL_CLOSED_PREDICATES: frozenset[str] = frozenset(
     {
         "(tenant_id = (nullif(current_setting('app.tenant_id'::text, true), ''::text))::uuid)",
@@ -163,16 +171,16 @@ async def _audit_table_privileges(
                     f"[{fqtn}] {expected_app_user!r} holds forbidden {label} grant "
                     "(tenants directory must be read-only for runtime role)."
                 )
-    elif fqtn == "public.audit_logs":
+    elif fqtn in APPEND_ONLY_TENANT_RELATIONS:
         if not (bool(priv_row["can_select"]) and bool(priv_row["can_insert"])):
             errors.append(
-                f"[{fqtn}] {expected_app_user!r} must hold SELECT and INSERT grants on audit_logs."
+                f"[{fqtn}] {expected_app_user!r} must hold SELECT and INSERT grants on {table}."
             )
         for forbidden_col, label in (("can_update", "UPDATE"), ("can_delete", "DELETE")):
             if bool(priv_row[forbidden_col]):
                 errors.append(
                     f"[{fqtn}] {expected_app_user!r} holds forbidden {label} grant "
-                    "(audit_logs must be immutable/append-only for runtime role)."
+                    f"({table} must be immutable/append-only for runtime role)."
                 )
 
     return errors
@@ -499,10 +507,10 @@ async def _audit_catalog_rls(catalog_dsn: str, expected_app_user: str) -> tuple[
                         f"[{fqtn}] {expected_app_user!r} policies on tenants must be strictly "
                         f"{{'SELECT'}}, found {sorted(app_user_cmds)}."
                     )
-            elif fqtn == "public.audit_logs":
+            elif fqtn in APPEND_ONLY_TENANT_RELATIONS:
                 if app_user_cmds != {"SELECT", "INSERT"}:
                     errors.append(
-                        f"[{fqtn}] {expected_app_user!r} policies on audit_logs must be strictly "
+                        f"[{fqtn}] {expected_app_user!r} policies on {table} must be strictly "
                         f"{{'INSERT', 'SELECT'}}, found {sorted(app_user_cmds)}."
                     )
             elif "ALL" not in app_user_cmds and not {

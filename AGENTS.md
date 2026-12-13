@@ -7,14 +7,14 @@
 - **Authorization order**: Run OpenFGA `BatchCheck` on retrieved `parent_doc_id` values before passing any chunk to the reranker or LLM context. Missing or malformed ACLs fail closed.
 - **Vector & cache isolation**: Use a single Qdrant collection per embedding model with `m=0`, `payload_m=16`, and `is_tenant: true` keyword index created before upserting points. Scope every RedisVL semantic cache lookup by `@tenant_id`, `@acl_scope_hash`, `@model_version`, and `@prompt_version`.
 - **Pinned security baselines**: Require `qdrant >= 1.20.0`, `pgvector >= 0.8.7` (if enabled), and pinned Docker image tags. Never use `:latest`.
-- **Secrets & PII**: Never hardcode credentials or log raw PII/prompt contents in production traces. Route PII through Microsoft Presidio before embedding or external LLM calls.
+- **Secrets & PII**: Never hardcode credentials or log raw PII/prompt contents in production traces. Scrub PII locally through Microsoft Presidio **before chunking** (`worker/app/pii/`), pass only IDs/hashes/`StagedArtifactRef`s through Hatchet (`EncryptedStagingStore`), and execute vault erasure exclusively through `public.erase_pii_vault_entries`.
 
 ## Validation before finishing
 Run only the checks relevant to modified areas before reporting completion:
 - Alembic migrations (when DB schema changes): `uv run alembic -c backend/alembic.ini upgrade head`
 - Python lint & format: `uv run ruff check . && uv run ruff format --check .`
-- Python types: `uv run mypy backend/app` (include `worker/app` once Phase 2 populates `worker/`)
-- Unit & RLS integration tests: `uv run pytest backend/tests` (include `worker/tests` once populated)
+- Python types: `uv run mypy backend/app worker/app`
+- Unit & RLS integration tests: `uv run pytest backend/tests worker/tests`
 - RLS catalog audit (when DB schema changes): `uv run python .agents/skills/rls-audit/check_rls.py`
 - Cross-tenant canary suite (when retrieval, auth, or caching changes): `uv run pytest evals/canaries/`
 - Frontend build (when `web/` changes): `pnpm --dir web typecheck && pnpm --dir web build`
@@ -29,8 +29,9 @@ Run only the checks relevant to modified areas before reporting completion:
 ## Important locations
 - `.agents/rules/` — Scoped rules (`postgres-rls.md`, `eval-and-testing.md`, `release-gate.md`)
 - `.agents/skills/` — Reusable procedures (`rls-audit`, `cross-tenant-canary`, `rag-ablation`, `adr-author`, `security-audit`, `optimization-audit`)
-- `backend/app/db/` & `backend/alembic/` — RLS session helpers, composite-key models, Alembic migrations
-- `deploy/postgres/init/` — Bootstrap script provisioning `migration_owner`, least-privilege `app_user`, and isolated `openfga` DB/role
+- `backend/app/db/` & `backend/alembic/` — RLS session helpers, 7 composite-key tenant models, Alembic migrations (`0001`–`0003`)
+- `worker/app/` — Layout parsing (`parsers/`), offline Presidio PII vault (`pii/`), Parent-Child chunking (`chunking/`), intra-tenant SHA-256 dedup (`dedup/`), atomic lifecycle & Delete Circuit Breaker (`ingestion/`), and Hatchet v1 DAG + encrypted staging (`workflows/`)
+- `deploy/postgres/` — `init/` cluster bootstrap + `bootstrap/10-hatchet-db.sh` idempotent isolated DB/role provisioning (`migration_owner`, `app_user`, `openfga`, `hatchet`)
 - `evals/canaries/` — Mandatory 6-test cross-tenant isolation suite (`PROJECT-FALCON` vs `PROJECT-ORION`)
 - `scripts/antigravity/` — Deterministic `PreToolUse` safety hooks
 
@@ -47,6 +48,8 @@ Run only the checks relevant to modified areas before reporting completion:
 - `asyncpg` behind PgBouncer `transaction` pooling requires SQLAlchemy `NullPool` and `statement_cache_size=0` (`prepared_statement_cache_size=0`) to avoid cross-backend prepared-statement collisions.
 - Qdrant `is_tenant: true` payload indexes must be created before vector ingestion; adding them later breaks co-located tenant storage.
 - Never deduplicate vectors across different tenants; SHA-256 content deduplication is strictly intra-tenant.
+- Ingestion writes and `DOCUMENT_DELETED` tombstones share `acquire_document_lock` (`pg_advisory_xact_lock`); test teardowns must clear `documents.active_version_*` before deleting `document_versions` (`ON DELETE RESTRICT`).
+- `/docker-entrypoint-initdb.d/` scripts run only when a Postgres volume is first initialized; use idempotent `deploy/postgres/bootstrap/` jobs for isolated service databases on existing volumes.
 
 ## Agent operating directives
 <investigate_before_answering>

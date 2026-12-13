@@ -4,11 +4,16 @@ version = "0.1.0"
 description = "Sentinel RAG layout-aware ingestion, chunking, and intra-tenant deduplication worker"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "cryptography>=44.0.0",
     "docling>=2.158.0,<3.0.0",
     "docling-core>=2.14.0",
+    "en-core-web-sm",
+    "hatchet-sdk>=1.12.0,<2.0.0",
+    "presidio-analyzer>=2.2.360,<3.0.0",
     "pydantic>=2.10.0",
     "pydantic-settings>=2.6.0",
     "sentinel-backend",
+    "spacy>=3.8.0,<3.9.0",
 ]
 
 [build-system]

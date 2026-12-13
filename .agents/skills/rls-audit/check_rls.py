@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Zero-trust PostgreSQL Row-Level Security catalog audit script.
+"""Zero-trust PostgreSQL Row-Level Security and privilege catalog audit script.
 
-Queries pg_class, pg_policies, pg_constraint, pg_index, pg_roles, and privilege functions
-to prove every non-allowlisted relation enforces tenant_id UUID NOT NULL, ENABLE RLS,
-FORCE RLS, composite tenant-leading keys/unique indexes, exact canonical fail-closed
-predicates (no OR widenings or PUBLIC policies), and table-specific least-privilege grants
-(read-only tenants, append-only audit_logs, zero grants on allowlisted metadata tables).
+Queries pg_class, pg_policies, pg_constraint, pg_index, pg_proc, pg_roles, and privilege
+functions to prove:
+  1. Every non-allowlisted relation is present in the exact 7-table tenant privilege matrix
+     and enforces tenant_id UUID NOT NULL, ENABLE RLS, and FORCE RLS.
+  2. Every PRIMARY KEY, UNIQUE constraint, unique/partial-unique index, multi-column index,
+     and non-anchor FOREIGN KEY is composite and leads with tenant_id.
+  3. Every RLS policy uses exact canonical fail-closed predicates (zero OR widenings, zero
+     PUBLIC grants) and matches the table's exact least-privilege command set.
+  4. Table-level and column-level DML grants for app_user match the exact expected matrix
+     (SELECT-only tenants; CRUD documents; append-only audit_logs, document_versions,
+     document_chunks, pii_vault_entries, and document_tombstones; zero grants on metadata).
+  5. Every SECURITY DEFINER function is explicitly allowlisted, non-runtime-owned, locks
+     search_path in proconfig, revokes PUBLIC EXECUTE, and grants EXECUTE to app_user.
 """
 
 from __future__ import annotations
@@ -20,11 +28,20 @@ from dotenv import load_dotenv
 
 ALLOWED_NON_TENANT_RELATIONS: frozenset[str] = frozenset({"public.alembic_version"})
 
-APPEND_ONLY_TENANT_RELATIONS: frozenset[str] = frozenset(
+EXPECTED_TENANT_PRIVILEGES: dict[str, frozenset[str]] = {
+    "public.tenants": frozenset({"SELECT"}),
+    "public.documents": frozenset({"SELECT", "INSERT", "UPDATE", "DELETE"}),
+    "public.audit_logs": frozenset({"SELECT", "INSERT"}),
+    "public.document_versions": frozenset({"SELECT", "INSERT"}),
+    "public.document_chunks": frozenset({"SELECT", "INSERT"}),
+    "public.pii_vault_entries": frozenset({"SELECT", "INSERT"}),
+    "public.document_tombstones": frozenset({"SELECT", "INSERT"}),
+}
+
+ALLOWED_SECURITY_DEFINER_FUNCTIONS: frozenset[str] = frozenset(
     {
-        "public.audit_logs",
-        "public.document_versions",
-        "public.document_chunks",
+        "public.erase_pii_vault_entries(p_document_id uuid, p_value_hmac_sha256 character, "
+        "p_actor_id character varying, p_reason character varying)",
     }
 )
 
@@ -36,6 +53,9 @@ CANONICAL_FAIL_CLOSED_PREDICATES: frozenset[str] = frozenset(
         "(tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid)",
     }
 )
+
+_DML_PRIVILEGES: tuple[str, ...] = ("SELECT", "INSERT", "UPDATE", "DELETE")
+_COLUMN_PRIVILEGES: tuple[str, ...] = ("SELECT", "INSERT", "UPDATE", "REFERENCES")
 
 
 def _normalize_pg_dsn(url: str) -> str:
@@ -118,7 +138,7 @@ async def _audit_table_privileges(
     table_oid: int,
     expected_app_user: str,
 ) -> list[str]:
-    """Verify PUBLIC holds zero grants and expected_app_user holds minimum table DML grants."""
+    """Verify PUBLIC holds zero grants and expected_app_user holds exact expected DML grants."""
     errors: list[str] = []
 
     public_grants = await conn.fetch(
@@ -144,7 +164,12 @@ async def _audit_table_privileges(
             has_table_privilege($1, $2::oid, 'UPDATE') AS can_update,
             has_table_privilege($1, $2::oid, 'DELETE') AS can_delete,
             has_table_privilege($1, $2::oid, 'TRUNCATE') AS can_truncate,
-            has_table_privilege($1, $2::oid, 'TRIGGER') AS can_trigger
+            has_table_privilege($1, $2::oid, 'TRIGGER') AS can_trigger,
+            has_table_privilege($1, $2::oid, 'REFERENCES') AS can_references,
+            has_any_column_privilege($1, $2::oid, 'SELECT') AS col_select,
+            has_any_column_privilege($1, $2::oid, 'INSERT') AS col_insert,
+            has_any_column_privilege($1, $2::oid, 'UPDATE') AS col_update,
+            has_any_column_privilege($1, $2::oid, 'REFERENCES') AS col_references
         """,
         expected_app_user,
         table_oid,
@@ -153,41 +178,123 @@ async def _audit_table_privileges(
         errors.append(f"[{fqtn}] Failed to evaluate table privileges for {expected_app_user!r}.")
         return errors
 
-    if bool(priv_row["can_truncate"]):
-        errors.append(f"[{fqtn}] {expected_app_user!r} holds forbidden TRUNCATE privilege.")
-    if bool(priv_row["can_trigger"]):
-        errors.append(f"[{fqtn}] {expected_app_user!r} holds forbidden TRIGGER privilege.")
+    for forbidden_col, label in (
+        ("can_truncate", "TRUNCATE"),
+        ("can_trigger", "TRIGGER"),
+        ("can_references", "REFERENCES"),
+    ):
+        if bool(priv_row[forbidden_col]):
+            errors.append(f"[{fqtn}] {expected_app_user!r} holds forbidden {label} privilege.")
 
-    if fqtn == "public.tenants":
-        if not bool(priv_row["can_select"]):
-            errors.append(f"[{fqtn}] {expected_app_user!r} is missing required SELECT grant.")
-        for forbidden_col, label in (
-            ("can_insert", "INSERT"),
-            ("can_update", "UPDATE"),
-            ("can_delete", "DELETE"),
-        ):
-            if bool(priv_row[forbidden_col]):
-                errors.append(
-                    f"[{fqtn}] {expected_app_user!r} holds forbidden {label} grant "
-                    "(tenants directory must be read-only for runtime role)."
-                )
-    elif fqtn in APPEND_ONLY_TENANT_RELATIONS:
-        if not (bool(priv_row["can_select"]) and bool(priv_row["can_insert"])):
+    expected_privs = EXPECTED_TENANT_PRIVILEGES.get(fqtn)
+    if expected_privs is None:
+        errors.append(
+            f"[{fqtn}] Unclassified tenant table missing from EXPECTED_TENANT_PRIVILEGES matrix."
+        )
+        return errors
+
+    actual_privs = frozenset(
+        priv for priv in _DML_PRIVILEGES if bool(priv_row[f"can_{priv.lower()}"])
+    )
+    if actual_privs != expected_privs:
+        missing = sorted(expected_privs - actual_privs)
+        extra = sorted(actual_privs - expected_privs)
+        errors.append(
+            f"[{fqtn}] {expected_app_user!r} DML grants mismatch: expected "
+            f"{sorted(expected_privs)}, found {sorted(actual_privs)} "
+            f"(missing={missing}, extra={extra})."
+        )
+
+    for col_priv in _COLUMN_PRIVILEGES:
+        if col_priv not in expected_privs and bool(priv_row[f"col_{col_priv.lower()}"]):
             errors.append(
-                f"[{fqtn}] {expected_app_user!r} must hold SELECT and INSERT grants on {table}."
+                f"[{fqtn}] {expected_app_user!r} holds forbidden column-level {col_priv} grant."
             )
-        for forbidden_col, label in (("can_update", "UPDATE"), ("can_delete", "DELETE")):
-            if bool(priv_row[forbidden_col]):
-                errors.append(
-                    f"[{fqtn}] {expected_app_user!r} holds forbidden {label} grant "
-                    f"({table} must be immutable/append-only for runtime role)."
-                )
+
+    return errors
+
+
+async def _audit_security_definer_functions(
+    conn: asyncpg.Connection,
+    *,
+    expected_app_user: str,
+) -> list[str]:
+    """Audit all SECURITY DEFINER functions for allowlisting, search_path, and EXECUTE grants."""
+    errors: list[str] = []
+    rows = await conn.fetch(
+        """
+        SELECT
+            p.oid AS func_oid,
+            n.nspname || '.' || p.proname || '(' ||
+                pg_catalog.pg_get_function_identity_arguments(p.oid) || ')' AS identity_sig,
+            pg_catalog.pg_get_userbyid(p.proowner) AS func_owner,
+            COALESCE(p.proconfig, ARRAY[]::text[]) AS proconfig,
+            EXISTS (
+                SELECT 1
+                FROM pg_catalog.aclexplode(
+                    COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))
+                ) acl
+                WHERE acl.grantee = 0
+                  AND acl.privilege_type = 'EXECUTE'
+            ) AS public_can_execute,
+            pg_catalog.has_function_privilege($1, p.oid, 'EXECUTE') AS app_can_execute
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n
+          ON n.oid = p.pronamespace
+        WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND n.nspname NOT LIKE 'pg_toast%'
+          AND n.nspname NOT LIKE 'pg_temp%'
+          AND p.prosecdef = true
+        ORDER BY 2
+        """,
+        expected_app_user,
+    )
+
+    discovered_sigs: set[str] = set()
+    for row in rows:
+        sig = str(row["identity_sig"])
+        discovered_sigs.add(sig)
+        owner = str(row["func_owner"])
+        proconfig = [str(item) for item in (row["proconfig"] or [])]
+
+        if sig not in ALLOWED_SECURITY_DEFINER_FUNCTIONS:
+            errors.append(f"[SECURITY DEFINER] Non-allowlisted function detected: {sig!r}.")
+            continue
+
+        if owner == expected_app_user:
+            errors.append(
+                f"[SECURITY DEFINER] {sig!r} is owned by runtime role {expected_app_user!r}."
+            )
+
+        has_locked_search_path = any(
+            cfg.lower().startswith("search_path=") and "pg_temp" not in cfg.lower()
+            for cfg in proconfig
+        )
+        if not has_locked_search_path:
+            errors.append(
+                f"[SECURITY DEFINER] {sig!r} lacks explicit locked search_path in proconfig "
+                f"(found {proconfig})."
+            )
+
+        if bool(row["public_can_execute"]):
+            errors.append(f"[SECURITY DEFINER] {sig!r} grants forbidden EXECUTE to PUBLIC.")
+
+        if not bool(row["app_can_execute"]):
+            errors.append(
+                f"[SECURITY DEFINER] {sig!r} is missing EXECUTE grant for {expected_app_user!r}."
+            )
+
+    missing_secdef = sorted(ALLOWED_SECURITY_DEFINER_FUNCTIONS - discovered_sigs)
+    for missing_sig in missing_secdef:
+        errors.append(
+            f"[SECURITY DEFINER] Expected allowlisted function not found: {missing_sig!r}."
+        )
 
     return errors
 
 
 async def _audit_catalog_rls(catalog_dsn: str, expected_app_user: str) -> tuple[list[str], int]:
-    """Inspect all non-system relations, grants, constraints, indexes, and RLS policies."""
+    """Inspect all non-system relations, grants, constraints, indexes, policies, and functions."""
     errors: list[str] = []
     conn = await asyncpg.connect(dsn=catalog_dsn, statement_cache_size=0)
     try:
@@ -224,7 +331,7 @@ async def _audit_catalog_rls(catalog_dsn: str, expected_app_user: str) -> tuple[
             """
         )
 
-        audited_tenant_tables = 0
+        discovered_tenant_tables: set[str] = set()
 
         for rel in relations:
             schema = str(rel["schemaname"])
@@ -283,7 +390,7 @@ async def _audit_catalog_rls(catalog_dsn: str, expected_app_user: str) -> tuple[
                 )
                 continue
 
-            audited_tenant_tables += 1
+            discovered_tenant_tables.add(fqtn)
 
             if rel["tenant_col_type"] != "uuid":
                 errors.append(
@@ -388,8 +495,7 @@ async def _audit_catalog_rls(catalog_dsn: str, expected_app_user: str) -> tuple[
                         "must be composite and lead with 'tenant_id'."
                     )
 
-            # Audit ALL unique indexes (blocking 1-column unique index existence oracles)
-            # and all multi-column indexes for leading tenant_id
+            # Audit ALL unique indexes (including partial unique indexes) and multi-column indexes
             indexes = await conn.fetch(
                 """
                 SELECT
@@ -434,7 +540,7 @@ async def _audit_catalog_rls(catalog_dsn: str, expected_app_user: str) -> tuple[
                         "must lead with 'tenant_id'."
                     )
 
-            # Audit pg_policies for exact canonical predicates and strict role scoping
+            # Audit pg_policies for exact canonical predicates and strict role/command scoping
             policies = await conn.fetch(
                 """
                 SELECT
@@ -501,35 +607,40 @@ async def _audit_catalog_rls(catalog_dsn: str, expected_app_user: str) -> tuple[
                 if is_permissive and pred_valid and expected_app_user in roles:
                     app_user_cmds.add(cmd)
 
-            if fqtn == "public.tenants":
-                if app_user_cmds != {"SELECT"}:
-                    errors.append(
-                        f"[{fqtn}] {expected_app_user!r} policies on tenants must be strictly "
-                        f"{{'SELECT'}}, found {sorted(app_user_cmds)}."
-                    )
-            elif fqtn in APPEND_ONLY_TENANT_RELATIONS:
-                if app_user_cmds != {"SELECT", "INSERT"}:
+            expected_priv_set = EXPECTED_TENANT_PRIVILEGES.get(fqtn)
+            if expected_priv_set is not None:
+                if expected_priv_set == frozenset(_DML_PRIVILEGES):
+                    valid_cmd_sets = ({"ALL"}, set(_DML_PRIVILEGES))
+                    if app_user_cmds not in valid_cmd_sets:
+                        errors.append(
+                            f"[{fqtn}] {expected_app_user!r} policies on CRUD table must be "
+                            f"strictly {{'ALL'}} or {sorted(_DML_PRIVILEGES)}, "
+                            f"found {sorted(app_user_cmds)}."
+                        )
+                elif app_user_cmds != set(expected_priv_set):
                     errors.append(
                         f"[{fqtn}] {expected_app_user!r} policies on {table} must be strictly "
-                        f"{{'INSERT', 'SELECT'}}, found {sorted(app_user_cmds)}."
+                        f"{sorted(expected_priv_set)}, found {sorted(app_user_cmds)}."
                     )
-            elif "ALL" not in app_user_cmds and not {
-                "SELECT",
-                "INSERT",
-                "UPDATE",
-                "DELETE",
-            }.issubset(app_user_cmds):
-                errors.append(
-                    f"[{fqtn}] Missing complete PERMISSIVE fail-closed policy coverage for "
-                    f"{expected_app_user!r} (found {sorted(app_user_cmds)})."
-                )
 
-        if audited_tenant_tables == 0:
+        expected_tables = set(EXPECTED_TENANT_PRIVILEGES.keys())
+        if discovered_tenant_tables != expected_tables:
+            missing_tables = sorted(expected_tables - discovered_tenant_tables)
+            unexpected_tables = sorted(discovered_tenant_tables - expected_tables)
             errors.append(
-                "No tenant-scoped tables were found; ensure Alembic migrations have been applied."
+                f"Tenant table catalog mismatch: expected {len(expected_tables)} tables, "
+                f"found {len(discovered_tenant_tables)} "
+                f"(missing={missing_tables}, unexpected={unexpected_tables})."
             )
 
-        return errors, audited_tenant_tables
+        errors.extend(
+            await _audit_security_definer_functions(
+                conn,
+                expected_app_user=expected_app_user,
+            )
+        )
+
+        return errors, len(discovered_tenant_tables)
     finally:
         await conn.close()
 
@@ -570,8 +681,8 @@ async def run_audit() -> int:
 
     print(
         f"RLS AUDIT PASSED: Verified {audited_count} tenant-scoped table(s) "
-        f"(relation allowlist, ENABLE+FORCE RLS, composite keys/unique indexes, "
-        f"least-privilege grants, and canonical {expected_app_user} policies)."
+        f"(7-table privilege matrix, ENABLE+FORCE RLS, composite keys/unique indexes, "
+        f"SECURITY DEFINER lockdown, and canonical {expected_app_user} policies)."
     )
     return 0
 

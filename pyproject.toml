@@ -30,6 +30,7 @@ members = [
 [tool.uv.sources]
 sentinel-backend = { workspace = true }
 sentinel-worker = { workspace = true }
+en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }
 
 [tool.ruff]
 target-version = "py312"
@@ -54,7 +55,11 @@ plugins = ["pydantic.mypy"]
 module = [
     "docling.*",
     "docling_core.*",
+    "phonenumbers.*",
+    "presidio_analyzer.*",
     "reportlab.*",
+    "spacy.*",
+    "tldextract.*",
 ]
 ignore_missing_imports = true
 
@@ -66,4 +71,5 @@ testpaths = ["backend/tests", "worker/tests"]
 filterwarnings = [
     "ignore:`force_full_page_ocr` is deprecated:DeprecationWarning",
     "ignore:This field is deprecated\\. Use `generate_page_images=True`:DeprecationWarning:docling\\..*",
+    "ignore:The 'initial' parameter is deprecated, use 'multiplier' instead:DeprecationWarning:hatchet_sdk\\..*",
 ]

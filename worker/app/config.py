@@ -1,4 +1,4 @@
-"""Typed worker ingestion settings loaded from environment boundaries."""
+"""Typed worker ingestion, PII scrubbing, lifecycle, and Hatchet settings."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -17,7 +17,7 @@ from worker.app.parsers.types import (
 
 
 class WorkerSettings(BaseSettings):
-    """Configuration flags controlling parser and chunker behavior."""
+    """Configuration flags controlling parser, chunker, PII scrubber, and lifecycle rules."""
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -55,6 +55,16 @@ class WorkerSettings(BaseSettings):
     child_target_tokens: int = Field(default=192, ge=1)
     child_max_tokens: int = Field(default=256, ge=1)
     child_overlap_tokens: int = Field(default=32, ge=0)
+
+    # Phase 2B: PII score threshold, Delete Circuit Breaker, staging, and Hatchet fair queueing
+    pii_score_threshold: float = Field(default=0.5, gt=0.0, le=1.0)
+    delete_breaker_max_fraction: float = Field(default=0.25, gt=0.0, le=1.0)
+    delete_breaker_min_corpus: int = Field(default=10, ge=1)
+    tombstone_purge_after_days: int = Field(default=30, ge=1, le=3650)
+    staging_dir: Path = Field(default=Path(".data/staging"))
+    staging_max_age_seconds: int = Field(default=86400, ge=60)
+    hatchet_max_runs_per_tenant: int = Field(default=2, ge=1, le=64)
+    hatchet_worker_slots: int = Field(default=4, ge=1, le=128)
 
     @model_validator(mode="after")
     def validate_token_hierarchy_bounds(self) -> "WorkerSettings":

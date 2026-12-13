@@ -5,6 +5,7 @@ set -eu
 # 1. migration_owner: owns Sentinel schema and runs Alembic migrations (NOSUPERUSER NOBYPASSRLS)
 # 2. app_user: runtime DML-only role routed through PgBouncer (NOSUPERUSER NOBYPASSRLS)
 # 3. openfga_user: isolated role owning dedicated 'openfga' database (NOSUPERUSER NOBYPASSRLS)
+# 4. hatchet_user: isolated role owning dedicated 'hatchet' database (NOSUPERUSER NOBYPASSRLS)
 
 psql -v ON_ERROR_STOP=1 \
   --username "${POSTGRES_USER}" \
@@ -15,6 +16,8 @@ psql -v ON_ERROR_STOP=1 \
   -v app_pw="${APP_DB_PASSWORD}" \
   -v openfga_user="${OPENFGA_DB_USER}" \
   -v openfga_pw="${OPENFGA_DB_PASSWORD}" \
+  -v hatchet_user="${HATCHET_DB_USER}" \
+  -v hatchet_pw="${HATCHET_DB_PASSWORD}" \
   -v sentinel_db="${POSTGRES_DB}" <<'EOSQL'
 CREATE ROLE :"migration_user" WITH
     LOGIN
@@ -43,9 +46,22 @@ CREATE ROLE :"openfga_user" WITH
     NOBYPASSRLS
     PASSWORD :'openfga_pw';
 
+CREATE ROLE :"hatchet_user" WITH
+    LOGIN
+    NOSUPERUSER
+    NOCREATEDB
+    NOCREATEROLE
+    NOREPLICATION
+    NOBYPASSRLS
+    PASSWORD :'hatchet_pw';
+
 CREATE DATABASE openfga OWNER :"openfga_user";
 REVOKE ALL ON DATABASE openfga FROM PUBLIC;
 GRANT CONNECT, TEMP, CREATE ON DATABASE openfga TO :"openfga_user";
+
+CREATE DATABASE hatchet OWNER :"hatchet_user";
+REVOKE ALL ON DATABASE hatchet FROM PUBLIC;
+GRANT CONNECT, TEMP, CREATE ON DATABASE hatchet TO :"hatchet_user";
 
 ALTER DATABASE :"sentinel_db" OWNER TO :"migration_user";
 REVOKE ALL ON DATABASE :"sentinel_db" FROM PUBLIC;
@@ -70,4 +86,13 @@ psql -v ON_ERROR_STOP=1 \
 ALTER SCHEMA public OWNER TO :"openfga_user";
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT ALL ON SCHEMA public TO :"openfga_user";
+EOSQL
+
+psql -v ON_ERROR_STOP=1 \
+  --username "${POSTGRES_USER}" \
+  --dbname "hatchet" \
+  -v hatchet_user="${HATCHET_DB_USER}" <<'EOSQL'
+ALTER SCHEMA public OWNER TO :"hatchet_user";
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT ALL ON SCHEMA public TO :"hatchet_user";
 EOSQL

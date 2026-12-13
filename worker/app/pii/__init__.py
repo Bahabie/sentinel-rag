@@ -1,0 +1,66 @@
+"""Local Microsoft Presidio PII scrubbing and AES-256-GCM pseudonymization vault."""
+
+from worker.app.pii.config import PiiVaultSettings, get_pii_vault_settings
+from worker.app.pii.crypto import (
+    PLACEHOLDER_TOKEN_RE,
+    PiiCryptoError,
+    VaultIntegrityError,
+    build_placeholder_token,
+    build_vault_aad,
+    compute_value_hmac,
+    decrypt_pii_value,
+    derive_tenant_key,
+    encrypt_pii_value,
+)
+from worker.app.pii.scrubber import (
+    SUPPORTED_PII_ENTITIES,
+    PendingVaultEntry,
+    PiiScrubber,
+    PiiScrubbingError,
+    PlaceholderCollisionError,
+    PresidioPiiScrubber,
+    ScrubOutcome,
+    build_offline_analyzer,
+)
+from worker.app.pii.vault import (
+    PII_DETOKENIZE_ROLES,
+    PII_ERASURE_ROLES,
+    DetokenizationResult,
+    PiiAccessDeniedError,
+    compute_deterministic_vault_entry_id,
+    detokenize_for_authorized_actor,
+    erase_pii_for_document,
+    erase_pii_for_subject,
+    persist_vault_entries,
+)
+
+__all__ = [
+    "PII_DETOKENIZE_ROLES",
+    "PII_ERASURE_ROLES",
+    "PLACEHOLDER_TOKEN_RE",
+    "SUPPORTED_PII_ENTITIES",
+    "DetokenizationResult",
+    "PendingVaultEntry",
+    "PiiAccessDeniedError",
+    "PiiCryptoError",
+    "PiiScrubber",
+    "PiiScrubbingError",
+    "PiiVaultSettings",
+    "PlaceholderCollisionError",
+    "PresidioPiiScrubber",
+    "ScrubOutcome",
+    "VaultIntegrityError",
+    "build_offline_analyzer",
+    "build_placeholder_token",
+    "build_vault_aad",
+    "compute_deterministic_vault_entry_id",
+    "compute_value_hmac",
+    "decrypt_pii_value",
+    "derive_tenant_key",
+    "detokenize_for_authorized_actor",
+    "encrypt_pii_value",
+    "erase_pii_for_document",
+    "erase_pii_for_subject",
+    "get_pii_vault_settings",
+    "persist_vault_entries",
+]

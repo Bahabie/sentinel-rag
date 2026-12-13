@@ -15,7 +15,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import NullPool
 
 from backend.app.core.config import get_settings
-from backend.app.db.models import Document, DocumentChunk, DocumentVersion, Tenant
+from backend.app.db.models import (
+    AuditLog,
+    Document,
+    DocumentChunk,
+    DocumentTombstone,
+    DocumentVersion,
+    PiiVaultEntry,
+    Tenant,
+)
 from backend.app.db.session import (
     dispose_runtime_engine,
     get_session_factory,
@@ -76,6 +84,16 @@ async def provisioned_ingestion_tenants() -> AsyncIterator[dict[str, UUID]]:
     finally:
         for tid in (tenant_a, tenant_b):
             async with _migration_tenant_session(tid) as cleanup:
+                await cleanup.execute(
+                    update(Document)
+                    .where(Document.tenant_id == tid)
+                    .values(active_version_id=None, active_version_num=None, parent_id=None)
+                )
+                await cleanup.execute(delete(AuditLog).where(AuditLog.tenant_id == tid))
+                await cleanup.execute(delete(PiiVaultEntry).where(PiiVaultEntry.tenant_id == tid))
+                await cleanup.execute(
+                    delete(DocumentTombstone).where(DocumentTombstone.tenant_id == tid)
+                )
                 await cleanup.execute(
                     delete(DocumentChunk).where(
                         DocumentChunk.tenant_id == tid,

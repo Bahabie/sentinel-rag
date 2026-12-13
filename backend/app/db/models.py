@@ -1,4 +1,4 @@
-"""Core Phase 1 & Phase 2A tenant-scoped SQLAlchemy 2.0 models enforcing composite keys."""
+"""Phase 1, 2A & 2B tenant-scoped SQLAlchemy 2.0 models enforcing composite keys."""
 
 from datetime import datetime
 from typing import Any
@@ -12,7 +12,9 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     PrimaryKeyConstraint,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -64,13 +66,15 @@ class Tenant(Base):
 
 
 class Document(Base):
-    """Tenant-scoped document registry with intra-tenant SHA-256 deduplication."""
+    """Tenant-scoped document registry with atomic active_version pointer and intra-tenant dedup."""
 
     __tablename__ = "documents"
 
     tenant_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
     parent_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    active_version_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
+    active_version_num: Mapped[int | None] = mapped_column(Integer, nullable=True)
     title: Mapped[str] = mapped_column(String(512), nullable=False)
     source_uri: Mapped[str] = mapped_column(Text, nullable=False)
     content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -98,9 +102,13 @@ class Document(Base):
         onupdate=func.now(),
     )
 
+    @property
+    def active_version(self) -> int | None:
+        """Return currently published version number (None until atomic publish or after delete)."""
+        return self.active_version_num
+
     __table_args__ = (
         PrimaryKeyConstraint("tenant_id", "id", name="pk_documents"),
-        UniqueConstraint("tenant_id", "content_sha256", name="uq_documents_tenant_sha256"),
         ForeignKeyConstraint(
             ["tenant_id"],
             ["tenants.tenant_id"],
@@ -113,13 +121,42 @@ class Document(Base):
             name="fk_documents_parent",
             ondelete="RESTRICT",
         ),
+        ForeignKeyConstraint(
+            ["tenant_id", "id", "active_version_id"],
+            [
+                "document_versions.tenant_id",
+                "document_versions.document_id",
+                "document_versions.id",
+            ],
+            name="fk_documents_active_version",
+            ondelete="RESTRICT",
+        ),
         CheckConstraint(
             "parent_id IS NULL OR parent_id <> id",
             name="ck_documents_no_self_parent",
         ),
         CheckConstraint(
-            "status IN ('pending', 'processing', 'ready', 'failed')",
+            "status IN ('pending', 'processing', 'ready', 'failed', 'deleted')",
             name="ck_documents_status",
+        ),
+        CheckConstraint(
+            "(active_version_id IS NULL) = (active_version_num IS NULL)",
+            name="ck_documents_active_version_pair",
+        ),
+        CheckConstraint(
+            "active_version_num IS NULL OR active_version_num >= 1",
+            name="ck_documents_active_version_positive",
+        ),
+        CheckConstraint(
+            "status <> 'deleted' OR (active_version_id IS NULL AND active_version_num IS NULL)",
+            name="ck_documents_deleted_no_active_version",
+        ),
+        Index(
+            "uq_documents_tenant_sha256_live",
+            "tenant_id",
+            "content_sha256",
+            unique=True,
+            postgresql_where=text("status <> 'deleted'"),
         ),
         Index("ix_documents_tenant_status", "tenant_id", "status"),
         Index("ix_documents_tenant_created_at", "tenant_id", "created_at"),
@@ -379,4 +416,146 @@ class DocumentChunk(Base):
         Index("ix_document_chunks_tenant_parent", "tenant_id", "parent_chunk_id"),
         Index("ix_document_chunks_tenant_sha256", "tenant_id", "content_sha256"),
         Index("ix_document_chunks_tenant_fingerprint", "tenant_id", "chunk_fingerprint"),
+    )
+
+
+class PiiVaultEntry(Base):
+    """Tenant-scoped reversible pseudonymization mapping storing AES-256-GCM ciphertext only."""
+
+    __tablename__ = "pii_vault_entries"
+
+    tenant_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    document_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    first_seen_version_num: Mapped[int] = mapped_column(Integer, nullable=False)
+    entity_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    placeholder_token: Mapped[str] = mapped_column(String(96), nullable=False)
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    key_version: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    value_hmac_sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "id", name="pk_pii_vault_entries"),
+        UniqueConstraint(
+            "tenant_id",
+            "document_id",
+            "value_hmac_sha256",
+            name="uq_pii_vault_tenant_doc_hmac",
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "document_id",
+            "placeholder_token",
+            name="uq_pii_vault_tenant_doc_token",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id"],
+            ["tenants.tenant_id"],
+            name="fk_pii_vault_tenant",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "document_id"],
+            ["documents.tenant_id", "documents.id"],
+            name="fk_pii_vault_document",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "first_seen_version_num >= 1",
+            name="ck_pii_vault_first_seen_ver_pos",
+        ),
+        CheckConstraint(
+            "key_version >= 1",
+            name="ck_pii_vault_key_version_pos",
+        ),
+        CheckConstraint(
+            "octet_length(nonce) = 12",
+            name="ck_pii_vault_nonce_len",
+        ),
+        CheckConstraint(
+            "octet_length(ciphertext) BETWEEN 17 AND 4112",
+            name="ck_pii_vault_ciphertext_len",
+        ),
+        CheckConstraint(
+            "entity_type ~ '^[A-Z][A-Z0-9_]{1,63}$'",
+            name="ck_pii_vault_entity_type_fmt",
+        ),
+        CheckConstraint(
+            "placeholder_token ~ '^\\[[A-Z][A-Z0-9_]{1,63}_[0-9a-f]{16}\\]$'",
+            name="ck_pii_vault_placeholder_fmt",
+        ),
+        CheckConstraint(
+            "value_hmac_sha256 ~ '^[0-9a-f]{64}$'",
+            name="ck_pii_vault_hmac_hex",
+        ),
+        Index("ix_pii_vault_tenant_token", "tenant_id", "placeholder_token"),
+        Index("ix_pii_vault_tenant_hmac", "tenant_id", "value_hmac_sha256"),
+        Index("ix_pii_vault_tenant_doc", "tenant_id", "document_id"),
+    )
+
+
+class DocumentTombstone(Base):
+    """Immutable DOCUMENT_DELETED marker blocking delayed or out-of-order resurrection."""
+
+    __tablename__ = "document_tombstones"
+
+    tenant_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    document_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    event_type: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=text("'DOCUMENT_DELETED'"),
+    )
+    deleted_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    deleted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    deleted_by: Mapped[str] = mapped_column(String(255), nullable=False)
+    reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    purge_after: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "id", name="pk_document_tombstones"),
+        UniqueConstraint(
+            "tenant_id",
+            "document_id",
+            name="uq_document_tombstones_tenant_doc",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id"],
+            ["tenants.tenant_id"],
+            name="fk_document_tombstones_tenant",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "event_type = 'DOCUMENT_DELETED'",
+            name="ck_document_tombstones_event_type",
+        ),
+        CheckConstraint(
+            "deleted_version IS NULL OR deleted_version >= 1",
+            name="ck_document_tombstones_deleted_ver_pos",
+        ),
+        CheckConstraint(
+            "reason IN ('user_request', 'connector_sync', 'retention_policy', "
+            "'gdpr_erasure', 'admin')",
+            name="ck_document_tombstones_reason",
+        ),
+        CheckConstraint(
+            "purge_after >= deleted_at",
+            name="ck_document_tombstones_purge_window",
+        ),
+        Index("ix_document_tombstones_tenant_purge_after", "tenant_id", "purge_after"),
+        Index("ix_document_tombstones_tenant_deleted_at", "tenant_id", "deleted_at"),
     )

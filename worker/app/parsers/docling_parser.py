@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import zipfile
@@ -55,6 +56,13 @@ _CANONICAL_MIME: dict[ResolvedFormat, str] = {
 }
 
 _PLAIN_PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n")
+_QUIET_DOCLING_LOGGERS: tuple[str, ...] = ("docling", "docling.backend", "docling_core")
+
+
+def _suppress_docling_raw_content_logs() -> None:
+    """Pin Docling loggers to WARNING so raw unscrubbed document text is never emitted."""
+    for logger_name in _QUIET_DOCLING_LOGGERS:
+        logging.getLogger(logger_name).setLevel(logging.WARNING)
 
 
 def _resolve_docling_version() -> str:
@@ -176,6 +184,7 @@ class DoclingParser:
         mime_type: str | None = None,
     ) -> ParsedDocument:
         """Parse PDF, Markdown, or plain-text bytes into reading-order structural elements."""
+        _suppress_docling_raw_content_logs()
         if not content:
             raise DocumentParseError("Cannot parse empty document payload.")
         if len(content) > self._options.max_file_size_bytes:

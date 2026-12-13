@@ -62,17 +62,30 @@ Remediated all findings from the Phase 2A `security-audit` (2 High, 4 Medium, 1 
 - `uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app`: Zero lint, format, or strict type errors (`mypy backend/tests worker/tests` also clean).
 - Note: DB-touching gates must run outside the agent sandbox (sandbox blocks local TCP to Postgres/PgBouncer and the Colima Docker context).
 
+### Phase 2B — PII Pseudonymization Vault, Hatchet Durable DAG & Lifecycle Controls (Implemented — 2026-12-13; Pending Security Audit)
+- **RLS-Enforced PII Vault & Tombstone Schema (`backend/app/db/models.py`, `backend/alembic/versions/0003_pii_vault_and_tombstones_rls.py`, `.agents/skills/rls-audit/check_rls.py`)**:
+  - Added `pii_vault_entries` and `document_tombstones` with `ENABLE` + `FORCE ROW LEVEL SECURITY`, composite tenant keys/FKs, append-only runtime grants, and a locked-down `SECURITY DEFINER` erasure function (`SET search_path = pg_catalog, public`, bound tenant check, atomic `audit_logs` write).
+  - Extended `documents` with atomic `active_version_num`/`active_version_id` pointers, `"deleted"` status, and a partial unique content-hash index excluding deleted documents.
+  - `check_rls.py` passes across all 7 tenant-scoped tables and the `SECURITY DEFINER` erasure function.
+- **Offline Microsoft Presidio PII Scrubber & HKDF/AES-256-GCM Vault (`worker/app/pii/`)**:
+  - Implemented offline PII redaction (`en_core_web_sm` + offline email, multi-region phone, IBAN, SSN, credit card, and checksum-validated Turkish TCKN recognizers) executing strictly before chunking and `ContextEnricher`.
+  - Implemented per-tenant HKDF-SHA256 subkey derivation, AES-256-GCM vault encryption, tenant-scoped HMAC lookup for deterministic placeholders, audited detokenization, and GDPR/KVKK subject erasure.
+- **Hatchet v1 Durable DAG & Fair Queueing (`docker-compose.yml`, `worker/app/workflows/`)**:
+  - Pinned `ghcr.io/hatchet-dev/hatchet/hatchet-lite:v0.116.5` by digest (`~34.2 MiB` idle RSS, `127.0.0.1:8888`/`7077`, Postgres msgqueue) and built the 3-step DAG (`parse_document` -> `scrub_pii_and_chunk` -> `persist_and_swap_version`) with `GROUP_ROUND_ROBIN` keyed on `input.tenant_id` and `0600` AES-256-GCM encrypted `.data/staging/` artifact transfer.
+- **Lifecycle Controls, Tests & ADRs (`worker/app/ingestion/lifecycle.py`, `worker/tests/`, `docs/decisions/`)**:
+  - Implemented atomic `active_version` swap, `DOCUMENT_DELETED` tombstone anti-resurrection guard, and `ReconciliationService` Delete Circuit Breaker (`>= 10` active docs, trip on `> 25%` delete or drop to `0`, logging `decision="deny"`).
+  - Authored `ADR-005` and `ADR-006`; verified `44 passed` (including live Hatchet E2E with `RUN_LIVE_HATCHET_TESTS=1`), zero warnings, `ruff`, and strict `mypy` across 40 source files.
+
 ## Active Blockers
 - None.
 
-## Next Concrete Step — Phase 2B (PII Vault, Hatchet Orchestration & Lifecycle Controls)
-- **Phase 2B In-Scope Deliverables**:
-  - Microsoft Presidio PII scrubbing pipeline paired with an encrypted tenant-scoped pseudonymization vault before persistence/embedding.
-  - Hatchet DAG ingestion workflow orchestration with per-tenant fair queueing and idempotent step retries.
-  - Atomic `active_version` document pointer swap in background jobs upon re-ingestion completion.
-  - `DOCUMENT_DELETED` tombstone emission and bulk-delete circuit breaker.
-- **Explicit Phase Boundary (Deferred to Phase 3)**:
-  - Qdrant Tiered Multi-Tenancy (`m=0`, `payload_m=16`, `is_tenant: true`), OpenFGA `BatchCheck` pre-rerank filtering, Cross-Encoder Reranker, RedisVL `@acl_scope_hash`-scoped semantic cache, and the 6 mandatory cross-tenant isolation canaries (`evals/canaries/`) belong strictly to **Phase 3**, not Phase 2.
+## Next Concrete Step — Phase 2B Security Audit -> Phase 3 (Hybrid Retrieval, OpenFGA BatchCheck & Reranking)
+- **Immediate Gate**: Run read-only `security-audit` on Phase 2B files (`0003`, `worker/app/pii/`, `worker/app/ingestion/lifecycle.py`, `worker/app/workflows/`), remediate any findings, and commit Phase 2B to `main`.
+- **Phase 3 In-Scope Deliverables**:
+  - Qdrant Tiered Multi-Tenancy (`m=0`, `payload_m=16`, `is_tenant: true`) with Dense + Sparse/BM25 hybrid retrieval and Reciprocal Rank Fusion (RRF).
+  - OpenFGA `BatchCheck` post-ANN / pre-rerank document authorization filtering.
+  - Cross-Encoder Reranker + Parent-Child context expansion + visual citation grounding.
+  - RedisVL `@acl_scope_hash`-scoped semantic cache and the 6 mandatory cross-tenant isolation canaries (`evals/canaries/`).
 
 ## Local Runtime Quick Reference
 
@@ -88,11 +101,13 @@ Remediated all findings from the Phase 2A `security-audit` (2 High, 4 Medium, 1 
   - `127.0.0.1:6333` — Qdrant v1.20.3 HTTP API (`6334` gRPC)
   - `127.0.0.1:6379` — Redis Stack 7.4.0-v8
   - `127.0.0.1:8080` — OpenFGA v1.8.9 HTTP API (`8081` gRPC)
+  - `127.0.0.1:8888` — Hatchet Lite v0.116.5 HTTP/UI (`7077` gRPC)
 
 ### Validation Commands
 ```bash
 uv run alembic -c backend/alembic.ini upgrade head
 uv run python .agents/skills/rls-audit/check_rls.py
 uv run pytest backend/tests worker/tests -v
+RUN_LIVE_HATCHET_TESTS=1 uv run pytest worker/tests/test_ingestion_workflow.py -v
 uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app
 ```

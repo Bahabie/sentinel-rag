@@ -20,6 +20,8 @@ services:
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}
       OPENFGA_DB_USER: ${OPENFGA_DB_USER:-openfga_user}
       OPENFGA_DB_PASSWORD: ${OPENFGA_DB_PASSWORD:?OPENFGA_DB_PASSWORD is required}
+      HATCHET_DB_USER: ${HATCHET_DB_USER:-hatchet_user}
+      HATCHET_DB_PASSWORD: ${HATCHET_DB_PASSWORD:?HATCHET_DB_PASSWORD is required}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
@@ -146,7 +148,67 @@ services:
       retries: 10
       start_period: 5s
 
+  hatchet-db-bootstrap:
+    image: postgres:17.4-alpine3.21
+    container_name: sentinel-hatchet-db-bootstrap
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_SUPERUSER:-postgres}
+      PGPASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?POSTGRES_SUPERUSER_PASSWORD is required}
+      PGDATABASE: ${POSTGRES_DB:-sentinel}
+      HATCHET_DB_USER: ${HATCHET_DB_USER:-hatchet_user}
+      HATCHET_DB_PASSWORD: ${HATCHET_DB_PASSWORD:?HATCHET_DB_PASSWORD is required}
+    volumes:
+      - ./deploy/postgres/bootstrap/10-hatchet-db.sh:/bootstrap/10-hatchet-db.sh:ro
+    entrypoint: ["/bin/sh", "/bootstrap/10-hatchet-db.sh"]
+
+  hatchet-lite:
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:v0.116.5@sha256:de8a5caabc4657f64022ca284301a0cceb9167e6fc71e7aaaa1331a562e68a78
+    container_name: sentinel-hatchet
+    restart: unless-stopped
+    mem_limit: 768m
+    depends_on:
+      hatchet-db-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: "postgresql://${HATCHET_DB_USER:-hatchet_user}:${HATCHET_DB_PASSWORD:?HATCHET_DB_PASSWORD is required}@postgres:5432/hatchet?sslmode=disable"
+      DATABASE_MAX_CONNS: "20"
+      SERVER_MSGQUEUE_KIND: postgres
+      SERVER_DEFAULT_ENGINE_VERSION: V1
+      SERVER_URL: http://localhost:8888
+      SERVER_AUTH_COOKIE_SECRETS: ${HATCHET_COOKIE_SECRETS:?HATCHET_COOKIE_SECRETS is required}
+      SERVER_AUTH_COOKIE_DOMAIN: localhost
+      SERVER_AUTH_COOKIE_INSECURE: "t"
+      SERVER_AUTH_SET_EMAIL_VERIFIED: "t"
+      SERVER_ALLOW_SIGNUP: "f"
+      ADMIN_EMAIL: ${HATCHET_ADMIN_EMAIL:?HATCHET_ADMIN_EMAIL is required}
+      ADMIN_PASSWORD: ${HATCHET_ADMIN_PASSWORD:?HATCHET_ADMIN_PASSWORD is required}
+      SERVER_GRPC_BIND_ADDRESS: "0.0.0.0"
+      SERVER_GRPC_PORT: "7077"
+      SERVER_GRPC_INSECURE: "t"
+      SERVER_GRPC_BROADCAST_ADDRESS: 127.0.0.1:7077
+      SERVER_INTERNAL_CLIENT_INTERNAL_GRPC_BROADCAST_ADDRESS: 127.0.0.1:7077
+      SERVER_LOGGER_LEVEL: warn
+    ports:
+      - "127.0.0.1:${HATCHET_HTTP_PORT:-8888}:8888"
+      - "127.0.0.1:${HATCHET_GRPC_PORT:-7077}:7077"
+    volumes:
+      - hatchet_config:/config
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "wget -q -O- http://127.0.0.1:8888/api/ready >/dev/null || exit 1"
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
 volumes:
   postgres_data:
   qdrant_data:
   redis_data:
+  hatchet_config:

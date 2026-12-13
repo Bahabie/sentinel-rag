@@ -1,13 +1,53 @@
-"""Tenant-scoped document ingestion pipeline."""
+"""Tenant-scoped document ingestion pipeline, atomic publishing, tombstones, and circuit breaker."""
 
+from worker.app.ingestion.lifecycle import (
+    ALLOWED_TOMBSTONE_REASONS,
+    BreakerDecision,
+    DeleteCircuitBreakerPolicy,
+    DeleteCircuitBreakerTrippedError,
+    DocumentLifecycleService,
+    DocumentTombstonedError,
+    IngestionRejectedError,
+    ReconciliationResult,
+    ReconciliationService,
+    TombstoneReason,
+    TombstoneResult,
+    VersionPublishError,
+    acquire_document_lock,
+    assert_not_tombstoned,
+    publish_active_version,
+)
 from worker.app.ingestion.pipeline import (
+    IngestionMetadata,
     IngestionRequest,
     IngestionResult,
+    ScrubbedChunkSet,
     TenantIngestionPipeline,
+    validate_ingestion_metadata,
+    validate_ingestion_request,
 )
 
 __all__ = [
+    "ALLOWED_TOMBSTONE_REASONS",
+    "BreakerDecision",
+    "DeleteCircuitBreakerPolicy",
+    "DeleteCircuitBreakerTrippedError",
+    "DocumentLifecycleService",
+    "DocumentTombstonedError",
+    "IngestionMetadata",
+    "IngestionRejectedError",
     "IngestionRequest",
     "IngestionResult",
+    "ReconciliationResult",
+    "ReconciliationService",
+    "ScrubbedChunkSet",
     "TenantIngestionPipeline",
+    "TombstoneReason",
+    "TombstoneResult",
+    "VersionPublishError",
+    "acquire_document_lock",
+    "assert_not_tombstoned",
+    "publish_active_version",
+    "validate_ingestion_metadata",
+    "validate_ingestion_request",
 ]

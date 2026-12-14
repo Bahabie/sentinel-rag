@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
@@ -92,13 +93,15 @@ _MD_TABLE_SEP_LINE_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)+\s
 
 
 def _is_camelcase_code_identifier(span_text: str) -> bool:
-    """Return True for mid-word CamelCase tech identifiers (e.g. PgBouncer) vs human names."""
-    for word in span_text.split():
-        cleaned = word.strip(".,;:()[]{}\"'")
-        match = _CAMELCASE_TOKEN_RE.fullmatch(cleaned)
-        if match is not None and match.group(1).lower() not in _PATRONYMIC_PREFIXES:
-            return True
-    return False
+    """Return True for single-token mid-word CamelCase tech identifiers (e.g. PgBouncer)."""
+    words = span_text.split()
+    if len(words) != 1:
+        return False
+    cleaned = words[0].strip(".,;:()[]{}\"'")
+    if len(cleaned) < 4:
+        return False
+    match = _CAMELCASE_TOKEN_RE.fullmatch(cleaned)
+    return match is not None and match.group(1).lower() not in _PATRONYMIC_PREFIXES
 
 
 class PiiScrubbingError(RuntimeError):
@@ -313,13 +316,17 @@ def resolve_non_overlapping_spans(
             continue
         if item.entity_type == "PERSON" and _is_camelcase_code_identifier(raw_slice):
             continue
-        if len(raw_slice.encode("utf-8")) > MAX_PII_PLAINTEXT_BYTES:
-            continue
         if any(
             not (item.end <= ph_start or item.start >= ph_end)
             for ph_start, ph_end in existing_placeholder_ranges
         ):
             continue
+        if len(raw_slice.encode("utf-8")) > MAX_PII_PLAINTEXT_BYTES:
+            msg = (
+                f"Detected {item.entity_type} span exceeds MAX_PII_PLAINTEXT_BYTES "
+                f"({MAX_PII_PLAINTEXT_BYTES})."
+            )
+            raise PiiScrubbingError(msg)
         eligible.append(item)
 
     # Prefer higher confidence and longer entity spans (e.g. full EMAIL_ADDRESS over inner token),
@@ -408,6 +415,14 @@ class PresidioPiiScrubber:
             offset += len(line)
         return detections
 
+    def _analyze_filename(self, filename_text: str) -> list[RecognizerResult]:
+        """Analyze raw filename and an underscore-spaced shadow view with 1:1 index alignment."""
+        detections = list(self._analyze_text(filename_text))
+        if "_" in filename_text:
+            spaced_view = filename_text.replace("_", " ")
+            detections.extend(self._analyze_text(spaced_view))
+        return detections
+
     def scrub_document(
         self,
         *,
@@ -416,7 +431,10 @@ class PresidioPiiScrubber:
         title: str,
         parsed: ParsedDocument,
     ) -> ScrubOutcome:
-        """Scrub title, section headings, and parsed elements before chunking or enrichment."""
+        """Scrub title, filename, section headings, and parsed elements before chunking."""
+        normalized_title = unicodedata.normalize("NFC", title)
+        normalized_source_name = unicodedata.normalize("NFC", parsed.source_name)
+
         enc_key = derive_tenant_key(
             self._master_key,
             tenant_id=tenant_id,
@@ -432,7 +450,7 @@ class PresidioPiiScrubber:
 
         entries_by_hmac: dict[str, PendingVaultEntry] = {}
         hmac_by_token: dict[str, str] = {}
-        confirmed_surface_forms: dict[str, tuple[str, str]] = {}
+        confirmed_surface_forms: dict[str, tuple[str, str, str]] = {}
         counts: Counter[str] = Counter()
         section_cache: dict[str, tuple[str, Counter[str]]] = {}
 
@@ -475,8 +493,8 @@ class PresidioPiiScrubber:
                 )
             if len(canonical_entity) >= 3:
                 confirmed_surface_forms.setdefault(
-                    canonical_entity,
-                    (entity_type, placeholder),
+                    canonical_entity.casefold(),
+                    (canonical_entity, entity_type, placeholder),
                 )
             return placeholder
 
@@ -484,36 +502,48 @@ class PresidioPiiScrubber:
             raw_text: str,
             *,
             is_table: bool = False,
+            is_filename: bool = False,
         ) -> tuple[str, Counter[str]]:
             if not raw_text:
                 return raw_text, Counter()
-            detections = (
-                self._analyze_markdown_table(raw_text) if is_table else self._analyze_text(raw_text)
-            )
+            normalized_input = unicodedata.normalize("NFC", raw_text)
+            if is_table:
+                detections = self._analyze_markdown_table(normalized_input)
+            elif is_filename:
+                detections = self._analyze_filename(normalized_input)
+            else:
+                detections = self._analyze_text(normalized_input)
             spans = resolve_non_overlapping_spans(
-                raw_text,
+                normalized_input,
                 detections,
                 score_threshold=self._score_threshold,
             )
             if not spans:
-                return raw_text, Counter()
+                return normalized_input, Counter()
 
             local_counts: Counter[str] = Counter()
             pieces: list[str] = []
             cursor = 0
             for span in spans:
-                pieces.append(raw_text[cursor : span.start])
-                raw_entity = raw_text[span.start : span.end]
+                pieces.append(normalized_input[cursor : span.start])
+                raw_entity = normalized_input[span.start : span.end]
+                if is_filename and span.entity_type == "PERSON" and "_" in raw_entity:
+                    raw_entity = raw_entity.replace("_", " ")
                 placeholder = _register_entity(span.entity_type, raw_entity)
                 pieces.append(placeholder)
                 local_counts[span.entity_type] += 1
                 cursor = span.end
 
-            pieces.append(raw_text[cursor:])
+            pieces.append(normalized_input[cursor:])
             return "".join(pieces), local_counts
 
-        scrubbed_title, title_counts = _scrub_span_text(title)
+        scrubbed_title, title_counts = _scrub_span_text(normalized_title)
         counts.update(title_counts)
+        scrubbed_source_name, source_counts = _scrub_span_text(
+            normalized_source_name,
+            is_filename=True,
+        )
+        counts.update(source_counts)
 
         scrubbed_elements: list[ParsedElement] = []
         for el in parsed.elements:
@@ -548,29 +578,58 @@ class PresidioPiiScrubber:
         for _, sec_counts in section_cache.values():
             counts.update(sec_counts)
 
-        # Pass 2: Document-wide entity consistency sweep so PII confirmed in body prose cannot
-        # survive unredacted in terse titles, headings, or table cells lacking sentence grammar.
+        # Pass 2: Case-insensitive document-wide entity consistency sweep so PII confirmed in
+        # body prose cannot survive unredacted in ALL-CAPS titles, headings, filenames, or tables.
         if confirmed_surface_forms:
-            ordered_surfaces = sorted(confirmed_surface_forms.keys(), key=len, reverse=True)
+            ordered_surfaces = sorted(
+                confirmed_surface_forms.values(),
+                key=lambda item: len(item[0]),
+                reverse=True,
+            )
             surface_pattern = re.compile(
                 r"(?<![A-Za-z0-9_\[])(?:"
-                + "|".join(re.escape(s) for s in ordered_surfaces)
-                + r")(?![A-Za-z0-9_\]])"
+                + "|".join(re.escape(surface) for surface, _, _ in ordered_surfaces)
+                + r")(?![A-Za-z0-9_\]])",
+                re.IGNORECASE,
+            )
+            filename_surface_pattern = re.compile(
+                r"(?<![A-Za-z0-9\[])(?:"
+                + "|".join(
+                    re.escape(surface).replace(r"\ ", r"[ _]+")
+                    for surface, _, _ in ordered_surfaces
+                )
+                + r")(?![A-Za-z0-9\]])",
+                re.IGNORECASE,
             )
 
-            def _sweep_residual(text_val: str, *, record_count: bool) -> str:
+            def _sweep_residual(
+                text_val: str,
+                *,
+                record_count: bool,
+                is_filename: bool = False,
+            ) -> str:
                 if not text_val:
                     return text_val
                 protected_ranges = [
                     (m.start(), m.end()) for m in PLACEHOLDER_TOKEN_RE.finditer(text_val)
                 ]
+                active_pattern = filename_surface_pattern if is_filename else surface_pattern
                 out_parts: list[str] = []
                 pos = 0
-                for match in surface_pattern.finditer(text_val):
+                for match in active_pattern.finditer(text_val):
                     m_start, m_end = match.start(), match.end()
                     if any(not (m_end <= p_s or m_start >= p_e) for p_s, p_e in protected_ranges):
                         continue
-                    ent_type, token = confirmed_surface_forms[match.group(0)]
+                    raw_matched = match.group(0)
+                    lookup_key = (
+                        re.sub(r"[ _]+", " ", raw_matched).casefold()
+                        if is_filename
+                        else raw_matched.casefold()
+                    )
+                    resolved_entry = confirmed_surface_forms.get(lookup_key)
+                    if resolved_entry is None:
+                        continue
+                    _, ent_type, token = resolved_entry
                     out_parts.append(text_val[pos:m_start])
                     out_parts.append(token)
                     if record_count:
@@ -582,6 +641,11 @@ class PresidioPiiScrubber:
                 return "".join(out_parts)
 
             scrubbed_title = _sweep_residual(scrubbed_title, record_count=True)
+            scrubbed_source_name = _sweep_residual(
+                scrubbed_source_name,
+                record_count=True,
+                is_filename=True,
+            )
             swept_sections: dict[str, str] = {}
             final_elements: list[ParsedElement] = []
             for el in scrubbed_elements:
@@ -605,7 +669,7 @@ class PresidioPiiScrubber:
 
         # Drop rasterized page_images so unscrubbed rendered PDF pixels never propagate downstream
         scrubbed_doc = ParsedDocument(
-            source_name=parsed.source_name,
+            source_name=scrubbed_source_name,
             mime_type=parsed.mime_type,
             parser_name=parsed.parser_name,
             parser_version=parsed.parser_version,

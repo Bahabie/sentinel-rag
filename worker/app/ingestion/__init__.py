@@ -14,6 +14,7 @@ from worker.app.ingestion.lifecycle import (
     TombstoneResult,
     VersionPublishError,
     acquire_document_lock,
+    acquire_reconcile_lock,
     assert_not_tombstoned,
     publish_active_version,
 )
@@ -46,6 +47,7 @@ __all__ = [
     "TombstoneResult",
     "VersionPublishError",
     "acquire_document_lock",
+    "acquire_reconcile_lock",
     "assert_not_tombstoned",
     "publish_active_version",
     "validate_ingestion_metadata",

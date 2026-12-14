@@ -21,6 +21,7 @@ from worker.app.pii.crypto import (
     derive_tenant_key,
     encrypt_pii_value,
 )
+from worker.app.workflows.worker_main import validate_worker_transport_security
 
 
 def _random_master_key() -> bytes:
@@ -115,6 +116,7 @@ def test_master_key_validation_rejects_weak_malformed_and_production_placeholder
     settings = PiiVaultSettings(
         environment="production",
         pii_vault_encryption_key=SecretStr(valid_b64),
+        hatchet_client_tls_strategy="tls",
     )
     assert len(settings.master_key_bytes()) == 32
     assert valid_b64 not in repr(settings)
@@ -142,4 +144,32 @@ def test_master_key_validation_rejects_weak_malformed_and_production_placeholder
         PiiVaultSettings(
             environment="production",
             pii_vault_encryption_key=SecretStr(template_key),
+            hatchet_client_tls_strategy="tls",
         )
+
+    # Non-canonical base64 padding bits ('N' vs 'M') decode to the identical 32-byte placeholder
+    # and must still fail closed in production/staging via FORBIDDEN_DECODED_PII_KEYS.
+    non_canonical_padding_key = "bG9jYWwtZGV2LW9ubHktcGlpLXZhdWx0LTMyYnl0ZXN="
+    assert decode_and_validate_master_key(non_canonical_padding_key) == (
+        b"local-dev-only-pii-vault-32bytes"
+    )
+    with pytest.raises(ValidationError, match="Committed placeholder PII_VAULT_ENCRYPTION_KEY"):
+        PiiVaultSettings(
+            environment="production",
+            pii_vault_encryption_key=SecretStr(non_canonical_padding_key),
+            hatchet_client_tls_strategy="tls",
+        )
+
+    # Plaintext HATCHET_CLIENT_TLS_STRATEGY=none must fail closed in production/staging.
+    with pytest.raises(ValidationError, match="HATCHET_CLIENT_TLS_STRATEGY='none' is forbidden"):
+        PiiVaultSettings(
+            environment="production",
+            pii_vault_encryption_key=SecretStr(valid_b64),
+            hatchet_client_tls_strategy="none",
+        )
+
+    with pytest.raises(RuntimeError, match="HATCHET_CLIENT_TLS_STRATEGY='none'"):
+        validate_worker_transport_security(environment="production", tls_strategy="none")
+    with pytest.raises(RuntimeError, match="HATCHET_CLIENT_TLS_STRATEGY='none'"):
+        validate_worker_transport_security(environment="staging", tls_strategy="NONE")
+    validate_worker_transport_security(environment="local", tls_strategy="none")

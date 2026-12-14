@@ -5,18 +5,25 @@ from __future__ import annotations
 import base64
 import os
 import socket
+import unicodedata
 from typing import Any
 from uuid import uuid4
 
 import pytest
 import spacy.util
+from presidio_analyzer import RecognizerResult
 from pydantic import SecretStr
 
 import worker.app.pii.scrubber as scrubber_mod
 from worker.app.parsers.types import NormalizedBBox, ParsedDocument, ParsedElement, ParsedPageImage
 from worker.app.pii.config import PiiVaultSettings
-from worker.app.pii.crypto import PLACEHOLDER_TOKEN_RE
-from worker.app.pii.scrubber import PiiScrubbingError, PresidioPiiScrubber, build_offline_analyzer
+from worker.app.pii.crypto import MAX_PII_PLAINTEXT_BYTES, PLACEHOLDER_TOKEN_RE
+from worker.app.pii.scrubber import (
+    PiiScrubbingError,
+    PresidioPiiScrubber,
+    build_offline_analyzer,
+    resolve_non_overlapping_spans,
+)
 
 
 def _test_pii_settings() -> PiiVaultSettings:
@@ -191,3 +198,94 @@ def test_offline_analyzer_fails_closed_when_spacy_model_is_missing(
     monkeypatch.setattr(scrubber_mod, "_CACHED_ANALYZER", None)
     with pytest.raises(PiiScrubbingError, match="refusing runtime download"):
         build_offline_analyzer()
+
+
+def test_scrubber_redacts_multiword_camelcase_all_caps_nfd_filenames_and_oversized() -> None:
+    """Multi-word CamelCase names, PhD suffixes, ALL-CAPS/NFD titles, and filenames scrub."""
+    settings = _test_pii_settings()
+    scrubber = PresidioPiiScrubber(settings, score_threshold=0.5)
+    tenant_id = uuid4()
+    doc_id = uuid4()
+
+    nfd_title = unicodedata.normalize(
+        "NFD",
+        "EXECUTIVE PAYROLL: MARIA DELRIO & JOSÉ GARCÍA",
+    )
+    parsed = ParsedDocument(
+        source_name="Payroll_Maria_DelRio_453-29-8174.pdf",
+        mime_type="application/pdf",
+        parser_name="docling",
+        parser_version="2.x",
+        page_count=1,
+        elements=(
+            ParsedElement(
+                kind="heading",
+                text="SECTION 1: JANE DOE, PHD AND MARIA DELRIO",
+                section_path=("SECTION 1: JANE DOE, PHD AND MARIA DELRIO",),
+                heading_level=1,
+                reading_order=0,
+                page_no=1,
+                bboxes=(),
+            ),
+            ParsedElement(
+                kind="paragraph",
+                text=(
+                    "Lead engineer Maria DelRio and reviewer Jane Doe, PhD collaborated with "
+                    "José García on PgBouncer transaction pooling. SSN: 453-29-8174."
+                ),
+                section_path=("SECTION 1: JANE DOE, PHD AND MARIA DELRIO",),
+                heading_level=None,
+                reading_order=1,
+                page_no=1,
+                bboxes=(),
+            ),
+        ),
+        page_images=(),
+    )
+
+    outcome = scrubber.scrub_document(
+        tenant_id=tenant_id,
+        document_id=doc_id,
+        title=nfd_title,
+        parsed=parsed,
+    )
+
+    combined = "\n".join(
+        [
+            outcome.title,
+            outcome.document.source_name,
+            *(el.text for el in outcome.document.elements),
+            *(part for el in outcome.document.elements for part in el.section_path),
+        ]
+    )
+    for forbidden in (
+        "Maria DelRio",
+        "MARIA DELRIO",
+        "Maria_DelRio",
+        "Jane Doe",
+        "JANE DOE",
+        "José García",
+        "JOSÉ GARCÍA",
+        "453-29-8174",
+    ):
+        assert forbidden not in combined, f"Unredacted PII {forbidden!r} survived scrubbing"
+
+    # Single-token CamelCase tech identifier 'PgBouncer' must remain preserved
+    assert "PgBouncer" in outcome.document.elements[1].text
+
+    # Oversized PII spans (> MAX_PII_PLAINTEXT_BYTES) must fail closed rather than failing open
+    oversized_text = "A" * (MAX_PII_PLAINTEXT_BYTES + 32)
+    oversized_detection = [
+        RecognizerResult(
+            entity_type="PERSON",
+            start=0,
+            end=len(oversized_text),
+            score=0.95,
+        )
+    ]
+    with pytest.raises(PiiScrubbingError, match="MAX_PII_PLAINTEXT_BYTES"):
+        resolve_non_overlapping_spans(
+            oversized_text,
+            oversized_detection,
+            score_threshold=0.5,
+        )

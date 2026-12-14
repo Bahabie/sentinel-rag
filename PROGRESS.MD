@@ -62,9 +62,9 @@ Remediated all findings from the Phase 2A `security-audit` (2 High, 4 Medium, 1 
 - `uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app`: Zero lint, format, or strict type errors (`mypy backend/tests worker/tests` also clean).
 - Note: DB-touching gates must run outside the agent sandbox (sandbox blocks local TCP to Postgres/PgBouncer and the Colima Docker context).
 
-### Phase 2B — PII Pseudonymization Vault, Hatchet Durable DAG & Lifecycle Controls (Implemented — 2026-12-13; Pending Security Audit)
+### Phase 2B — PII Pseudonymization Vault, Hatchet Durable DAG & Lifecycle Controls (Completed — 2026-12-13)
 - **RLS-Enforced PII Vault & Tombstone Schema (`backend/app/db/models.py`, `backend/alembic/versions/0003_pii_vault_and_tombstones_rls.py`, `.agents/skills/rls-audit/check_rls.py`)**:
-  - Added `pii_vault_entries` and `document_tombstones` with `ENABLE` + `FORCE ROW LEVEL SECURITY`, composite tenant keys/FKs, append-only runtime grants, and a locked-down `SECURITY DEFINER` erasure function (`SET search_path = pg_catalog, public`, bound tenant check, atomic `audit_logs` write).
+  - Added `pii_vault_entries` and `document_tombstones` with `ENABLE` + `FORCE ROW LEVEL SECURITY`, composite tenant keys/FKs, append-only runtime grants, and a locked-down `SECURITY DEFINER` erasure function (`SET search_path = pg_catalog, public, pg_temp`, bound active-tenant check, atomic `audit_logs` write).
   - Extended `documents` with atomic `active_version_num`/`active_version_id` pointers, `"deleted"` status, and a partial unique content-hash index excluding deleted documents.
   - `check_rls.py` passes across all 7 tenant-scoped tables and the `SECURITY DEFINER` erasure function.
 - **Offline Microsoft Presidio PII Scrubber & HKDF/AES-256-GCM Vault (`worker/app/pii/`)**:
@@ -73,14 +73,28 @@ Remediated all findings from the Phase 2A `security-audit` (2 High, 4 Medium, 1 
 - **Hatchet v1 Durable DAG & Fair Queueing (`docker-compose.yml`, `worker/app/workflows/`)**:
   - Pinned `ghcr.io/hatchet-dev/hatchet/hatchet-lite:v0.116.5` by digest (`~34.2 MiB` idle RSS, `127.0.0.1:8888`/`7077`, Postgres msgqueue) and built the 3-step DAG (`parse_document` -> `scrub_pii_and_chunk` -> `persist_and_swap_version`) with `GROUP_ROUND_ROBIN` keyed on `input.tenant_id` and `0600` AES-256-GCM encrypted `.data/staging/` artifact transfer.
 - **Lifecycle Controls, Tests & ADRs (`worker/app/ingestion/lifecycle.py`, `worker/tests/`, `docs/decisions/`)**:
-  - Implemented atomic `active_version` swap, `DOCUMENT_DELETED` tombstone anti-resurrection guard, and `ReconciliationService` Delete Circuit Breaker (`>= 10` active docs, trip on `> 25%` delete or drop to `0`, logging `decision="deny"`).
-  - Authored `ADR-005` and `ADR-006`; verified `44 passed` (including live Hatchet E2E with `RUN_LIVE_HATCHET_TESTS=1`), zero warnings, `ruff`, and strict `mypy` across 40 source files.
+  - Implemented atomic `active_version` swap, `DOCUMENT_DELETED` tombstone anti-resurrection guard, and `ReconciliationService` Delete Circuit Breaker.
+  - Authored `ADR-005` and `ADR-006`.
+
+### Phase 2B.1 — Post-Audit Security Hardening (Completed — 2026-12-14)
+Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 Low, and 4 observations):
+- **`SECURITY DEFINER` `pg_temp` Lockdown, `0003` Downgrade Fix & Catalog Audit (High)**: Pinned `SET search_path = pg_catalog, public, pg_temp` (forcing `pg_temp` last) in `public.erase_pii_vault_entries`, schema-qualified operators (`OPERATOR(pg_catalog.=)`, `OPERATOR(pg_catalog.!~)`), enforced `public.tenants.is_active IS TRUE` and 64-char lowercase hex HMAC validation, fixed `0003` transactional `downgrade()` under `FORCE RLS` / `ON DELETE RESTRICT` (verified via live downgrade to `0002` and clean upgrade to `head`), hardened `deploy/postgres/bootstrap/10-hatchet-db.sh` with idempotent `REVOKE ALL ON DATABASE sentinel FROM PUBLIC, :"hatchet_user"`, and updated `.agents/skills/rls-audit/check_rls.py` to require exact `["pg_catalog", "public", "pg_temp"]` token order plus zero `TEMP`/`CREATE` privileges for `PUBLIC` and `app_user`.
+- **Detokenization Document-Level ACL Gate & Multi-Version Subject Erasure (High)**: Made `document_id: UUID` mandatory in `detokenize_for_authorized_actor`, added the async `document_authorizer` hook for Phase 3 OpenFGA `BatchCheck` wiring (failing closed with audited `decision="deny"`), restricted lookups via `JOIN documents` (`status == "ready"`) and `NOT EXISTS document_tombstones`, recorded `resolved_document_ids` in `AuditLog.details_json`, and updated `erase_pii_for_subject` to purge matching subject HMACs across all distinct `key_version`s present in `pii_vault_entries`.
+- **Zero-PII Exception Sanitization, Filename/ALL-CAPS/NFD Scrubbing & Title Refresh (High/Medium)**: Sanitized `_guard_non_retryable` (`from None`) so raw filenames and `ValidationError` `input_value` strings never leak into Hatchet's unencrypted database; scrubbed `parsed.source_name` (`filename`) before `ContextEnricher`; NFC-normalized `title` and `source_name`; restricted `_is_camelcase_code_identifier` to single-token identifiers (`len == 1`, `>= 4` chars) so names like `"Maria DelRio"` and `"Jane Doe, PhD"` are redacted; failed closed (`PiiScrubbingError`) on spans exceeding `MAX_PII_PLAINTEXT_BYTES`; made Pass 2 residual sweeps case-insensitive (`casefold()` + `re.IGNORECASE`); and updated `TenantIngestionPipeline.persist_and_publish` to refresh `documents.title` on unchanged-body re-ingestions.
+- **Delete Circuit Breaker Concurrency, Rolling-Window & Zero-Drop Hardening (High)**: Enforced `zero_document_drop` on any 100% wipe (`active_count >= 1`, retaining `min_corpus` solely for `max_fraction`), made `connector_id: str` mandatory, serialized reconciliation per `(tenant_id, connector_id)` inside a single `pg_advisory_xact_lock`-guarded transaction counting strictly `Document.status == "ready"` rows, and incorporated rolling 24-hour `connector_sync` tombstones into both `proposed_deletions` and `active_count` to defeat iterative ratcheting.
+- **Run-Scoped Staging Isolation, Zero Post-Erasure Retention & Short-Circuit Tombstone Guard (Medium)**: Added `run_id: UUID` to `StagedArtifactRef` and `IngestionWorkflowInput` (`<root>/<tenant_hex>/<doc_hex>/<run_hex>/` + AES-256-GCM AAD), immediately unlinked `request.bin` and `parsed.bin` once `scrubbed.bin` is persisted, cleaned up run artifacts on permanent step/enqueue failures, purged `<root>/<tenant_hex>/<doc_hex>` during `DocumentLifecycleService.delete_document` and `erase_pii_for_document`, launched a periodic daemon `purge_stale()` sweeper (with empty-directory pruning) in `worker_main.py`, and enforced `verify_short_circuit_still_live` (`acquire_document_lock` + `assert_not_tombstoned`) on Step 3 short-circuited DAG runs.
+- **Decoded Key Validation & Production TLS Guard (Low)**: Validated decoded 32-byte keys against `FORBIDDEN_DECODED_PII_KEYS` (closing non-canonical base64 padding-bit bypasses) and failed closed when `HATCHET_CLIENT_TLS_STRATEGY=none` in `staging` or `production`.
+- **Security Regression Suite & Verification Results (2026-12-14)**:
+  - `uv run alembic -c backend/alembic.ini downgrade 0002_ingestion_chunks_rls && uv run alembic -c backend/alembic.ini upgrade head`: Clean downgrade and re-apply of hardened `0003_pii_vault_tombstones_rls`.
+  - `uv run python .agents/skills/rls-audit/check_rls.py`: Passed (`exit 0`) across all 7 tenant-scoped tables, `TEMP`/`CREATE` revocations, and `search_path = pg_catalog, public, pg_temp`.
+  - `RUN_LIVE_HATCHET_TESTS=1 uv run pytest backend/tests worker/tests -v`: `48 passed` (`13` backend + `35` worker, including 4 new multi-vector security regression suites and live Hatchet E2E fair queueing) in ~35.9s with zero warnings.
+  - `uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app`: Zero lint, format, or strict type errors across 54 source and test files.
 
 ## Active Blockers
 - None.
 
-## Next Concrete Step — Phase 2B Security Audit -> Phase 3 (Hybrid Retrieval, OpenFGA BatchCheck & Reranking)
-- **Immediate Gate**: Run read-only `security-audit` on Phase 2B files (`0003`, `worker/app/pii/`, `worker/app/ingestion/lifecycle.py`, `worker/app/workflows/`), remediate any findings, and commit Phase 2B to `main`.
+## Next Concrete Step — Commit Phase 2B + 2B.1 -> Phase 3 (Hybrid Retrieval, OpenFGA BatchCheck & Reranking)
+- **Immediate Gate**: Commit Phase 2B + Phase 2B.1 post-audit security hardening to `main` and begin Phase 3.
 - **Phase 3 In-Scope Deliverables**:
   - Qdrant Tiered Multi-Tenancy (`m=0`, `payload_m=16`, `is_tenant: true`) with Dense + Sparse/BM25 hybrid retrieval and Reciprocal Rank Fusion (RRF).
   - OpenFGA `BatchCheck` post-ANN / pre-rerank document authorization filtering.

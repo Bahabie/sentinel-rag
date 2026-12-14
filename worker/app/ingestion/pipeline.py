@@ -28,6 +28,7 @@ from worker.app.dedup.hashing import (
     compute_deterministic_version_id,
 )
 from worker.app.ingestion.lifecycle import (
+    VersionPublishError,
     acquire_document_lock,
     assert_not_tombstoned,
     publish_active_version,
@@ -491,6 +492,9 @@ class TenantIngestionPipeline:
                     version_num=latest_version.version_num,
                     entries=scrubbed.vault_entries,
                 )
+                if doc_row is not None and doc_row.title != scrubbed.scrubbed_title:
+                    doc_row.title = scrubbed.scrubbed_title
+                    await write_session.flush()
                 if doc_row is not None and doc_row.active_version_id != latest_version.id:
                     expected_p = sum(1 for r in latest_chunks if r.chunk_level == "parent")
                     expected_c = sum(1 for r in latest_chunks if r.chunk_level == "child")
@@ -680,6 +684,52 @@ class TenantIngestionPipeline:
                 pii_redaction_count=total_redactions,
                 pii_redactions_by_type=dict(scrubbed.redaction_counts),
             )
+
+    async def verify_short_circuit_still_live(
+        self,
+        *,
+        tenant_id: UUID,
+        document_id: UUID,
+        expected_version_id: UUID,
+    ) -> None:
+        """Acquire document lock and fail closed if tombstoned or deactivated mid-flight."""
+        if not isinstance(tenant_id, UUID) or tenant_id == NIL_UUID:
+            raise ValueError("tenant_id must be a non-nil UUID.")
+        if not isinstance(document_id, UUID) or document_id == NIL_UUID:
+            raise ValueError("document_id must be a non-nil UUID.")
+        if not isinstance(expected_version_id, UUID) or expected_version_id == NIL_UUID:
+            raise ValueError("expected_version_id must be a non-nil UUID.")
+
+        async with tenant_scoped_session(
+            tenant_id=tenant_id,
+            session_factory=self._session_factory,
+        ) as session:
+            await acquire_document_lock(
+                session,
+                tenant_id=tenant_id,
+                document_id=document_id,
+            )
+            await assert_not_tombstoned(
+                session,
+                tenant_id=tenant_id,
+                document_id=document_id,
+            )
+            doc_row = await session.scalar(
+                select(Document).where(
+                    Document.tenant_id == tenant_id,
+                    Document.id == document_id,
+                )
+            )
+            if (
+                doc_row is None
+                or doc_row.status != "ready"
+                or doc_row.active_version_id != expected_version_id
+            ):
+                msg = (
+                    f"Short-circuited version {expected_version_id} for document "
+                    f"{document_id} is no longer the live ready active_version."
+                )
+                raise VersionPublishError(msg)
 
     async def ingest(self, request: IngestionRequest) -> IngestionResult:
         """Parse, scrub PII, chunk, diff, and atomically publish a document version under RLS."""

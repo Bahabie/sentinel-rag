@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -30,12 +30,13 @@ def _check_sha256_hex(value: str, *, label: str) -> str:
 
 
 class StagedArtifactRef(BaseModel):
-    """Reference to an AES-256-GCM encrypted staging file bound to (tenant_id, document_id)."""
+    """Reference to an AES-256-GCM encrypted staging file bound to (tenant, document, run)."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     tenant_id: UUID
     document_id: UUID
+    run_id: UUID
     raw_bytes_sha256: str
     kind: ArtifactKind
 
@@ -48,6 +49,11 @@ class StagedArtifactRef(BaseModel):
     @classmethod
     def validate_document_id(cls, value: UUID) -> UUID:
         return _check_non_nil_uuid(value, label="document_id")
+
+    @field_validator("run_id")
+    @classmethod
+    def validate_run_id(cls, value: UUID) -> UUID:
+        return _check_non_nil_uuid(value, label="run_id")
 
     @field_validator("raw_bytes_sha256")
     @classmethod
@@ -62,9 +68,22 @@ class IngestionWorkflowInput(BaseModel):
 
     tenant_id: UUID
     document_id: UUID
+    run_id: UUID
     raw_bytes_sha256: str
     request_ref: StagedArtifactRef
     connector_id: str | None = Field(default=None, max_length=128)
+
+    @model_validator(mode="before")
+    @classmethod
+    def populate_run_id_from_ref(cls, data: Any) -> Any:
+        """Default run_id from request_ref when constructing from an existing ref."""
+        if isinstance(data, dict) and "run_id" not in data:
+            req_ref = data.get("request_ref")
+            if isinstance(req_ref, StagedArtifactRef):
+                return {**data, "run_id": req_ref.run_id}
+            if isinstance(req_ref, dict) and "run_id" in req_ref:
+                return {**data, "run_id": req_ref["run_id"]}
+        return data
 
     @field_validator("tenant_id")
     @classmethod
@@ -76,6 +95,11 @@ class IngestionWorkflowInput(BaseModel):
     def validate_document_id(cls, value: UUID) -> UUID:
         return _check_non_nil_uuid(value, label="document_id")
 
+    @field_validator("run_id")
+    @classmethod
+    def validate_run_id(cls, value: UUID) -> UUID:
+        return _check_non_nil_uuid(value, label="run_id")
+
     @field_validator("raw_bytes_sha256")
     @classmethod
     def validate_raw_sha(cls, value: str) -> str:
@@ -83,10 +107,11 @@ class IngestionWorkflowInput(BaseModel):
 
     @model_validator(mode="after")
     def validate_ref_alignment(self) -> IngestionWorkflowInput:
-        """Ensure staged request reference matches root workflow tenant/document/hash."""
+        """Ensure staged request reference matches root workflow tenant/document/run/hash."""
         if (
             self.request_ref.tenant_id != self.tenant_id
             or self.request_ref.document_id != self.document_id
+            or self.request_ref.run_id != self.run_id
             or self.request_ref.raw_bytes_sha256 != self.raw_bytes_sha256
             or self.request_ref.kind != "request"
         ):

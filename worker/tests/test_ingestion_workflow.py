@@ -35,7 +35,13 @@ from backend.app.db.models import (
 )
 from backend.app.db.session import dispose_runtime_engine, tenant_scoped_session
 from worker.app.config import WorkerSettings
-from worker.app.ingestion import IngestionRequest, TenantIngestionPipeline
+from worker.app.ingestion import (
+    DocumentLifecycleService,
+    DocumentTombstonedError,
+    IngestionRequest,
+    TenantIngestionPipeline,
+)
+from worker.app.parsers.base import DocumentParseError
 from worker.app.parsers.docling_parser import DoclingParser
 from worker.app.parsers.types import ParsedDocument
 from worker.app.workflows import (
@@ -53,6 +59,7 @@ from worker.app.workflows import (
     scrub_pii_and_chunk_step,
 )
 from worker.app.workflows.ingestion_workflow import _guard_non_retryable
+from worker.app.workflows.worker_main import start_periodic_staging_sweeper
 
 
 def _offline_hatchet_client() -> Hatchet:
@@ -99,8 +106,32 @@ async def test_dag_spec_fair_queueing_wiring_and_non_retryable_mapping(
     async def _raise_staging_tamper() -> None:
         raise StagingIntegrityError("forged tenant_id")
 
-    with pytest.raises(NonRetryableException, match="StagingIntegrityError"):
+    with pytest.raises(NonRetryableException, match="StagingIntegrityError") as exc_info:
         await _guard_non_retryable(_raise_staging_tamper)
+    assert exc_info.value.__cause__ is None
+    assert "forged tenant_id" not in str(exc_info.value)
+
+    # Raw PII in filenames or parser errors must NEVER leak into NonRetryableException
+    async def _raise_pii_filename_parse_error() -> None:
+        raise DocumentParseError(
+            "Docling failed to parse 'Tax_Jane_Doe_453-29-8174.pdf': corrupt trailer"
+        )
+
+    cleaned_called = False
+
+    def _mark_cleaned() -> None:
+        nonlocal cleaned_called
+        cleaned_called = True
+
+    with pytest.raises(NonRetryableException, match="DocumentParseError") as pii_exc:
+        await _guard_non_retryable(
+            _raise_pii_filename_parse_error,
+            on_permanent_error=_mark_cleaned,
+        )
+    assert cleaned_called is True
+    assert pii_exc.value.__cause__ is None
+    for secret in ("Jane_Doe", "453-29-8174", "corrupt trailer"):
+        assert secret not in str(pii_exc.value)
 
 
 @asynccontextmanager
@@ -239,19 +270,45 @@ async def test_encrypted_staging_zero_pii_contracts_and_checkpoint_retry_recover
 
     wf_input = prepare_and_stage_request(request, deps=deps)
     parse_out = await parse_document_step(wf_input, deps=deps)
-    scrub_out = await scrub_pii_and_chunk_step(wf_input, parse_out, deps=deps)
     assert spy_parser.parse_calls == 1
 
-    # 1. Verify staged files on disk are 0600 ciphertext and step JSON contracts carry zero PII
-    staged_files = list(staging.root_dir.rglob("*.bin"))
-    assert len(staged_files) == 3
-    for sf in staged_files:
+    # 1. After Step 1, request.bin + parsed.bin exist under <tenant>/<doc>/<run>/ as 0600 ciphertext
+    pre_scrub_files = list(staging.root_dir.rglob("*.bin"))
+    assert len(pre_scrub_files) == 2
+    for sf in pre_scrub_files:
         file_mode = stat.S_IMODE(sf.stat().st_mode)
         assert file_mode == 0o600
         raw_disk_bytes = sf.read_bytes()
         assert secret_email.encode("utf-8") not in raw_disk_bytes
         assert secret_ssn.encode("utf-8") not in raw_disk_bytes
         assert b"Jane Doe" not in raw_disk_bytes
+
+    # 2. Tampering with tenant_id in workflow payload fails AES-GCM authentication
+    forged_ref = wf_input.request_ref.model_copy(update={"tenant_id": tenant_b})
+    forged_input = IngestionWorkflowInput(
+        tenant_id=tenant_b,
+        document_id=doc_id,
+        run_id=wf_input.run_id,
+        raw_bytes_sha256=wf_input.raw_bytes_sha256,
+        request_ref=forged_ref,
+    )
+    with pytest.raises((FileNotFoundError, StagingIntegrityError)):
+        await parse_document_step(forged_input, deps=deps)
+
+    # Even if an attacker copied Tenant A's encrypted .bin file into Tenant B's run staging folder,
+    # HKDF subkey + run-bound AAD verification rejects it with StagingIntegrityError!
+    req_filename = f"{wf_input.raw_bytes_sha256}.request.bin"
+    src_bin = staging.root_dir / tenant_a.hex / doc_id.hex / wf_input.run_id.hex / req_filename
+    dst_dir = staging.root_dir / tenant_b.hex / doc_id.hex / wf_input.run_id.hex
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    (dst_dir / src_bin.name).write_bytes(src_bin.read_bytes())
+    with pytest.raises(StagingIntegrityError, match="AES-256-GCM authentication failed"):
+        await parse_document_step(forged_input, deps=deps)
+
+    # Step 2 writes scrubbed.bin and IMMEDIATELY unlinks raw-PII request.bin and parsed.bin!
+    scrub_out = await scrub_pii_and_chunk_step(wf_input, parse_out, deps=deps)
+    post_scrub_files = list(staging.root_dir.rglob("*.bin"))
+    assert [f.name for f in post_scrub_files] == [f"{wf_input.raw_bytes_sha256}.scrubbed.bin"]
 
     serialized_contracts = "\n".join(
         [
@@ -262,27 +319,6 @@ async def test_encrypted_staging_zero_pii_contracts_and_checkpoint_retry_recover
     )
     for forbidden in (secret_email, secret_ssn, "Jane Doe", "Onboarding"):
         assert forbidden not in serialized_contracts
-
-    # 2. Tampering with tenant_id in workflow payload fails AES-GCM authentication
-    forged_ref = wf_input.request_ref.model_copy(update={"tenant_id": tenant_b})
-    forged_input = IngestionWorkflowInput(
-        tenant_id=tenant_b,
-        document_id=doc_id,
-        raw_bytes_sha256=wf_input.raw_bytes_sha256,
-        request_ref=forged_ref,
-    )
-    with pytest.raises((FileNotFoundError, StagingIntegrityError)):
-        await parse_document_step(forged_input, deps=deps)
-
-    # Even if an attacker copied Tenant A's encrypted .bin file into Tenant B's staging folder,
-    # HKDF subkey + AAD verification rejects it with StagingIntegrityError!
-    req_filename = f"{wf_input.raw_bytes_sha256}.request.bin"
-    src_bin = staging.root_dir / tenant_a.hex / doc_id.hex / req_filename
-    dst_dir = staging.root_dir / tenant_b.hex / doc_id.hex
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    (dst_dir / src_bin.name).write_bytes(src_bin.read_bytes())
-    with pytest.raises(StagingIntegrityError, match="AES-256-GCM authentication failed"):
-        await parse_document_step(forged_input, deps=deps)
 
     # 3. First Step 3 attempt hits transient glitch; staged scrubbed artifact survives for retry
     with pytest.raises(ConnectionError, match="Simulated transient PgBouncer drop"):
@@ -295,8 +331,114 @@ async def test_encrypted_staging_zero_pii_contracts_and_checkpoint_retry_recover
     assert publish_out.document_unchanged is False
     assert publish_out.pii_redaction_count >= 3
 
-    # Staged files for tenant_a/doc_id were purged upon successful publish
+    # Staged run & empty parent dirs for tenant_a/doc_id were purged upon successful publish
     assert not (staging.root_dir / tenant_a.hex / doc_id.hex).exists()
+
+
+async def test_run_scoped_staging_isolation_error_cleanup_and_short_circuit_tombstone_guard(
+    workflow_tenants: dict[str, UUID],
+    tmp_path: Path,
+) -> None:
+    """Concurrent runs isolate files; permanent errors clean up; Step 3 checks tombstones."""
+    tenant_a = workflow_tenants["tenant_a"]
+    doc_id = uuid4()
+    staging = EncryptedStagingStore(root_dir=tmp_path / "run_isolated_staging")
+    pipeline = TenantIngestionPipeline()
+    deps = StepDependencies(pipeline=pipeline, staging=staging)
+
+    # 1. Permanent parse error (missing %PDF- header) cleans up staged request.bin & empty dirs
+    bad_req = IngestionRequest(
+        tenant_id=tenant_a,
+        document_id=uuid4(),
+        title="Corrupt PDF",
+        source_uri="s3://falcon/corrupt.pdf",
+        filename="corrupt.pdf",
+        mime_type="application/pdf",
+        content=b"NOT_A_VALID_PDF_HEADER",
+        created_by="ops@falcon.example",
+    )
+    bad_wf_input = prepare_and_stage_request(bad_req, deps=deps)
+    with pytest.raises(DocumentParseError):
+        await parse_document_step(bad_wf_input, deps=deps)
+    assert list(staging.root_dir.rglob("*.bin")) == []
+    assert not (staging.root_dir / tenant_a.hex).exists()
+
+    # 2. Two concurrent runs on the SAME (tenant_a, doc_id) isolate artifacts by run_id
+    req_v1 = IngestionRequest(
+        tenant_id=tenant_a,
+        document_id=doc_id,
+        title="Concurrent Run Doc",
+        source_uri="s3://falcon/run.md",
+        filename="run.md",
+        mime_type="text/markdown",
+        content=b"# 1. Run One\n\nVersion one payload.",
+        created_by="ops@falcon.example",
+    )
+    req_v2 = IngestionRequest(
+        tenant_id=tenant_a,
+        document_id=doc_id,
+        title="Concurrent Run Doc",
+        source_uri="s3://falcon/run.md",
+        filename="run.md",
+        mime_type="text/markdown",
+        content=b"# 1. Run Two\n\nVersion two updated payload.",
+        created_by="ops@falcon.example",
+    )
+    in_1 = prepare_and_stage_request(req_v1, deps=deps)
+    in_2 = prepare_and_stage_request(req_v2, deps=deps)
+    assert in_1.run_id != in_2.run_id
+
+    p1 = await parse_document_step(in_1, deps=deps)
+    p2 = await parse_document_step(in_2, deps=deps)
+    s1 = await scrub_pii_and_chunk_step(in_1, p1, deps=deps)
+    s2 = await scrub_pii_and_chunk_step(in_2, p2, deps=deps)
+
+    # Finishing Run 1 deletes ONLY Run 1's <run_hex>, leaving Run 2's scrubbed.bin intact!
+    out_1 = await persist_and_swap_version_step(in_1, s1, deps=deps)
+    assert out_1.version_num == 1
+    assert not (staging.root_dir / tenant_a.hex / doc_id.hex / in_1.run_id.hex).exists()
+    assert (staging.root_dir / tenant_a.hex / doc_id.hex / in_2.run_id.hex).exists()
+
+    out_2 = await persist_and_swap_version_step(in_2, s2, deps=deps)
+    assert out_2.version_num == 2
+    assert not (staging.root_dir / tenant_a.hex / doc_id.hex).exists()
+
+    # 3. Short-circuit tombstone race: Step 1 short-circuits on identical v2 bytes, then document
+    # is tombstoned before Step 3 runs -> Step 3 MUST fail closed with DocumentTombstonedError!
+    in_sc = prepare_and_stage_request(req_v2, deps=deps)
+    p_sc = await parse_document_step(in_sc, deps=deps)
+    assert p_sc.skipped is True
+    s_sc = await scrub_pii_and_chunk_step(in_sc, p_sc, deps=deps)
+
+    lifecycle = DocumentLifecycleService(staging_dir=staging.root_dir)
+    await lifecycle.delete_document(
+        tenant_id=tenant_a,
+        document_id=doc_id,
+        deleted_by="dpo@falcon.example",
+        reason="gdpr_erasure",
+    )
+    with pytest.raises(DocumentTombstonedError):
+        await persist_and_swap_version_step(in_sc, s_sc, deps=deps)
+
+    # 4. Periodic runtime sweeper purges stale files and prunes empty directories
+    stale_run = staging.root_dir / tenant_a.hex / uuid4().hex / uuid4().hex
+    stale_run.mkdir(parents=True, exist_ok=True)
+    stale_bin = stale_run / f"{'a' * 64}.request.bin"
+    stale_bin.write_bytes(b"abandoned-ciphertext")
+    old_ts = 1_700_000_000.0
+    os.utime(stale_bin, (old_ts, old_ts))
+
+    stop_evt, sweeper_thread = start_periodic_staging_sweeper(
+        staging,
+        max_age_seconds=60,
+        interval_seconds=0.05,
+    )
+    try:
+        assert not stale_bin.exists()
+        assert not (staging.root_dir / tenant_a.hex).exists()
+    finally:
+        stop_evt.set()
+        sweeper_thread.join(timeout=2.0)
 
 
 @pytest.mark.skipif(

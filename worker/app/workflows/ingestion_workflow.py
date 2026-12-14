@@ -103,12 +103,20 @@ class IngestionWorkflowBundle:
     max_runs_per_tenant: int
 
 
-async def _guard_non_retryable[T](call: Callable[[], Awaitable[T]]) -> T:
-    """Convert permanent validation, crypto, parse, or tombstone errors to NonRetryableException."""
+async def _guard_non_retryable[T](
+    call: Callable[[], Awaitable[T]],
+    *,
+    on_permanent_error: Callable[[], None] | None = None,
+) -> T:
+    """Convert permanent errors to sanitized NonRetryableException without leaking raw PII."""
     try:
         return await call()
     except NON_RETRYABLE_STEP_ERRORS as exc:
-        raise NonRetryableException(f"{type(exc).__name__}: {exc}") from exc
+        if on_permanent_error is not None:
+            on_permanent_error()
+        raise NonRetryableException(
+            f"Permanent ingestion failure ({type(exc).__name__})."
+        ) from None
 
 
 def build_default_step_dependencies(
@@ -150,6 +158,13 @@ def build_ingestion_workflow(
 
     parse_spec, scrub_spec, persist_spec = INGESTION_DAG_SPEC.tasks
 
+    def _cleanup_failed_run(wf_input: IngestionWorkflowInput) -> None:
+        active_deps.staging.delete_run_artifacts(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            run_id=wf_input.run_id,
+        )
+
     @wf.task(
         name=parse_spec.name,
         execution_timeout=timedelta(seconds=parse_spec.execution_timeout_seconds),
@@ -159,7 +174,10 @@ def build_ingestion_workflow(
         wf_input: IngestionWorkflowInput,
         _ctx: Context,
     ) -> StepOutcome:
-        return await _guard_non_retryable(lambda: parse_document_step(wf_input, deps=active_deps))
+        return await _guard_non_retryable(
+            lambda: parse_document_step(wf_input, deps=active_deps),
+            on_permanent_error=lambda: _cleanup_failed_run(wf_input),
+        )
 
     @wf.task(
         name=scrub_spec.name,
@@ -173,7 +191,8 @@ def build_ingestion_workflow(
     ) -> StepOutcome:
         parent_out = ctx.task_output(parse_document)
         return await _guard_non_retryable(
-            lambda: scrub_pii_and_chunk_step(wf_input, parent_out, deps=active_deps)
+            lambda: scrub_pii_and_chunk_step(wf_input, parent_out, deps=active_deps),
+            on_permanent_error=lambda: _cleanup_failed_run(wf_input),
         )
 
     @wf.task(
@@ -190,7 +209,8 @@ def build_ingestion_workflow(
     ) -> PublishOutcome:
         parent_out = ctx.task_output(scrub_pii_and_chunk)
         return await _guard_non_retryable(
-            lambda: persist_and_swap_version_step(wf_input, parent_out, deps=active_deps)
+            lambda: persist_and_swap_version_step(wf_input, parent_out, deps=active_deps),
+            on_permanent_error=lambda: _cleanup_failed_run(wf_input),
         )
 
     return IngestionWorkflowBundle(
@@ -210,11 +230,19 @@ async def enqueue_ingestion(
 ) -> WorkflowRunRef:
     """Encrypt request into staging and trigger asynchronous Hatchet workflow execution."""
     wf_input = prepare_and_stage_request(request, deps=bundle.deps)
-    return await bundle.workflow.aio_run(
-        wf_input,
-        additional_metadata={"tenant_id": str(request.tenant_id)},
-        wait_for_result=False,
-    )
+    try:
+        return await bundle.workflow.aio_run(
+            wf_input,
+            additional_metadata={"tenant_id": str(request.tenant_id)},
+            wait_for_result=False,
+        )
+    except BaseException:
+        bundle.deps.staging.delete_run_artifacts(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            run_id=wf_input.run_id,
+        )
+        raise
 
 
 async def run_ingestion_and_wait(
@@ -224,10 +252,18 @@ async def run_ingestion_and_wait(
 ) -> PublishOutcome:
     """Encrypt request into staging, run the Hatchet DAG, and return PublishOutcome."""
     wf_input = prepare_and_stage_request(request, deps=bundle.deps)
-    raw_result = await bundle.workflow.aio_run(
-        wf_input,
-        additional_metadata={"tenant_id": str(request.tenant_id)},
-    )
+    try:
+        raw_result = await bundle.workflow.aio_run(
+            wf_input,
+            additional_metadata={"tenant_id": str(request.tenant_id)},
+        )
+    except BaseException:
+        bundle.deps.staging.delete_run_artifacts(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            run_id=wf_input.run_id,
+        )
+        raise
     if not isinstance(raw_result, dict):
         raise TypeError("Expected terminal dictionary output from Hatchet workflow aio_run.")
     step_payload = raw_result.get("persist_and_swap_version", raw_result)

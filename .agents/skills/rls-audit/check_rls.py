@@ -214,6 +214,75 @@ async def _audit_table_privileges(
     return errors
 
 
+def _parse_search_path_tokens(proconfig_entry: str) -> list[str] | None:
+    """Parse normalized schema tokens from a pg_proc proconfig search_path setting."""
+    key, sep, raw_val = proconfig_entry.partition("=")
+    if not sep or key.strip().lower() != "search_path":
+        return None
+    return [tok.strip().strip('"').lower() for tok in raw_val.split(",") if tok.strip()]
+
+
+async def _audit_database_and_schema_privileges(
+    conn: asyncpg.Connection,
+    *,
+    expected_app_user: str,
+) -> list[str]:
+    """Verify PUBLIC and app_user hold zero TEMP or CREATE privileges on the Sentinel database."""
+    errors: list[str] = []
+    row = await conn.fetchrow(
+        """
+        SELECT
+            pg_catalog.current_database() AS db_name,
+            EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_database d
+                CROSS JOIN LATERAL pg_catalog.aclexplode(
+                    COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))
+                ) acl
+                WHERE d.datname = pg_catalog.current_database()
+                  AND acl.grantee = 0
+                  AND acl.privilege_type IN ('TEMPORARY', 'TEMP')
+            ) AS public_has_temp,
+            EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_database d
+                CROSS JOIN LATERAL pg_catalog.aclexplode(
+                    COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))
+                ) acl
+                WHERE d.datname = pg_catalog.current_database()
+                  AND acl.grantee = 0
+                  AND acl.privilege_type = 'CREATE'
+            ) AS public_has_create,
+            pg_catalog.has_database_privilege(
+                $1, pg_catalog.current_database(), 'TEMP'
+            ) AS app_has_temp,
+            pg_catalog.has_database_privilege(
+                $1, pg_catalog.current_database(), 'CREATE'
+            ) AS app_has_create,
+            pg_catalog.has_schema_privilege($1, 'public', 'CREATE') AS app_has_public_create
+        """,
+        expected_app_user,
+    )
+    if row is None:
+        errors.append("Failed to evaluate database-level TEMP/CREATE privileges.")
+        return errors
+
+    db_name = str(row["db_name"])
+    if bool(row["public_has_temp"]):
+        errors.append(f"[database:{db_name}] PUBLIC holds forbidden TEMP privilege.")
+    if bool(row["public_has_create"]):
+        errors.append(f"[database:{db_name}] PUBLIC holds forbidden CREATE privilege.")
+    if bool(row["app_has_temp"]):
+        errors.append(f"[database:{db_name}] {expected_app_user!r} holds forbidden TEMP privilege.")
+    if bool(row["app_has_create"]):
+        errors.append(
+            f"[database:{db_name}] {expected_app_user!r} holds forbidden CREATE privilege."
+        )
+    if bool(row["app_has_public_create"]):
+        errors.append(f"[schema:public] {expected_app_user!r} holds forbidden CREATE privilege.")
+    return errors
+
+
 async def _audit_security_definer_functions(
     conn: asyncpg.Connection,
     *,
@@ -267,13 +336,13 @@ async def _audit_security_definer_functions(
             )
 
         has_locked_search_path = any(
-            cfg.lower().startswith("search_path=") and "pg_temp" not in cfg.lower()
+            _parse_search_path_tokens(cfg) == ["pg_catalog", "public", "pg_temp"]
             for cfg in proconfig
         )
         if not has_locked_search_path:
             errors.append(
-                f"[SECURITY DEFINER] {sig!r} lacks explicit locked search_path in proconfig "
-                f"(found {proconfig})."
+                f"[SECURITY DEFINER] {sig!r} must pin exact "
+                f"search_path = pg_catalog, public, pg_temp in proconfig (found {proconfig})."
             )
 
         if bool(row["public_can_execute"]):
@@ -298,6 +367,12 @@ async def _audit_catalog_rls(catalog_dsn: str, expected_app_user: str) -> tuple[
     errors: list[str] = []
     conn = await asyncpg.connect(dsn=catalog_dsn, statement_cache_size=0)
     try:
+        errors.extend(
+            await _audit_database_and_schema_privileges(
+                conn,
+                expected_app_user=expected_app_user,
+            )
+        )
         relations = await conn.fetch(
             """
             SELECT

@@ -39,6 +39,14 @@ WHERE NOT EXISTS (
 
 REVOKE ALL ON DATABASE hatchet FROM PUBLIC;
 GRANT CONNECT, TEMP, CREATE ON DATABASE hatchet TO :"hatchet_user";
+
+SELECT format(
+    'REVOKE ALL ON DATABASE %I FROM PUBLIC, %I',
+    datname,
+    :'hatchet_user'
+)
+FROM pg_catalog.pg_database
+WHERE datname IN ('sentinel', current_database()) \gexec
 EOSQL
 
 psql -v ON_ERROR_STOP=1 \

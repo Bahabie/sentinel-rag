@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from uuid import UUID, uuid4, uuid5
 
-from sqlalchemy import select, text
+from sqlalchemy import exists, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from backend.app.db.models import AuditLog, Document, PiiVaultEntry
+from backend.app.db.models import AuditLog, Document, DocumentTombstone, PiiVaultEntry
 from backend.app.db.session import tenant_scoped_session
 from backend.app.security.context import NIL_UUID, TenantContext
+from worker.app.config import purge_staging_document_dir
 from worker.app.pii.config import PiiVaultSettings, get_pii_vault_settings
 from worker.app.pii.crypto import (
     PLACEHOLDER_TOKEN_RE,
@@ -35,6 +37,9 @@ PII_ERASURE_ROLES: frozenset[str] = frozenset({"compliance_admin", "admin"})
 
 MAX_DETOKENIZE_TOKENS = 256
 _PURPOSE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
+
+# Async document-level authorization hook: (tenant_id, document_id, user_id) -> bool
+DocumentAuthorizer = Callable[[UUID, UUID, str], Awaitable[bool]]
 
 
 class PiiAccessDeniedError(PermissionError):
@@ -142,18 +147,19 @@ async def detokenize_for_authorized_actor(
     actor: TenantContext,
     text_with_placeholders: str,
     purpose: str,
-    document_id: UUID | None = None,
+    document_id: UUID,
+    document_authorizer: DocumentAuthorizer | None = None,
     ip_address: str | None = None,
     settings: PiiVaultSettings | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> DetokenizationResult:
-    """Decrypt placeholders strictly within actor.tenant_id after committing an audit_logs row."""
+    """Decrypt placeholders strictly within an authorized live document after auditing."""
     if not isinstance(actor, TenantContext):
         raise TypeError("actor must be a verified TenantContext instance.")
     if not isinstance(text_with_placeholders, str):
         raise TypeError("text_with_placeholders must be a str.")
-    if document_id is not None and (not isinstance(document_id, UUID) or document_id == NIL_UUID):
-        raise ValueError("document_id must be a non-nil UUID when provided.")
+    if not isinstance(document_id, UUID) or document_id == NIL_UUID:
+        raise ValueError("document_id is mandatory and must be a non-nil UUID.")
     checked_purpose = _validate_purpose_code(purpose)
 
     active_settings = settings or get_pii_vault_settings()
@@ -181,13 +187,45 @@ async def detokenize_for_authorized_actor(
                         "decision": "deny",
                         "purpose": checked_purpose,
                         "reason": "insufficient_role",
-                        "requested_document_id": str(document_id) if document_id else None,
+                        "requested_document_id": str(document_id),
                     },
                 )
             )
         raise PiiAccessDeniedError(
             f"Actor {actor.user_id!r} lacks required PII detokenization role."
         )
+
+    if document_authorizer is not None:
+        is_authorized = bool(await document_authorizer(actor.tenant_id, document_id, actor.user_id))
+        if not is_authorized:
+            async with tenant_scoped_session(
+                tenant_id=actor.tenant_id,
+                session_factory=session_factory,
+            ) as deny_doc_session:
+                audit_doc = await _resolve_audit_document_id(
+                    deny_doc_session,
+                    tenant_id=actor.tenant_id,
+                    document_id=document_id,
+                )
+                deny_doc_session.add(
+                    AuditLog(
+                        tenant_id=actor.tenant_id,
+                        id=uuid4(),
+                        actor_id=actor.user_id,
+                        action="pii.vault.detokenize",
+                        document_id=audit_doc,
+                        ip_address=ip_address,
+                        details_json={
+                            "decision": "deny",
+                            "purpose": checked_purpose,
+                            "reason": "document_unauthorized",
+                            "requested_document_id": str(document_id),
+                        },
+                    )
+                )
+            raise PiiAccessDeniedError(
+                f"Actor {actor.user_id!r} is not authorized to detokenize document {document_id}."
+            )
 
     ordered_tokens = list(
         dict.fromkeys(m.group(0) for m in PLACEHOLDER_TOKEN_RE.finditer(text_with_placeholders))
@@ -201,6 +239,7 @@ async def detokenize_for_authorized_actor(
 
     resolved_map: dict[str, str] = {}
     resolved_entity_types: set[str] = set()
+    resolved_document_ids: set[str] = set()
     audit_id = uuid4()
 
     async with tenant_scoped_session(
@@ -208,13 +247,28 @@ async def detokenize_for_authorized_actor(
         session_factory=session_factory,
     ) as session:
         if ordered_tokens:
-            stmt = select(PiiVaultEntry).where(
-                PiiVaultEntry.tenant_id == actor.tenant_id,
-                PiiVaultEntry.placeholder_token.in_(ordered_tokens),
+            tombstone_exists = exists(
+                select(1).where(
+                    DocumentTombstone.tenant_id == PiiVaultEntry.tenant_id,
+                    DocumentTombstone.document_id == PiiVaultEntry.document_id,
+                )
             )
-            if document_id is not None:
-                stmt = stmt.where(PiiVaultEntry.document_id == document_id)
-            stmt = stmt.order_by(PiiVaultEntry.created_at.asc(), PiiVaultEntry.id.asc())
+            stmt = (
+                select(PiiVaultEntry)
+                .join(
+                    Document,
+                    (Document.tenant_id == PiiVaultEntry.tenant_id)
+                    & (Document.id == PiiVaultEntry.document_id),
+                )
+                .where(
+                    PiiVaultEntry.tenant_id == actor.tenant_id,
+                    PiiVaultEntry.document_id == document_id,
+                    Document.status == "ready",
+                    ~tombstone_exists,
+                    PiiVaultEntry.placeholder_token.in_(ordered_tokens),
+                )
+                .order_by(PiiVaultEntry.created_at.asc(), PiiVaultEntry.id.asc())
+            )
 
             vault_rows = list((await session.scalars(stmt)).all())
             enc_key_cache: dict[int, bytes] = {}
@@ -252,6 +306,7 @@ async def detokenize_for_authorized_actor(
                 )
                 resolved_map[row.placeholder_token] = plaintext
                 resolved_entity_types.add(row.entity_type)
+                resolved_document_ids.add(str(row.document_id))
 
         unresolved_tokens = tuple(tok for tok in ordered_tokens if tok not in resolved_map)
         resolved_tokens = tuple(tok for tok in ordered_tokens if tok in resolved_map)
@@ -273,8 +328,9 @@ async def detokenize_for_authorized_actor(
                     "decision": "allow",
                     "entity_types": sorted(resolved_entity_types),
                     "purpose": checked_purpose,
-                    "requested_document_id": str(document_id) if document_id else None,
+                    "requested_document_id": str(document_id),
                     "requested_token_count": len(ordered_tokens),
+                    "resolved_document_ids": sorted(resolved_document_ids),
                     "resolved_token_count": len(resolved_tokens),
                     "unresolved_token_count": len(unresolved_tokens),
                 },
@@ -306,9 +362,10 @@ async def erase_pii_for_document(
     actor: TenantContext,
     document_id: UUID,
     reason: str = "gdpr_erasure",
+    staging_dir: Path | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> int:
-    """Purge all PII vault entries for a tenant's document via the audited SECURITY DEFINER path."""
+    """Purge all PII vault entries and staged artifacts for a document via audited erasure."""
     if not isinstance(actor, TenantContext):
         raise TypeError("actor must be a verified TenantContext instance.")
     if not isinstance(document_id, UUID) or document_id == NIL_UUID:
@@ -359,7 +416,12 @@ async def erase_pii_for_document(
                 )
             ).scalar_one()
         )
-        return deleted_count
+    purge_staging_document_dir(
+        tenant_id=actor.tenant_id,
+        document_id=document_id,
+        root_dir=staging_dir,
+    )
+    return deleted_count
 
 
 async def erase_pii_for_subject(
@@ -406,14 +468,16 @@ async def erase_pii_for_subject(
         raise PiiAccessDeniedError(f"Actor {actor.user_id!r} lacks required PII erasure role.")
 
     active_settings = settings or get_pii_vault_settings()
-    hmac_key = derive_tenant_key(
-        active_settings.master_key_bytes(),
+    master_key = active_settings.master_key_bytes()
+    # Validate entity_type and raw_value before opening DB transaction
+    default_hmac_key = derive_tenant_key(
+        master_key,
         tenant_id=actor.tenant_id,
         purpose="hmac",
         key_version=active_settings.pii_vault_key_version,
     )
-    subject_hmac = compute_value_hmac(
-        hmac_key,
+    default_hmac = compute_value_hmac(
+        default_hmac_key,
         entity_type=entity_type,
         raw_value=raw_value,
     )
@@ -422,21 +486,56 @@ async def erase_pii_for_subject(
         tenant_id=actor.tenant_id,
         session_factory=session_factory,
     ) as session:
-        deleted_count = int(
-            (
-                await session.execute(
-                    text(
-                        "SELECT public.erase_pii_vault_entries("
-                        ":doc_id, :value_hmac, :actor_id, :reason"
-                        ")"
-                    ),
-                    {
-                        "doc_id": document_id,
-                        "value_hmac": subject_hmac,
-                        "actor_id": actor.user_id,
-                        "reason": checked_reason,
-                    },
-                )
-            ).scalar_one()
+        versions_stmt = (
+            select(PiiVaultEntry.key_version)
+            .where(PiiVaultEntry.tenant_id == actor.tenant_id)
+            .distinct()
         )
-        return deleted_count
+        if document_id is not None:
+            versions_stmt = versions_stmt.where(PiiVaultEntry.document_id == document_id)
+        present_versions = sorted(
+            {int(ver) for ver in (await session.scalars(versions_stmt)).all()}
+        )
+
+        if not present_versions:
+            target_hmacs = [default_hmac]
+        else:
+            target_hmacs = []
+            for ver in present_versions:
+                if ver == active_settings.pii_vault_key_version:
+                    target_hmacs.append(default_hmac)
+                else:
+                    ver_hmac_key = derive_tenant_key(
+                        master_key,
+                        tenant_id=actor.tenant_id,
+                        purpose="hmac",
+                        key_version=ver,
+                    )
+                    target_hmacs.append(
+                        compute_value_hmac(
+                            ver_hmac_key,
+                            entity_type=entity_type,
+                            raw_value=raw_value,
+                        )
+                    )
+
+        total_deleted = 0
+        for subject_hmac in dict.fromkeys(target_hmacs):
+            total_deleted += int(
+                (
+                    await session.execute(
+                        text(
+                            "SELECT public.erase_pii_vault_entries("
+                            ":doc_id, :value_hmac, :actor_id, :reason"
+                            ")"
+                        ),
+                        {
+                            "doc_id": document_id,
+                            "value_hmac": subject_hmac,
+                            "actor_id": actor.user_id,
+                            "reason": checked_reason,
+                        },
+                    )
+                ).scalar_one()
+            )
+        return total_deleted

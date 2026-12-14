@@ -282,41 +282,61 @@ def upgrade() -> None:
         ) RETURNS integer
         LANGUAGE plpgsql
         SECURITY DEFINER
-        SET search_path = pg_catalog, public
+        SET search_path = pg_catalog, public, pg_temp
         AS $$
         DECLARE
             v_tenant uuid := nullif(pg_catalog.current_setting('app.tenant_id', true), '')::uuid;
             v_deleted integer;
             v_audit_doc_id uuid;
         BEGIN
-            IF v_tenant IS NULL THEN
-                RAISE EXCEPTION 'app.tenant_id must be bound inside an explicit RLS transaction'
+            IF v_tenant IS NULL OR NOT EXISTS (
+                SELECT 1
+                FROM public.tenants t
+                WHERE t.tenant_id OPERATOR(pg_catalog.=) v_tenant
+                  AND t.id OPERATOR(pg_catalog.=) v_tenant
+                  AND t.is_active IS TRUE
+            ) THEN
+                RAISE EXCEPTION
+                    'Active app.tenant_id must be bound inside an explicit RLS transaction'
                     USING ERRCODE = '42501';
             END IF;
             IF p_document_id IS NULL AND p_value_hmac_sha256 IS NULL THEN
                 RAISE EXCEPTION 'Erasure scope requires p_document_id or p_value_hmac_sha256'
                     USING ERRCODE = '22023';
             END IF;
-            IF p_actor_id IS NULL OR pg_catalog.btrim(p_actor_id) = '' THEN
+            IF p_value_hmac_sha256 IS NOT NULL
+               AND p_value_hmac_sha256::pg_catalog.text OPERATOR(pg_catalog.!~) '^[0-9a-f]{64}$'
+            THEN
+                RAISE EXCEPTION 'p_value_hmac_sha256 must be a 64-character lowercase hex digest'
+                    USING ERRCODE = '22023';
+            END IF;
+            IF p_actor_id IS NULL
+               OR pg_catalog.btrim(p_actor_id::pg_catalog.text) OPERATOR(pg_catalog.=) ''
+            THEN
                 RAISE EXCEPTION 'p_actor_id must be non-empty'
                     USING ERRCODE = '22023';
             END IF;
-            IF p_reason IS NULL OR p_reason !~ '^[a-z][a-z0-9_]{2,63}$' THEN
+            IF p_reason IS NULL
+               OR p_reason::pg_catalog.text OPERATOR(pg_catalog.!~) '^[a-z][a-z0-9_]{2,63}$'
+            THEN
                 RAISE EXCEPTION 'p_reason must match ^[a-z][a-z0-9_]{2,63}$'
                     USING ERRCODE = '22023';
             END IF;
 
             DELETE FROM public.pii_vault_entries
-             WHERE tenant_id = v_tenant
-               AND (p_document_id IS NULL OR document_id = p_document_id)
-               AND (p_value_hmac_sha256 IS NULL OR value_hmac_sha256 = p_value_hmac_sha256);
+             WHERE tenant_id OPERATOR(pg_catalog.=) v_tenant
+               AND (p_document_id IS NULL OR document_id OPERATOR(pg_catalog.=) p_document_id)
+               AND (
+                   p_value_hmac_sha256 IS NULL
+                   OR value_hmac_sha256 OPERATOR(pg_catalog.=) p_value_hmac_sha256
+               );
             GET DIAGNOSTICS v_deleted = ROW_COUNT;
 
             IF p_document_id IS NOT NULL AND EXISTS (
                 SELECT 1
                 FROM public.documents d
-                WHERE d.tenant_id = v_tenant
-                  AND d.id = p_document_id
+                WHERE d.tenant_id OPERATOR(pg_catalog.=) v_tenant
+                  AND d.id OPERATOR(pg_catalog.=) p_document_id
             ) THEN
                 v_audit_doc_id := p_document_id;
             ELSE
@@ -388,7 +408,71 @@ def downgrade() -> None:
     op.drop_table("pii_vault_entries")
 
     op.drop_index("uq_documents_tenant_sha256_live", table_name="documents")
+    # Temporarily relax owner-only FORCE RLS inside this DDL transaction so migration_owner can
+    # detach ON DELETE RESTRICT references and purge soft-deleted documents across all tenants
+    # before restoring the pre-0003 unconditional (tenant_id, content_sha256) unique constraint.
+    for rls_tbl in ("audit_logs", "document_chunks", "document_versions", "documents"):
+        op.execute(f"ALTER TABLE {rls_tbl} NO FORCE ROW LEVEL SECURITY;")
+    op.execute(
+        """
+        UPDATE documents
+           SET active_version_id = NULL,
+               active_version_num = NULL
+         WHERE status = 'deleted';
+        """
+    )
+    op.execute(
+        """
+        UPDATE documents AS child
+           SET parent_id = NULL
+          FROM documents AS deleted_parent
+         WHERE child.tenant_id = deleted_parent.tenant_id
+           AND child.parent_id = deleted_parent.id
+           AND deleted_parent.status = 'deleted';
+        """
+    )
+    op.execute(
+        """
+        UPDATE audit_logs AS al
+           SET document_id = NULL
+          FROM documents AS deleted_doc
+         WHERE al.tenant_id = deleted_doc.tenant_id
+           AND al.document_id = deleted_doc.id
+           AND deleted_doc.status = 'deleted';
+        """
+    )
+    op.execute(
+        """
+        DELETE FROM document_chunks AS dc
+         USING documents AS deleted_doc
+         WHERE dc.tenant_id = deleted_doc.tenant_id
+           AND dc.document_id = deleted_doc.id
+           AND deleted_doc.status = 'deleted'
+           AND dc.chunk_level = 'child';
+        """
+    )
+    op.execute(
+        """
+        DELETE FROM document_chunks AS dc
+         USING documents AS deleted_doc
+         WHERE dc.tenant_id = deleted_doc.tenant_id
+           AND dc.document_id = deleted_doc.id
+           AND deleted_doc.status = 'deleted'
+           AND dc.chunk_level = 'parent';
+        """
+    )
+    op.execute(
+        """
+        DELETE FROM document_versions AS dv
+         USING documents AS deleted_doc
+         WHERE dv.tenant_id = deleted_doc.tenant_id
+           AND dv.document_id = deleted_doc.id
+           AND deleted_doc.status = 'deleted';
+        """
+    )
     op.execute("DELETE FROM documents WHERE status = 'deleted';")
+    for rls_tbl in ("documents", "document_versions", "document_chunks", "audit_logs"):
+        op.execute(f"ALTER TABLE {rls_tbl} FORCE ROW LEVEL SECURITY;")
     op.create_unique_constraint(
         "uq_documents_tenant_sha256",
         "documents",

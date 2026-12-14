@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from backend.app.security.context import NIL_UUID
-from worker.app.config import get_worker_settings
+from worker.app.config import get_worker_settings, purge_staging_document_dir
 from worker.app.pii.config import PiiVaultSettings, get_pii_vault_settings
 from worker.app.pii.crypto import (
     AES_GCM_NONCE_BYTES,
@@ -38,17 +39,19 @@ def build_staging_aad(
     *,
     tenant_id: UUID,
     document_id: UUID,
+    run_id: UUID,
     raw_bytes_sha256: str,
     kind: ArtifactKind,
     key_version: int,
 ) -> bytes:
-    """Bind ciphertext to exact (tenant_id, document_id, raw_bytes_sha256, kind, key_version)."""
+    """Bind ciphertext to exact (tenant_id, document_id, run_id, sha256, kind, key_version)."""
     payload = json.dumps(
         {
             "document_id": str(document_id),
             "key_version": key_version,
             "kind": kind,
             "raw_bytes_sha256": raw_bytes_sha256,
+            "run_id": str(run_id),
             "tenant_id": str(tenant_id),
         },
         separators=(",", ":"),
@@ -83,11 +86,16 @@ class EncryptedStagingStore:
         os.chmod(directory, 0o700)
 
     def _artifact_path(self, ref: StagedArtifactRef) -> Path:
-        if ref.tenant_id == NIL_UUID or ref.document_id == NIL_UUID:
+        if NIL_UUID in (ref.tenant_id, ref.document_id, ref.run_id):
             raise StagingIntegrityError("Nil UUID is forbidden in staged artifact reference.")
         tenant_hex = ref.tenant_id.hex
         doc_hex = ref.document_id.hex
-        if _HEX32_RE.fullmatch(tenant_hex) is None or _HEX32_RE.fullmatch(doc_hex) is None:
+        run_hex = ref.run_id.hex
+        if (
+            _HEX32_RE.fullmatch(tenant_hex) is None
+            or _HEX32_RE.fullmatch(doc_hex) is None
+            or _HEX32_RE.fullmatch(run_hex) is None
+        ):
             raise StagingIntegrityError("Malformed hex UUID in staged artifact reference.")
         if _HEX64_RE.fullmatch(ref.raw_bytes_sha256) is None:
             raise StagingIntegrityError("Malformed SHA-256 digest in staged artifact reference.")
@@ -95,7 +103,7 @@ class EncryptedStagingStore:
             raise StagingIntegrityError(f"Unsupported staged artifact kind: {ref.kind!r}.")
 
         filename = f"{ref.raw_bytes_sha256}.{ref.kind}.bin"
-        target = (self._root / tenant_hex / doc_hex / filename).resolve()
+        target = (self._root / tenant_hex / doc_hex / run_hex / filename).resolve()
         if not target.is_relative_to(self._root):
             raise StagingIntegrityError("Resolved artifact path escaped staging root.")
         return target
@@ -107,6 +115,7 @@ class EncryptedStagingStore:
 
         target_path = self._artifact_path(ref)
         self._ensure_dir_0700(self._root)
+        self._ensure_dir_0700(target_path.parent.parent.parent)
         self._ensure_dir_0700(target_path.parent.parent)
         self._ensure_dir_0700(target_path.parent)
 
@@ -119,6 +128,7 @@ class EncryptedStagingStore:
         aad = build_staging_aad(
             tenant_id=ref.tenant_id,
             document_id=ref.document_id,
+            run_id=ref.run_id,
             raw_bytes_sha256=ref.raw_bytes_sha256,
             kind=ref.kind,
             key_version=self._key_version,
@@ -172,6 +182,7 @@ class EncryptedStagingStore:
         aad = build_staging_aad(
             tenant_id=ref.tenant_id,
             document_id=ref.document_id,
+            run_id=ref.run_id,
             raw_bytes_sha256=ref.raw_bytes_sha256,
             kind=ref.kind,
             key_version=stored_version,
@@ -181,27 +192,53 @@ class EncryptedStagingStore:
         except InvalidTag:
             raise StagingIntegrityError(
                 "Staged artifact AES-256-GCM authentication failed "
-                "(forged tenant_id or tampered file)."
+                "(forged tenant_id, run_id, or tampered file)."
             ) from None
 
+    def delete_artifact(self, ref: StagedArtifactRef) -> None:
+        """Immediately unlink a single consumed artifact (e.g. request/parsed after PII scrub)."""
+        target_path = self._artifact_path(ref)
+        target_path.unlink(missing_ok=True)
+
+    def delete_run_artifacts(
+        self,
+        *,
+        tenant_id: UUID,
+        document_id: UUID,
+        run_id: UUID,
+    ) -> None:
+        """Delete staged artifacts strictly for one (tenant_id, document_id, run_id) execution."""
+        if NIL_UUID in (tenant_id, document_id, run_id):
+            return
+        run_dir = (self._root / tenant_id.hex / document_id.hex / run_id.hex).resolve()
+        if not run_dir.is_relative_to(self._root):
+            raise StagingIntegrityError("Run directory escaped staging root.")
+        if run_dir.exists():
+            shutil.rmtree(run_dir, ignore_errors=True)
+        for parent_dir in (run_dir.parent, run_dir.parent.parent):
+            if (
+                parent_dir != self._root
+                and parent_dir.exists()
+                and parent_dir.is_relative_to(self._root)
+            ):
+                with contextlib.suppress(OSError):
+                    parent_dir.rmdir()
+
     def delete_document_artifacts(self, *, tenant_id: UUID, document_id: UUID) -> None:
-        """Delete staged artifacts for (tenant_id, document_id) after terminal step completion."""
+        """Delete all staged runs for (tenant_id, document_id) upon deletion or GDPR erasure."""
         if tenant_id == NIL_UUID or document_id == NIL_UUID:
             return
-        doc_dir = (self._root / tenant_id.hex / document_id.hex).resolve()
-        if not doc_dir.is_relative_to(self._root):
-            raise StagingIntegrityError("Document directory escaped staging root.")
-        if doc_dir.exists():
-            shutil.rmtree(doc_dir, ignore_errors=True)
-        tenant_dir = doc_dir.parent
-        if tenant_dir.exists() and tenant_dir.is_relative_to(self._root):
-            try:
-                tenant_dir.rmdir()
-            except OSError:
-                pass
+        try:
+            purge_staging_document_dir(
+                tenant_id=tenant_id,
+                document_id=document_id,
+                root_dir=self._root,
+            )
+        except ValueError as exc:
+            raise StagingIntegrityError(str(exc)) from exc
 
     def purge_stale(self, *, max_age_seconds: int | None = None) -> int:
-        """Remove abandoned staged files older than max_age_seconds."""
+        """Remove abandoned staged files older than max_age_seconds and prune empty directories."""
         if not self._root.exists():
             return 0
         age_limit = (
@@ -211,13 +248,33 @@ class EncryptedStagingStore:
         )
         cutoff = time.time() - age_limit
         removed = 0
-        for file_path in self._root.rglob("*"):
-            if not file_path.is_file():
+        touched_dirs: set[Path] = set()
+        subdirs: list[Path] = []
+
+        for path_item in self._root.rglob("*"):
+            if path_item.is_dir():
+                subdirs.append(path_item)
+                continue
+            if not path_item.is_file():
                 continue
             try:
-                if file_path.stat().st_mtime < cutoff:
-                    file_path.unlink(missing_ok=True)
+                if path_item.stat().st_mtime < cutoff:
+                    path_item.unlink(missing_ok=True)
                     removed += 1
+                    cur = path_item.parent
+                    while cur != self._root and cur.is_relative_to(self._root):
+                        touched_dirs.add(cur)
+                        cur = cur.parent
             except OSError:
                 continue
+
+        for directory in sorted(subdirs, key=lambda p: len(p.parts), reverse=True):
+            if directory == self._root or not directory.is_relative_to(self._root):
+                continue
+            try:
+                if directory in touched_dirs or directory.stat().st_mtime < cutoff:
+                    directory.rmdir()
+            except OSError:
+                continue
+
         return removed

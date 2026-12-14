@@ -14,6 +14,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _B64_CHARS_RE = re.compile(r"^[A-Za-z0-9+/_-]+={0,2}$")
 _POLICY_VERSION_RE = re.compile(r"^[A-Za-z0-9._-]{3,64}$")
 
+FORBIDDEN_DECODED_PII_KEYS: frozenset[bytes] = frozenset(
+    {
+        b"local-dev-only-pii-vault-32bytes",
+    }
+)
 FORBIDDEN_PLACEHOLDER_PII_KEYS: frozenset[str] = frozenset(
     {
         "bG9jYWwtZGV2LW9ubHktcGlpLXZhdWx0LTMyYnl0ZXM=",
@@ -62,18 +67,29 @@ class PiiVaultSettings(BaseSettings):
     pii_vault_encryption_key: SecretStr
     pii_vault_key_version: int = Field(default=1, ge=1, le=32767)
     pii_policy_version: str = "2026-12-presidio-v1"
+    hatchet_client_tls_strategy: str | None = None
 
     @model_validator(mode="after")
     def validate_master_key_and_environment(self) -> PiiVaultSettings:
-        """Verify master key strength and reject committed template keys outside local/test."""
+        """Verify decoded key strength, reject template keys, and forbid plaintext TLS in prod."""
         raw_secret = self.pii_vault_encryption_key.get_secret_value().strip()
-        decode_and_validate_master_key(raw_secret)
-        if (
-            self.environment not in {"local", "test"}
-            and raw_secret in FORBIDDEN_PLACEHOLDER_PII_KEYS
+        decoded_key = decode_and_validate_master_key(raw_secret)
+        if self.environment not in {"local", "test"} and (
+            decoded_key in FORBIDDEN_DECODED_PII_KEYS
+            or raw_secret in FORBIDDEN_PLACEHOLDER_PII_KEYS
         ):
             msg = (
                 "Committed placeholder PII_VAULT_ENCRYPTION_KEY is forbidden when "
+                f"ENVIRONMENT={self.environment!r}."
+            )
+            raise ValueError(msg)
+        if (
+            self.environment in {"staging", "production"}
+            and self.hatchet_client_tls_strategy is not None
+            and self.hatchet_client_tls_strategy.strip().lower() == "none"
+        ):
+            msg = (
+                "HATCHET_CLIENT_TLS_STRATEGY='none' is forbidden when "
                 f"ENVIRONMENT={self.environment!r}."
             )
             raise ValueError(msg)

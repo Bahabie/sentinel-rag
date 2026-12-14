@@ -1,11 +1,14 @@
 """Typed worker ingestion, PII scrubbing, lifecycle, and Hatchet settings."""
 
+import shutil
 from functools import lru_cache
 from pathlib import Path
+from uuid import UUID
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from backend.app.security.context import NIL_UUID
 from worker.app.chunking.types import ChunkingConfig
 from worker.app.parsers.types import (
     MAX_ALLOWED_DOCUMENT_TIMEOUT_SECONDS,
@@ -116,3 +119,31 @@ class WorkerSettings(BaseSettings):
 def get_worker_settings() -> WorkerSettings:
     """Return cached validated WorkerSettings instance."""
     return WorkerSettings()
+
+
+def purge_staging_document_dir(
+    *,
+    tenant_id: UUID,
+    document_id: UUID,
+    root_dir: Path | None = None,
+) -> None:
+    """Purge all staged ciphertext directories for (tenant_id, document_id) and prune empty root."""
+    if not isinstance(tenant_id, UUID) or not isinstance(document_id, UUID):
+        return
+    if tenant_id == NIL_UUID or document_id == NIL_UUID:
+        return
+    base_dir = root_dir if root_dir is not None else get_worker_settings().staging_dir
+    resolved_root = base_dir.expanduser().resolve()
+    if not resolved_root.exists():
+        return
+    doc_dir = (resolved_root / tenant_id.hex / document_id.hex).resolve()
+    if not doc_dir.is_relative_to(resolved_root):
+        raise ValueError("Staging document directory escaped staging root.")
+    if doc_dir.exists():
+        shutil.rmtree(doc_dir, ignore_errors=True)
+    tenant_dir = doc_dir.parent
+    if tenant_dir.exists() and tenant_dir.is_relative_to(resolved_root):
+        try:
+            tenant_dir.rmdir()
+        except OSError:
+            pass

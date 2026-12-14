@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import threading
 
 from dotenv import load_dotenv
 from hatchet_sdk import Hatchet
@@ -14,6 +16,52 @@ from worker.app.workflows.ingestion_workflow import (
     build_default_step_dependencies,
     build_ingestion_workflow,
 )
+from worker.app.workflows.staging import EncryptedStagingStore
+
+
+def validate_worker_transport_security(
+    *,
+    environment: str,
+    tls_strategy: str | None,
+) -> None:
+    """Fail closed if plaintext Hatchet gRPC is configured in staging or production."""
+    normalized_env = environment.strip().lower()
+    normalized_tls = (tls_strategy or "").strip().lower()
+    if normalized_env in {"staging", "production"} and normalized_tls == "none":
+        msg = (
+            f"Refusing to start Hatchet worker with HATCHET_CLIENT_TLS_STRATEGY='none' "
+            f"when ENVIRONMENT={environment!r}."
+        )
+        raise RuntimeError(msg)
+
+
+def start_periodic_staging_sweeper(
+    staging: EncryptedStagingStore,
+    *,
+    max_age_seconds: int,
+    interval_seconds: float | None = None,
+) -> tuple[threading.Event, threading.Thread]:
+    """Run an immediate stale staging sweep and launch a daemon periodic sweeper thread."""
+    staging.purge_stale(max_age_seconds=max_age_seconds)
+    sweep_interval = (
+        interval_seconds
+        if interval_seconds is not None
+        else float(min(max(max_age_seconds // 4, 60), 900))
+    )
+    stop_event = threading.Event()
+
+    def _sweep_loop() -> None:
+        while not stop_event.wait(timeout=sweep_interval):
+            with contextlib.suppress(OSError):
+                staging.purge_stale(max_age_seconds=max_age_seconds)
+
+    sweeper = threading.Thread(
+        target=_sweep_loop,
+        name="sentinel-staging-sweeper",
+        daemon=True,
+    )
+    sweeper.start()
+    return stop_event, sweeper
 
 
 def main() -> None:
@@ -26,13 +74,25 @@ def main() -> None:
             "Mint a token via `docker compose exec -T hatchet-lite /hatchet-admin token create`."
         )
 
+    pii_settings = get_pii_vault_settings()
+    validate_worker_transport_security(
+        environment=pii_settings.environment,
+        tls_strategy=os.environ.get(
+            "HATCHET_CLIENT_TLS_STRATEGY",
+            pii_settings.hatchet_client_tls_strategy,
+        ),
+    )
+
     # Fail fast before connecting to Hatchet if vault master key or spaCy model is missing
-    _ = get_pii_vault_settings().master_key_bytes()
+    _ = pii_settings.master_key_bytes()
     _ = build_offline_analyzer()
 
     worker_settings = get_worker_settings()
     deps = build_default_step_dependencies(worker_settings)
-    deps.staging.purge_stale(max_age_seconds=worker_settings.staging_max_age_seconds)
+    stop_event, _sweeper = start_periodic_staging_sweeper(
+        deps.staging,
+        max_age_seconds=worker_settings.staging_max_age_seconds,
+    )
 
     hatchet = Hatchet()
     bundle = build_ingestion_workflow(
@@ -45,7 +105,10 @@ def main() -> None:
         slots=worker_settings.hatchet_worker_slots,
         workflows=[bundle.workflow],
     )
-    worker.start()
+    try:
+        worker.start()
+    finally:
+        stop_event.set()
 
 
 if __name__ == "__main__":

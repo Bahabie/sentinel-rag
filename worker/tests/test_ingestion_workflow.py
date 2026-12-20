@@ -23,7 +23,7 @@ from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from backend.app.core.config import get_settings
+from backend.app.core.config import get_qdrant_settings, get_settings
 from backend.app.db.models import (
     AuditLog,
     Document,
@@ -34,6 +34,7 @@ from backend.app.db.models import (
     Tenant,
 )
 from backend.app.db.session import dispose_runtime_engine, tenant_scoped_session
+from backend.app.retrieval import DeterministicHashHybridEmbedder, QdrantHybridStore
 from worker.app.config import WorkerSettings
 from worker.app.ingestion import (
     DocumentLifecycleService,
@@ -457,11 +458,13 @@ async def test_live_hatchet_engine_e2e_dag_and_tenant_fair_queueing(
     tenant_a = workflow_tenants["tenant_a"]
     tenant_b = workflow_tenants["tenant_b"]
     staging_root = tmp_path / "hatchet_live_staging"
+    e2e_collection = f"sentinel_hatchet_e2e_{uuid4().hex[:10]}"
 
     worker_env = os.environ.copy()
     worker_env["WORKER_STAGING_DIR"] = str(staging_root)
     worker_env["WORKER_HATCHET_MAX_RUNS_PER_TENANT"] = "1"
     worker_env["WORKER_HATCHET_WORKER_SLOTS"] = "2"
+    worker_env["QDRANT_COLLECTION_NAME"] = e2e_collection
 
     worker_proc = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -600,3 +603,10 @@ async def test_live_hatchet_engine_e2e_dag_and_tenant_fair_queueing(
                 with contextlib.suppress(ProcessLookupError):
                     worker_proc.kill()
                 await worker_proc.wait()
+        async with QdrantHybridStore.from_settings(
+            get_qdrant_settings(),
+            embedder=DeterministicHashHybridEmbedder(dense_dim=384),
+            collection_name_override=e2e_collection,
+        ) as cleanup_store:
+            if await cleanup_store.client.collection_exists(e2e_collection):
+                await cleanup_store.client.delete_collection(e2e_collection)

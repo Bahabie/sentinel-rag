@@ -56,6 +56,11 @@ _CHECK_RLS_PATH = (
 )
 
 
+async def _allow_doc_for_rls_crypto_test(_tid: UUID, _did: UUID, _uid: str) -> bool:
+    """Explicit allow stub isolating Phase 2B RLS/crypto tests from live OpenFGA tuples."""
+    return True
+
+
 def _load_check_rls_module() -> Any:
     spec = importlib.util.spec_from_file_location("check_rls_mod", _CHECK_RLS_PATH)
     assert spec is not None and spec.loader is not None
@@ -320,6 +325,7 @@ async def test_pii_scrubbed_before_context_enricher_and_isolated_in_vault_under_
         text_with_placeholders=child_text,
         purpose="legal_discovery_review",
         document_id=doc_a,
+        document_authorizer=_allow_doc_for_rls_crypto_test,
         ip_address="127.0.0.1",
     )
     assert len(detok_a.resolved_tokens) >= 1
@@ -351,6 +357,7 @@ async def test_pii_scrubbed_before_context_enricher_and_isolated_in_vault_under_
         text_with_placeholders=child_text,
         purpose="cross_tenant_probe",
         document_id=doc_a,
+        document_authorizer=_allow_doc_for_rls_crypto_test,
     )
     assert detok_b.resolved_tokens == ()
     assert len(detok_b.unresolved_tokens) == len(detok_a.resolved_tokens)
@@ -396,6 +403,7 @@ async def test_pii_scrubbed_before_context_enricher_and_isolated_in_vault_under_
         text_with_placeholders=child_text,
         purpose="post_erasure_verification",
         document_id=doc_a,
+        document_authorizer=_allow_doc_for_rls_crypto_test,
     )
     assert post_erase_detok.resolved_tokens == ()
 
@@ -484,6 +492,7 @@ class _BodyOnlyScrubberV1:
 async def test_detokenize_acl_guards_multiversion_erasure_and_security_definer_hardening(
     pii_tenants: dict[str, UUID],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify mandatory doc ACLs, multi-key_version erasure, title refresh, and SECDEF checks."""
     tenant_a = pii_tenants["tenant_a"]
@@ -601,6 +610,7 @@ async def test_detokenize_acl_guards_multiversion_erasure_and_security_definer_h
         text_with_placeholders=v1_text,
         purpose="processing_doc_check",
         document_id=doc_v1,
+        document_authorizer=_allow_doc_for_rls_crypto_test,
         settings=v1_settings,
     )
     assert non_ready_detok.resolved_tokens == ()
@@ -661,6 +671,7 @@ async def test_detokenize_acl_guards_multiversion_erasure_and_security_definer_h
         text_with_placeholders=v1_text,
         purpose="tombstoned_doc_check",
         document_id=doc_v1,
+        document_authorizer=_allow_doc_for_rls_crypto_test,
         settings=v1_settings,
     )
     assert tombstoned_detok.resolved_tokens == ()
@@ -698,6 +709,10 @@ async def test_detokenize_acl_guards_multiversion_erasure_and_security_definer_h
             )
 
     # 7. check_rls.py enforces exact ['pg_catalog', 'public', 'pg_temp'] token order & passes live
+    runtime_cfg = get_settings()
+    monkeypatch.setenv("DATABASE_URL", runtime_cfg.database_url)
+    monkeypatch.setenv("MIGRATION_DATABASE_URL", runtime_cfg.migration_database_url)
+    monkeypatch.setenv("EXPECTED_APP_DB_USER", runtime_cfg.expected_app_db_user)
     check_rls_mod = _load_check_rls_module()
     parse_sp = check_rls_mod._parse_search_path_tokens
     assert parse_sp("search_path=pg_catalog, public, pg_temp") == [

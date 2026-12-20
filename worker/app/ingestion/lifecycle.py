@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,6 +15,7 @@ from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from backend.app.authz.service import purge_document_tuples_ephemeral
 from backend.app.db.models import (
     AuditLog,
     Document,
@@ -23,8 +24,11 @@ from backend.app.db.models import (
     DocumentVersion,
 )
 from backend.app.db.session import tenant_scoped_session
+from backend.app.retrieval.qdrant_store import EphemeralQdrantVectorIndexer, VectorIndexer
 from backend.app.security.context import NIL_UUID
-from worker.app.config import get_worker_settings, purge_staging_document_dir
+from worker.app.config import WorkerSettings, get_worker_settings, purge_staging_document_dir
+
+DocumentTupleDeleter = Callable[[UUID, UUID], Awaitable[int]]
 
 SENTINEL_TOMBSTONE_NAMESPACE = UUID("91a7f0e4-3d82-4b65-a217-58c9e041d37b")
 
@@ -332,6 +336,8 @@ class DocumentLifecycleService:
         *,
         purge_after_days: int | None = None,
         staging_dir: Path | None = None,
+        vector_indexer: VectorIndexer | None = None,
+        document_tuple_deleter: DocumentTupleDeleter | None = None,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
     ) -> None:
         settings = get_worker_settings()
@@ -343,6 +349,8 @@ class DocumentLifecycleService:
         if self._purge_after_days < 1:
             raise ValueError("purge_after_days must be >= 1.")
         self._staging_dir = staging_dir
+        self._vector_indexer = vector_indexer
+        self._document_tuple_deleter = document_tuple_deleter
         self._session_factory = session_factory
 
     @property
@@ -354,6 +362,35 @@ class DocumentLifecycleService:
     def staging_dir(self) -> Path | None:
         """Configured staging root override for artifact purge on deletion."""
         return self._staging_dir
+
+    async def purge_external_stores_for_document(
+        self,
+        *,
+        tenant_id: UUID,
+        document_id: UUID,
+    ) -> None:
+        """Out-of-tx idempotent Qdrant hard vector delete + OpenFGA tuple purge after commit."""
+        checked_tenant = _require_valid_uuid(tenant_id, field_name="tenant_id")
+        checked_doc = _require_valid_uuid(document_id, field_name="document_id")
+        errors: list[Exception] = []
+        if self._vector_indexer is not None:
+            try:
+                await self._vector_indexer.delete_document_points(
+                    tenant_id=checked_tenant,
+                    document_id=checked_doc,
+                )
+            except Exception as exc:
+                errors.append(exc)
+        if self._document_tuple_deleter is not None:
+            try:
+                await self._document_tuple_deleter(checked_tenant, checked_doc)
+            except Exception as exc:
+                errors.append(exc)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            msg = f"Post-commit external store purge failed for document {checked_doc}."
+            raise ExceptionGroup(msg, errors)
 
     async def delete_document_in_session(
         self,
@@ -535,6 +572,10 @@ class DocumentLifecycleService:
             document_id=checked_doc,
             root_dir=staging_dir if staging_dir is not None else self._staging_dir,
         )
+        await self.purge_external_stores_for_document(
+            tenant_id=checked_tenant,
+            document_id=checked_doc,
+        )
         return outcome
 
 
@@ -611,11 +652,11 @@ class ReconciliationService:
             live_ready_ids = set((await session.scalars(ready_stmt)).all())
             proposed_ids = tuple(sorted((live_ready_ids - observed_set), key=str))
 
-            recent_tombstone_count = 0
+            recent_tombstoned_ids: tuple[UUID, ...] = ()
             if self._rolling_window_seconds > 0:
                 cutoff = datetime.now(tz=UTC) - timedelta(seconds=self._rolling_window_seconds)
                 rolling_stmt = (
-                    select(func.count(DocumentTombstone.id))
+                    select(DocumentTombstone.document_id)
                     .join(
                         Document,
                         (Document.tenant_id == DocumentTombstone.tenant_id)
@@ -628,8 +669,10 @@ class ReconciliationService:
                         connector_expr == checked_connector,
                         DocumentTombstone.document_id.notin_(live_ready_ids),
                     )
+                    .order_by(DocumentTombstone.document_id.asc())
                 )
-                recent_tombstone_count = int((await session.scalar(rolling_stmt)) or 0)
+                recent_tombstoned_ids = tuple((await session.scalars(rolling_stmt)).all())
+            recent_tombstone_count = len(recent_tombstoned_ids)
 
             if proposed_ids:
                 effective_active_count = len(live_ready_ids) + recent_tombstone_count
@@ -714,12 +757,31 @@ class ReconciliationService:
                 audit_log_id=audit_id,
             )
 
-        for doc_id in deleted_ids:
+        sweep_targets = tuple(dict.fromkeys([*deleted_ids, *recent_tombstoned_ids]))
+        for doc_id in sweep_targets:
             purge_staging_document_dir(
                 tenant_id=checked_tenant,
                 document_id=doc_id,
                 root_dir=self._lifecycle.staging_dir,
             )
+
+        purge_errors: list[Exception] = []
+        for doc_id in sweep_targets:
+            try:
+                await self._lifecycle.purge_external_stores_for_document(
+                    tenant_id=checked_tenant,
+                    document_id=doc_id,
+                )
+            except Exception as exc:
+                purge_errors.append(exc)
+
+        if purge_errors:
+            msg = (
+                f"Post-commit external store purge failed for {len(purge_errors)}/"
+                f"{len(sweep_targets)} tombstoned document(s) in tenant {checked_tenant} "
+                f"(connector={checked_connector!r})."
+            )
+            raise ExceptionGroup(msg, purge_errors)
 
         return ReconciliationResult(
             tenant_id=checked_tenant,
@@ -728,3 +790,32 @@ class ReconciliationService:
             deleted_document_ids=tuple(deleted_ids),
             audit_log_id=audit_id,
         )
+
+
+def build_default_lifecycle_service(
+    settings: WorkerSettings | None = None,
+    *,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> DocumentLifecycleService:
+    """Construct DocumentLifecycleService wired with post-commit Qdrant and OpenFGA purgers."""
+    active = settings or get_worker_settings()
+    indexer: VectorIndexer | None = (
+        EphemeralQdrantVectorIndexer() if active.enable_vector_indexing else None
+    )
+
+    async def _delete_tuples(tenant_id: UUID, document_id: UUID) -> int:
+        return await purge_document_tuples_ephemeral(
+            tenant_id=tenant_id,
+            document_id=document_id,
+        )
+
+    tuple_deleter: DocumentTupleDeleter | None = (
+        _delete_tuples if active.enable_openfga_cleanup else None
+    )
+    return DocumentLifecycleService(
+        purge_after_days=active.tombstone_purge_after_days,
+        staging_dir=active.staging_dir,
+        vector_indexer=indexer,
+        document_tuple_deleter=tuple_deleter,
+        session_factory=session_factory,
+    )

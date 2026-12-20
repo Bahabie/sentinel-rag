@@ -13,6 +13,7 @@ from sqlalchemy import exists, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from backend.app.authz.service import build_ephemeral_openfga_document_authorizer
 from backend.app.db.models import AuditLog, Document, DocumentTombstone, PiiVaultEntry
 from backend.app.db.session import tenant_scoped_session
 from backend.app.security.context import NIL_UUID, TenantContext
@@ -40,6 +41,11 @@ _PURPOSE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
 
 # Async document-level authorization hook: (tenant_id, document_id, user_id) -> bool
 DocumentAuthorizer = Callable[[UUID, UUID, str], Awaitable[bool]]
+
+
+def get_default_document_authorizer() -> DocumentAuthorizer:
+    """Return event-loop-safe fail-closed OpenFGA DocumentAuthorizer (opens/closes client)."""
+    return build_ephemeral_openfga_document_authorizer(relation="viewer")
 
 
 class PiiAccessDeniedError(PermissionError):
@@ -195,37 +201,45 @@ async def detokenize_for_authorized_actor(
             f"Actor {actor.user_id!r} lacks required PII detokenization role."
         )
 
-    if document_authorizer is not None:
-        is_authorized = bool(await document_authorizer(actor.tenant_id, document_id, actor.user_id))
-        if not is_authorized:
-            async with tenant_scoped_session(
+    active_authorizer = (
+        document_authorizer
+        if document_authorizer is not None
+        else get_default_document_authorizer()
+    )
+    try:
+        is_authorized = bool(await active_authorizer(actor.tenant_id, document_id, actor.user_id))
+    except Exception:
+        is_authorized = False
+
+    if not is_authorized:
+        async with tenant_scoped_session(
+            tenant_id=actor.tenant_id,
+            session_factory=session_factory,
+        ) as deny_doc_session:
+            audit_doc = await _resolve_audit_document_id(
+                deny_doc_session,
                 tenant_id=actor.tenant_id,
-                session_factory=session_factory,
-            ) as deny_doc_session:
-                audit_doc = await _resolve_audit_document_id(
-                    deny_doc_session,
-                    tenant_id=actor.tenant_id,
-                    document_id=document_id,
-                )
-                deny_doc_session.add(
-                    AuditLog(
-                        tenant_id=actor.tenant_id,
-                        id=uuid4(),
-                        actor_id=actor.user_id,
-                        action="pii.vault.detokenize",
-                        document_id=audit_doc,
-                        ip_address=ip_address,
-                        details_json={
-                            "decision": "deny",
-                            "purpose": checked_purpose,
-                            "reason": "document_unauthorized",
-                            "requested_document_id": str(document_id),
-                        },
-                    )
-                )
-            raise PiiAccessDeniedError(
-                f"Actor {actor.user_id!r} is not authorized to detokenize document {document_id}."
+                document_id=document_id,
             )
+            deny_doc_session.add(
+                AuditLog(
+                    tenant_id=actor.tenant_id,
+                    id=uuid4(),
+                    actor_id=actor.user_id,
+                    action="pii.vault.detokenize",
+                    document_id=audit_doc,
+                    ip_address=ip_address,
+                    details_json={
+                        "decision": "deny",
+                        "purpose": checked_purpose,
+                        "reason": "document_unauthorized",
+                        "requested_document_id": str(document_id),
+                    },
+                )
+            )
+        raise PiiAccessDeniedError(
+            f"Actor {actor.user_id!r} is not authorized to detokenize document {document_id}."
+        )
 
     ordered_tokens = list(
         dict.fromkeys(m.group(0) for m in PLACEHOLDER_TOKEN_RE.finditer(text_with_placeholders))

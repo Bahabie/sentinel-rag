@@ -93,13 +93,35 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
 ## Active Blockers
 - None.
 
-## Next Concrete Step — Commit Phase 2B + 2B.1 -> Phase 3 (Hybrid Retrieval, OpenFGA BatchCheck & Reranking)
-- **Immediate Gate**: Commit Phase 2B + Phase 2B.1 post-audit security hardening to `main` and begin Phase 3.
-- **Phase 3 In-Scope Deliverables**:
-  - Qdrant Tiered Multi-Tenancy (`m=0`, `payload_m=16`, `is_tenant: true`) with Dense + Sparse/BM25 hybrid retrieval and Reciprocal Rank Fusion (RRF).
-  - OpenFGA `BatchCheck` post-ANN / pre-rerank document authorization filtering.
-  - Cross-Encoder Reranker + Parent-Child context expansion + visual citation grounding.
-  - RedisVL `@acl_scope_hash`-scoped semantic cache and the 6 mandatory cross-tenant isolation canaries (`evals/canaries/`).
+### Phase 3A — Tiered Qdrant Metadata-Only Hybrid Indexing, OpenFGA `schema 1.1` `BatchCheck` & `FORCE RLS` Hydration (Completed — 2026-12-20)
+- **Lightweight ONNX Hybrid Embeddings & Metadata-Only Tiered Qdrant Store (`backend/app/retrieval/`)**:
+  - Added `fastembed` (`onnxruntime` ARM64, zero PyTorch/CUDA), `qdrant-client`, and `httpx` to `sentinel-backend`.
+  - Implemented `HybridEmbedder` protocol with `FastEmbedHybridEmbedder` (`BAAI/bge-small-en-v1.5` 384-d Cosine + `Qdrant/bm25`) and zero-network `DeterministicHashHybridEmbedder` for deterministic offline CI.
+  - Implemented `QdrantHybridStore` enforcing `m=0`, `payload_m=16`, pre-upsert `tenant_id` (`is_tenant=True`) + `document_id` / `version_id` / `is_active` / `chunk_type` payload indexes, and strictly metadata-only child-chunk payloads (`ALLOWED_QDRANT_PAYLOAD_KEYS` — zero `scrubbed_text` or `section_path` in Qdrant).
+- **Tenant-Scoped OpenFGA `schema 1.1` Model, Bootstrap & Pre-Rerank `BatchCheck` (`deploy/openfga/model.fga`, `backend/app/authz/`, `backend/app/retrieval/service.py`)**:
+  - Authored `deploy/openfga/model.fga` and `model_manifest.py` enforcing `<tenant_uuid>`-scoped principals and objects (`tenant:<tid>`, `user:<tid>/<uid>`, `group:<tid>/<gid>`, `folder:<tid>/<fid>`, `document:<tid>/<did>`) with zero `[user:*]` wildcards, idempotent local/test store+model bootstrap, and pinned ULID validation in `staging`/`production`.
+  - Implemented `HybridRetrievalService.retrieve_authorized_children`: Qdrant Dense + Sparse RRF search -> deduplicated OpenFGA `BatchCheck` (`<= 50` checks/call) -> fail-closed `retrieval.authz.deny` `AuditLog` + post-`BatchCheck` PostgreSQL `FORCE RLS` hydration (`Document.status == "ready"`, `active_version_id == version_id`, `NOT EXISTS document_tombstones`).
+- **PgBouncer-Safe Lifecycle & PII Vault Wiring (`worker/app/ingestion/`, `worker/app/pii/vault.py`, `worker/app/workflows/`)**:
+  - Updated `TenantIngestionPipeline.persist_and_publish` with out-of-transaction dark vector staging (`is_active=False`, intra-tenant unchanged vector reuse) + bounded (`<= 3.0s`) locked `batch_update_points` version cutover and rollback cleanup.
+  - Updated `DocumentLifecycleService.delete_document` and `ReconciliationService.reconcile` to commit Postgres tombstones and vault erasures first, then execute idempotent Qdrant hard vector deletes and paginated OpenFGA tuple purges (both `object` and child `parent` links) strictly post-commit out-of-transaction.
+  - Closed `detokenize_for_authorized_actor`'s default `document_authorizer` via event-loop-safe `get_default_document_authorizer()` (`async with OpenFgaClient`).
+- **Tests & Architecture Decision Record**:
+  - Added 4 Phase 3A unit and live Qdrant/OpenFGA/PgBouncer integration suites across `backend/tests/` and `worker/tests/` (`60 passed`: `23` backend + `37` worker including live Hatchet E2E with ONNX FastEmbed + Qdrant, zero warnings).
+  - Authored `docs/decisions/ADR-007-qdrant-hybrid-rrf-and-openfga-batchcheck.md` documenting metadata-only payloads, cross-store ordering, and shared-collection sparse `Modifier.IDF` trade-offs.
+
+### Phase 3A.1 — Post-Audit Security Hardening (Completed — 2026-12-20)
+- **Config**: HTTPS for Qdrant/OpenFGA, shared secret entropy checks, and `embedding_local_files_only=True` enforced in `staging`/`production` on `Settings`, `QdrantSettings`, and `OpenFgaSettings`.
+- **Qdrant/pipeline**: run-unique staging point IDs, cutover activates only the current run's staged IDs and prunes superseded points, rollback verifies `active_version_id != version_id` under lock; server version `>= 1.20.0` verified in `ensure_and_verify_collection`.
+- **Lifecycle/worker**: local staging purged first, then external cleanup across all deleted docs (plus 24h `connector_sync` tombstones) collecting errors without aborting; lazy embedder on delete paths; ONNX readiness check at worker startup.
+- **OpenFGA**: invalid/nil candidate IDs returned as explicit denials (`invalid_document_id`); `write_tuples` enforces matching tenant prefix on `user`/`object`; `_BINDING_CACHE` capped at 64 entries.
+- **Tests**: unit tests for nil-ID denial, cross-tenant tuple rejection, bounded cache, deployed-env config guards, and Qdrant `< 1.20.0` rejection; live tests for concurrent-writer dark staging with safe loser rollback and reconcile partial-failure resilience with 24h tombstone self-healing.
+
+## Next Concrete Step — Phase 3B (Cross-Encoder Reranker, Parent-Child Expansion, `POST /api/v1/query`, RedisVL Cache & 6 Isolation Canaries)
+- **Phase 3B In-Scope Deliverables**:
+  - Local ONNX Cross-Encoder Reranker over authorized hydrated child chunks + confidence refusal threshold.
+  - Parent-Child context expansion + `[0, 1]` visual citation bounding-box grounding + Spotlighting prompt builder + `POST /api/v1/query` endpoint.
+  - RedisVL semantic cache scoped jointly by `@tenant_id`, `@acl_scope_hash`, `@model_version`, and `@prompt_version`.
+  - Mandatory 6-test cross-tenant isolation canary suite (`evals/canaries/`: `PROJECT-FALCON` vs `PROJECT-ORION`).
 
 ## Local Runtime Quick Reference
 

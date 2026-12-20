@@ -7,6 +7,7 @@ from worker.app.ingestion.lifecycle import (
     DeleteCircuitBreakerTrippedError,
     DocumentLifecycleService,
     DocumentTombstonedError,
+    DocumentTupleDeleter,
     IngestionRejectedError,
     ReconciliationResult,
     ReconciliationService,
@@ -16,6 +17,7 @@ from worker.app.ingestion.lifecycle import (
     acquire_document_lock,
     acquire_reconcile_lock,
     assert_not_tombstoned,
+    build_default_lifecycle_service,
     publish_active_version,
 )
 from worker.app.ingestion.pipeline import (
@@ -35,6 +37,7 @@ __all__ = [
     "DeleteCircuitBreakerTrippedError",
     "DocumentLifecycleService",
     "DocumentTombstonedError",
+    "DocumentTupleDeleter",
     "IngestionMetadata",
     "IngestionRejectedError",
     "IngestionRequest",
@@ -49,6 +52,7 @@ __all__ = [
     "acquire_document_lock",
     "acquire_reconcile_lock",
     "assert_not_tombstoned",
+    "build_default_lifecycle_service",
     "publish_active_version",
     "validate_ingestion_metadata",
     "validate_ingestion_request",

@@ -1,0 +1,30 @@
+model
+  schema 1.1
+
+type user
+
+type tenant
+  relations
+    define admin: [user]
+    define member: [user] or admin
+
+type group
+  relations
+    define tenant: [tenant]
+    define member: [user, group#member]
+
+type folder
+  relations
+    define tenant: [tenant]
+    define parent: [folder]
+    define owner: [user, group#member]
+    define editor: [user, group#member] or owner or editor from parent
+    define viewer: [user, group#member] or editor or viewer from parent or admin from tenant
+
+type document
+  relations
+    define tenant: [tenant]
+    define parent: [folder, document]
+    define owner: [user, group#member]
+    define editor: [user, group#member] or owner or editor from parent
+    define viewer: [user, group#member] or editor or viewer from parent or admin from tenant

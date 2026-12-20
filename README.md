@@ -10,9 +10,10 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 | **Phase 1** | Zero-Trust Multi-Tenant Core (Pinned Docker stack, PgBouncer + Postgres 17 `FORCE RLS`, JWT ASGI middleware, RLS catalog audit, ADRs 001–003) | **Completed** |
 | **Phase 2A** | Layout Parsing & Chunking (IBM Docling `[0,1]` visual grounding BBoxes, section-bounded Parent-Child chunking, two-tier intra-tenant SHA-256 dedup, ADR-004) | **Completed** |
 | **Phase 2B** | PII Vault, Hatchet Durable DAG & Lifecycle Controls (Offline Presidio + HKDF/AES-256-GCM vault, Hatchet v1 `GROUP_ROUND_ROBIN` fair queueing, atomic `active_version` publish, tombstones & Delete Circuit Breaker, ADRs 005–006) | **Completed** |
-| **Phase 3** | Hybrid Retrieval, Qdrant Tiered Multitenancy, OpenFGA `BatchCheck`, Reranking, RedisVL Cache & 6 Isolation Canaries | Planned |
+| **Phase 3A** | Tiered Qdrant Metadata-Only Hybrid Indexing (`m=0`, `payload_m=16`, `is_tenant=True`, ONNX FastEmbed Dense + BM25 RRF), Tenant-Scoped OpenFGA `schema 1.1` Pre-Rerank `BatchCheck`, Post-Authz `FORCE RLS` Hydration & Vault Document Authz (ADR-007) | **Completed** |
+| **Phase 3B** | Cross-Encoder Reranker, Parent-Child Expansion, `POST /api/v1/query` Visual Citations, RedisVL `@acl_scope_hash` Cache & 6 Isolation Canaries | Planned |
 
-## Phase 1 & Phase 2 Architecture Highlights
+## Phase 1, Phase 2 & Phase 3A Architecture Highlights
 
 - **Zero-Trust JWT Boundary (`backend/app/security/`)**: Pure-ASGI `ZeroTrustJWTMiddleware` extracts `tenant_id` (non-nil UUID), `user_id`, and `roles` strictly from signed JWT claims into an immutable request-scoped `ContextVar` and resets it in `finally:`.
 - **Role-Separated PostgreSQL 17 `FORCE RLS` (`deploy/postgres/`, `backend/alembic/`)**:
@@ -26,6 +27,9 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
   - Pinned `hatchet-lite:v0.116.5` (`SERVER_MSGQUEUE_KIND=postgres` in isolated `hatchet` DB, ~34 MiB idle RSS) orchestrates `parse_document` -> `scrub_pii_and_chunk` -> `persist_and_swap_version` under `ConcurrencyExpression("input.tenant_id", GROUP_ROUND_ROBIN)`.
   - `EncryptedStagingStore` keeps raw bytes and intermediate step state out of Hatchet's database (`0600` AES-256-GCM files bound to `tenant_id` via AAD).
   - `publish_active_version` validates persisted chunk counts before advancing `documents.active_version_*` atomically; `DocumentTombstone` prevents delayed resurrection; `ReconciliationService` trips a configurable Delete Circuit Breaker (`> 25%` or `0`-document drop above `min_corpus=10`) with `decision="deny"` audit alerts.
+- **Tiered Qdrant Metadata-Only Hybrid Indexing & OpenFGA `BatchCheck` (`backend/app/retrieval/`, `backend/app/authz/`, `deploy/openfga/model.fga`)**:
+  - Single Qdrant (`v1.20.3`) collection per embedding model configured with `m=0`, `payload_m=16`, pre-upsert `tenant_id` (`is_tenant=True`) keyword index, local ONNX FastEmbed (`BAAI/bge-small-en-v1.5` + `Qdrant/bm25` with `Modifier.IDF`), and strictly metadata-only child payloads (zero corpus text stored in Qdrant).
+  - Tenant-scoped OpenFGA `schema 1.1` model (`user:<tid>/<uid>`, `group:<tid>/<gid>`, `folder:<tid>/<fid>`, `document:<tid>/<did>`) executes post-ANN / pre-rerank `BatchCheck`, writes `decision="deny"` `AuditLog` entries on unauthorized candidates, hydrates surviving child chunks from PostgreSQL under `FORCE RLS`, and enforces document-level access in `detokenize_for_authorized_actor`.
 
 ## Repository Layout (Verified Phase 1 + Phase 2)
 
@@ -39,15 +43,19 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 │   ├── alembic/                            # Async migration runner & migrations 0001..0003
 │   ├── app/
 │   │   ├── api/routes.py                   # /healthz, /api/v1/context, /api/v1/documents
-│   │   ├── core/config.py                  # Validated environment settings
+│   │   ├── authz/                          # OpenFGA schema 1.1 manifest, bootstrap & BatchCheck
+│   │   ├── core/config.py                  # Validated environment, Qdrant & OpenFGA settings
 │   │   ├── db/{models.py,session.py}       # 7 composite-key ORM models & PgBouncer RLS session
+│   │   ├── retrieval/                      # ONNX/deterministic embedders, Qdrant store & RLS hydration
 │   │   ├── security/{auth.py,context.py}   # Pure-ASGI JWT middleware & immutable ContextVar
 │   │   └── main.py                         # FastAPI application factory
-│   └── tests/test_rls_isolation.py         # JWT & 40-worker concurrent PgBouncer RLS suite
-├── deploy/postgres/
-│   ├── bootstrap/10-hatchet-db.sh          # Idempotent isolated hatchet_user / hatchet DB bootstrap
-│   └── init/01-init-roles-and-dbs.sh       # Cluster role & isolated database init script
-├── docs/decisions/                         # MADR v4 ADRs (ADR-001 through ADR-006)
+│   └── tests/                              # JWT, PgBouncer RLS, OpenFGA & Qdrant hybrid retrieval suites
+├── deploy/
+│   ├── openfga/model.fga                   # Tenant-scoped OpenFGA schema 1.1 authorization model
+│   └── postgres/
+│       ├── bootstrap/10-hatchet-db.sh      # Idempotent isolated hatchet_user / hatchet DB bootstrap
+│       └── init/01-init-roles-and-dbs.sh   # Cluster role & isolated database init script
+├── docs/decisions/                         # MADR v4 ADRs (ADR-001 through ADR-007)
 ├── worker/
 │   ├── app/
 │   │   ├── chunking/                       # Section-bounded Parent-Child chunker & ContextEnricher
@@ -107,3 +115,4 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app w
 - [ADR-004: IBM Docling Layout Parser, Top-Left Normalized Visual Grounding, and Two-Tier Intra-Tenant Deduplication](docs/decisions/ADR-004-docling-parser-and-visual-grounding.md)
 - [ADR-005: Hatchet v1 PostgreSQL-Backed Durable Ingestion DAG, Per-Tenant Round-Robin Fair Queueing, and Encrypted Artifact Staging](docs/decisions/ADR-005-hatchet-durable-ingestion-and-fair-queueing.md)
 - [ADR-006: Local Microsoft Presidio PII Scrubbing and Per-Tenant HKDF/AES-256-GCM Pseudonymization Vault](docs/decisions/ADR-006-presidio-pii-pseudonymization-vault.md)
+- [ADR-007: Metadata-Only Qdrant Hybrid RRF Indexing, Tenant-Scoped OpenFGA `schema 1.1` `BatchCheck`, and Post-Authz `FORCE RLS` Hydration](docs/decisions/ADR-007-qdrant-hybrid-rrf-and-openfga-batchcheck.md)

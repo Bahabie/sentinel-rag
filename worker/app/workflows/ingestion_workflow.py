@@ -13,6 +13,8 @@ from hatchet_sdk.runnables.workflow import Workflow
 from hatchet_sdk.workflow_run import WorkflowRunRef
 from pydantic import ValidationError
 
+from backend.app.retrieval.embeddings import HybridEmbedder
+from backend.app.retrieval.qdrant_store import EphemeralQdrantVectorIndexer, VectorIndexer
 from worker.app.config import WorkerSettings, get_worker_settings
 from worker.app.ingestion.lifecycle import IngestionRejectedError
 from worker.app.ingestion.pipeline import IngestionRequest, TenantIngestionPipeline
@@ -121,11 +123,22 @@ async def _guard_non_retryable[T](
 
 def build_default_step_dependencies(
     settings: WorkerSettings | None = None,
+    *,
+    embedder: HybridEmbedder | None = None,
 ) -> StepDependencies:
-    """Construct default TenantIngestionPipeline and EncryptedStagingStore."""
+    """Construct default TenantIngestionPipeline (with Qdrant indexer) and EncryptedStagingStore."""
     active_settings = settings or get_worker_settings()
+    indexer: VectorIndexer | None = (
+        EphemeralQdrantVectorIndexer(embedder=embedder)
+        if active_settings.enable_vector_indexing
+        else None
+    )
     return StepDependencies(
-        pipeline=TenantIngestionPipeline(),
+        pipeline=TenantIngestionPipeline(
+            vector_indexer=indexer,
+            qdrant_cutover_timeout_seconds=active_settings.qdrant_cutover_timeout_seconds,
+            qdrant_upsert_batch_size=active_settings.qdrant_upsert_batch_size,
+        ),
         staging=EncryptedStagingStore(root_dir=active_settings.staging_dir),
     )
 

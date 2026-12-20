@@ -9,7 +9,9 @@ import threading
 from dotenv import load_dotenv
 from hatchet_sdk import Hatchet
 
-from worker.app.config import get_worker_settings
+from backend.app.core.config import QdrantSettings, get_qdrant_settings
+from backend.app.retrieval.embeddings import FastEmbedHybridEmbedder
+from worker.app.config import WorkerSettings, get_worker_settings
 from worker.app.pii.config import get_pii_vault_settings
 from worker.app.pii.scrubber import build_offline_analyzer
 from worker.app.workflows.ingestion_workflow import (
@@ -64,6 +66,22 @@ def start_periodic_staging_sweeper(
     return stop_event, sweeper
 
 
+def warm_local_onnx_embedder_if_required(
+    worker_settings: WorkerSettings,
+    *,
+    qdrant_settings: QdrantSettings | None = None,
+) -> FastEmbedHybridEmbedder | None:
+    """Eagerly verify local ONNX models at worker startup when local_files_only is enabled."""
+    if not worker_settings.enable_vector_indexing:
+        return None
+    active_qdrant = qdrant_settings or get_qdrant_settings()
+    if not active_qdrant.embedding_local_files_only:
+        return None
+    embedder = FastEmbedHybridEmbedder.from_settings(active_qdrant)
+    embedder.warm_models()
+    return embedder
+
+
 def main() -> None:
     """Validate startup secrets, warm offline NLP models, purge stale staging, and start worker."""
     load_dotenv(".env")
@@ -88,7 +106,11 @@ def main() -> None:
     _ = build_offline_analyzer()
 
     worker_settings = get_worker_settings()
-    deps = build_default_step_dependencies(worker_settings)
+    warmed_embedder = warm_local_onnx_embedder_if_required(worker_settings)
+    deps = build_default_step_dependencies(
+        worker_settings,
+        embedder=warmed_embedder,
+    )
     stop_event, _sweeper = start_periodic_staging_sweeper(
         deps.staging,
         max_age_seconds=worker_settings.staging_max_age_seconds,

@@ -69,6 +69,12 @@ class WorkerSettings(BaseSettings):
     hatchet_max_runs_per_tenant: int = Field(default=2, ge=1, le=64)
     hatchet_worker_slots: int = Field(default=4, ge=1, le=128)
 
+    # Phase 3A: Qdrant bounded version cutover & batch indexing
+    qdrant_cutover_timeout_seconds: float = Field(default=3.0, gt=0.0, le=3.0)
+    qdrant_upsert_batch_size: int = Field(default=64, ge=1, le=512)
+    enable_vector_indexing: bool = True
+    enable_openfga_cleanup: bool = True
+
     @model_validator(mode="after")
     def validate_token_hierarchy_bounds(self) -> "WorkerSettings":
         """Enforce Parent-Child token ordering invariants matching ChunkingConfig."""

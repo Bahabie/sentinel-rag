@@ -18,7 +18,7 @@ from uuid import UUID, uuid4
 import jwt
 import pytest
 from httpx import ASGITransport, AsyncClient
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import DBAPIError, IntegrityError, ProgrammingError
@@ -851,7 +851,7 @@ async def test_jwt_rejects_empty_roles_conflicting_sub_and_zanzibar_wildcards() 
             database_url=settings.database_url,
             migration_database_url=settings.migration_database_url,
             jwt_algorithm="HS384",
-            jwt_secret_key="x" * 32,  # < 48 bytes required for HS384
+            jwt_secret_key="01234567" * 4,  # 32 bytes < 48 bytes required for HS384
         )
 
     with pytest.raises(ValidationError):
@@ -860,7 +860,7 @@ async def test_jwt_rejects_empty_roles_conflicting_sub_and_zanzibar_wildcards() 
             database_url=settings.database_url,
             migration_database_url=settings.migration_database_url,
             jwt_algorithm="HS512",
-            jwt_secret_key="x" * 48,  # < 64 bytes required for HS512
+            jwt_secret_key="01234567" * 6,  # 48 bytes < 64 bytes required for HS512
         )
 
     with pytest.raises(ValidationError):
@@ -950,6 +950,13 @@ async def test_documents_route_enforces_rbac_pagination_and_prod_disables_openap
         jwt_algorithm="HS256",
         jwt_issuer=settings.jwt_issuer,
         jwt_audience=settings.jwt_audience,
+        qdrant_url="https://qdrant.prod.sentinel.internal:6333",
+        qdrant_api_key=SecretStr("prod-qdrant-api-key-with-strong-byte-entropy-48b!!"),
+        embedding_local_files_only=True,
+        openfga_api_url="https://openfga.prod.sentinel.internal:8080",
+        openfga_api_token=SecretStr("prod-openfga-api-token-with-strong-entropy-48b!!"),
+        openfga_store_id="01JFA000000000000000000001",
+        openfga_model_id="01JFA000000000000000000002",
     )
     prod_token = _mint_jwt(
         prod_settings,

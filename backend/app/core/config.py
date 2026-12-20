@@ -2,12 +2,16 @@
 
 import re
 from functools import lru_cache
+from pathlib import Path
 from typing import Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PG_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+COLLECTION_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
+OPENFGA_STORE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+ULID_PATTERN = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 
 ALLOWED_JWT_ALGORITHMS: frozenset[str] = frozenset(
     {
@@ -33,6 +37,8 @@ HMAC_MIN_KEY_BYTES: dict[str, int] = {
 FORBIDDEN_PLACEHOLDER_SECRETS: frozenset[str] = frozenset(
     {
         "local-dev-only-hs256-signing-key-minimum-32-bytes-long",
+        "local_qdrant_api_key_minimum_32_bytes_change_me",
+        "local_openfga_preshared_token_minimum_32_bytes_change_me",
         "changeme",
         "secret",
     }
@@ -45,6 +51,79 @@ def quote_pg_identifier(identifier: str) -> str:
         msg = f"Invalid PostgreSQL identifier: {identifier!r}"
         raise ValueError(msg)
     return f'"{identifier}"'
+
+
+def _normalize_optional_ulid(value: str | None, *, field_name: str) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if ULID_PATTERN.fullmatch(cleaned) is None:
+        msg = f"{field_name} must be a 26-character uppercase ULID, got {value!r}."
+        raise ValueError(msg)
+    return cleaned
+
+
+def _validate_http_url(value: str, *, field_name: str) -> str:
+    cleaned = value.strip().rstrip("/")
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        msg = f"{field_name} must start with http:// or https://, got {value!r}."
+        raise ValueError(msg)
+    return cleaned
+
+
+def _enforce_tls_in_deployed_envs(*, url: str, environment: str, field_name: str) -> None:
+    if environment in {"staging", "production"} and not url.startswith("https://"):
+        msg = f"{field_name} must use https:// when ENVIRONMENT={environment!r}, got {url!r}."
+        raise ValueError(msg)
+
+
+def _validate_secret_strength(
+    raw_secret: str,
+    *,
+    field_name: str,
+    environment: str,
+    min_bytes: int = 32,
+) -> None:
+    cleaned = raw_secret.strip()
+    raw_bytes = cleaned.encode("utf-8")
+    if len(raw_bytes) < min_bytes:
+        msg = f"{field_name} must be at least {min_bytes} bytes long."
+        raise ValueError(msg)
+    if len(set(raw_bytes)) < 4:
+        msg = f"{field_name} lacks minimum byte entropy (requires >= 4 distinct byte values)."
+        raise ValueError(msg)
+    if environment not in {"local", "test"} and cleaned in FORBIDDEN_PLACEHOLDER_SECRETS:
+        msg = f"Committed placeholder {field_name} is forbidden when ENVIRONMENT={environment!r}."
+        raise ValueError(msg)
+
+
+def _enforce_airgap_onnx_in_deployed_envs(
+    *,
+    local_files_only: bool,
+    environment: str,
+) -> None:
+    if environment in {"staging", "production"} and not local_files_only:
+        msg = (
+            "EMBEDDING_LOCAL_FILES_ONLY must be True when "
+            f"ENVIRONMENT={environment!r} to prevent runtime model egress."
+        )
+        raise ValueError(msg)
+
+
+def _enforce_pinned_openfga_ulids_in_deployed_envs(
+    *,
+    store_id: str | None,
+    model_id: str | None,
+    environment: str,
+) -> None:
+    if environment in {"staging", "production"} and (store_id is None or model_id is None):
+        msg = (
+            "OPENFGA_STORE_ID and OPENFGA_MODEL_ID are mandatory 26-char ULIDs when "
+            f"ENVIRONMENT={environment!r}."
+        )
+        raise ValueError(msg)
 
 
 class Settings(BaseSettings):
@@ -67,6 +146,24 @@ class Settings(BaseSettings):
     jwt_issuer: str = "sentinel-rag"
     jwt_audience: str = "sentinel-api"
     public_paths: frozenset[str] = frozenset({"/healthz"})
+
+    # Phase 3A: Qdrant tiered vector engine & hybrid ONNX embeddings
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_api_key: SecretStr | None = None
+    qdrant_collection_name: str = "sentinel_chunks_bge_small_en_v1_5_v1"
+    qdrant_timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
+    embedding_dense_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_sparse_model: str = "Qdrant/bm25"
+    embedding_cache_dir: Path = Path(".data/models/fastembed")
+    embedding_local_files_only: bool = False
+
+    # Phase 3A: OpenFGA Zanzibar authorization engine
+    openfga_api_url: str = "http://127.0.0.1:8080"
+    openfga_api_token: SecretStr | None = None
+    openfga_store_name: str = "sentinel-rag"
+    openfga_store_id: str | None = None
+    openfga_model_id: str | None = None
+    openfga_timeout_seconds: float = Field(default=3.0, gt=0.0, le=30.0)
 
     @field_validator("expected_app_db_user")
     @classmethod
@@ -95,23 +192,227 @@ class Settings(BaseSettings):
             raise ValueError(msg)
         return normalized
 
+    @field_validator("qdrant_url")
+    @classmethod
+    def validate_qdrant_url(cls, value: str) -> str:
+        return _validate_http_url(value, field_name="QDRANT_URL")
+
+    @field_validator("openfga_api_url")
+    @classmethod
+    def validate_openfga_url(cls, value: str) -> str:
+        return _validate_http_url(value, field_name="OPENFGA_API_URL")
+
+    @field_validator("qdrant_collection_name")
+    @classmethod
+    def validate_collection_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if COLLECTION_NAME_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid QDRANT_COLLECTION_NAME: {value!r}"
+            raise ValueError(msg)
+        return normalized
+
+    @field_validator("embedding_dense_model", "embedding_sparse_model")
+    @classmethod
+    def validate_embedding_model_identifier(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized or "\x00" in normalized:
+            raise ValueError("Embedding model identifiers must be non-empty strings.")
+        return normalized
+
+    @field_validator("openfga_store_name")
+    @classmethod
+    def validate_store_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if OPENFGA_STORE_NAME_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid OPENFGA_STORE_NAME: {value!r}"
+            raise ValueError(msg)
+        return normalized
+
+    @field_validator("openfga_store_id")
+    @classmethod
+    def validate_store_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_ulid(value, field_name="OPENFGA_STORE_ID")
+
+    @field_validator("openfga_model_id")
+    @classmethod
+    def validate_model_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_ulid(value, field_name="OPENFGA_MODEL_ID")
+
     @model_validator(mode="after")
     def validate_jwt_key_strength_and_environment(self) -> "Settings":
         min_bytes = HMAC_MIN_KEY_BYTES.get(self.jwt_algorithm, 32)
-        if len(self.jwt_secret_key.encode("utf-8")) < min_bytes:
-            msg = (
-                f"JWT_SECRET_KEY must be at least {min_bytes} bytes long for {self.jwt_algorithm}."
-            )
+        _validate_secret_strength(
+            self.jwt_secret_key,
+            field_name=f"JWT_SECRET_KEY ({self.jwt_algorithm})",
+            environment=self.environment,
+            min_bytes=min_bytes,
+        )
+        _enforce_tls_in_deployed_envs(
+            url=self.qdrant_url,
+            environment=self.environment,
+            field_name="QDRANT_URL",
+        )
+        _enforce_tls_in_deployed_envs(
+            url=self.openfga_api_url,
+            environment=self.environment,
+            field_name="OPENFGA_API_URL",
+        )
+        _enforce_airgap_onnx_in_deployed_envs(
+            local_files_only=self.embedding_local_files_only,
+            environment=self.environment,
+        )
+        _enforce_pinned_openfga_ulids_in_deployed_envs(
+            store_id=self.openfga_store_id,
+            model_id=self.openfga_model_id,
+            environment=self.environment,
+        )
+
+        if self.environment in {"staging", "production"} and self.qdrant_api_key is None:
+            msg = f"QDRANT_API_KEY is mandatory when ENVIRONMENT={self.environment!r}."
             raise ValueError(msg)
-        if (
-            self.environment not in {"local", "test"}
-            and self.jwt_secret_key.strip() in FORBIDDEN_PLACEHOLDER_SECRETS
-        ):
-            msg = (
-                "Committed placeholder JWT_SECRET_KEY is forbidden when "
-                f"ENVIRONMENT={self.environment!r}."
+        if self.qdrant_api_key is not None:
+            _validate_secret_strength(
+                self.qdrant_api_key.get_secret_value(),
+                field_name="QDRANT_API_KEY",
+                environment=self.environment,
+                min_bytes=32,
             )
+
+        if self.environment in {"staging", "production"} and self.openfga_api_token is None:
+            msg = f"OPENFGA_API_TOKEN is mandatory when ENVIRONMENT={self.environment!r}."
             raise ValueError(msg)
+        if self.openfga_api_token is not None:
+            _validate_secret_strength(
+                self.openfga_api_token.get_secret_value(),
+                field_name="OPENFGA_API_TOKEN",
+                environment=self.environment,
+                min_bytes=32,
+            )
+        return self
+
+
+class QdrantSettings(BaseSettings):
+    """Fail-closed Qdrant & hybrid embedding configuration validated at vector client init."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+    )
+
+    environment: Literal["local", "test", "staging", "production"] = "local"
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_api_key: SecretStr
+    qdrant_collection_name: str = "sentinel_chunks_bge_small_en_v1_5_v1"
+    qdrant_timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
+    embedding_dense_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_sparse_model: str = "Qdrant/bm25"
+    embedding_cache_dir: Path = Path(".data/models/fastembed")
+    embedding_local_files_only: bool = False
+
+    @field_validator("qdrant_url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        return _validate_http_url(value, field_name="QDRANT_URL")
+
+    @field_validator("qdrant_collection_name")
+    @classmethod
+    def validate_collection(cls, value: str) -> str:
+        normalized = value.strip()
+        if COLLECTION_NAME_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid QDRANT_COLLECTION_NAME: {value!r}"
+            raise ValueError(msg)
+        return normalized
+
+    @field_validator("embedding_dense_model", "embedding_sparse_model")
+    @classmethod
+    def validate_model_identifier(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized or "\x00" in normalized:
+            raise ValueError("Embedding model identifiers must be non-empty strings.")
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_api_key_strength(self) -> "QdrantSettings":
+        _enforce_tls_in_deployed_envs(
+            url=self.qdrant_url,
+            environment=self.environment,
+            field_name="QDRANT_URL",
+        )
+        _enforce_airgap_onnx_in_deployed_envs(
+            local_files_only=self.embedding_local_files_only,
+            environment=self.environment,
+        )
+        _validate_secret_strength(
+            self.qdrant_api_key.get_secret_value(),
+            field_name="QDRANT_API_KEY",
+            environment=self.environment,
+            min_bytes=32,
+        )
+        return self
+
+
+class OpenFgaSettings(BaseSettings):
+    """Fail-closed OpenFGA configuration enforcing ULID pinning in staging and production."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+    )
+
+    environment: Literal["local", "test", "staging", "production"] = "local"
+    openfga_api_url: str = "http://127.0.0.1:8080"
+    openfga_api_token: SecretStr
+    openfga_store_name: str = "sentinel-rag"
+    openfga_store_id: str | None = None
+    openfga_model_id: str | None = None
+    openfga_timeout_seconds: float = Field(default=3.0, gt=0.0, le=30.0)
+
+    @field_validator("openfga_api_url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        return _validate_http_url(value, field_name="OPENFGA_API_URL")
+
+    @field_validator("openfga_store_name")
+    @classmethod
+    def validate_store_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if OPENFGA_STORE_NAME_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid OPENFGA_STORE_NAME: {value!r}"
+            raise ValueError(msg)
+        return normalized
+
+    @field_validator("openfga_store_id")
+    @classmethod
+    def validate_store_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_ulid(value, field_name="OPENFGA_STORE_ID")
+
+    @field_validator("openfga_model_id")
+    @classmethod
+    def validate_model_id(cls, value: str | None) -> str | None:
+        return _normalize_optional_ulid(value, field_name="OPENFGA_MODEL_ID")
+
+    @model_validator(mode="after")
+    def validate_token_and_pinned_ulids(self) -> "OpenFgaSettings":
+        _enforce_tls_in_deployed_envs(
+            url=self.openfga_api_url,
+            environment=self.environment,
+            field_name="OPENFGA_API_URL",
+        )
+        _validate_secret_strength(
+            self.openfga_api_token.get_secret_value(),
+            field_name="OPENFGA_API_TOKEN",
+            environment=self.environment,
+            min_bytes=32,
+        )
+        _enforce_pinned_openfga_ulids_in_deployed_envs(
+            store_id=self.openfga_store_id,
+            model_id=self.openfga_model_id,
+            environment=self.environment,
+        )
         return self
 
 
@@ -119,3 +420,15 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return cached validated Settings instance."""
     return Settings()
+
+
+@lru_cache(maxsize=1)
+def get_qdrant_settings() -> QdrantSettings:
+    """Return cached validated QdrantSettings instance."""
+    return QdrantSettings()
+
+
+@lru_cache(maxsize=1)
+def get_openfga_settings() -> OpenFgaSettings:
+    """Return cached validated OpenFgaSettings instance."""
+    return OpenFgaSettings()

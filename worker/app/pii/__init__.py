@@ -32,6 +32,7 @@ from worker.app.pii.vault import (
     detokenize_for_authorized_actor,
     erase_pii_for_document,
     erase_pii_for_subject,
+    get_default_document_authorizer,
     persist_vault_entries,
 )
 
@@ -63,6 +64,7 @@ __all__ = [
     "encrypt_pii_value",
     "erase_pii_for_document",
     "erase_pii_for_subject",
+    "get_default_document_authorizer",
     "get_pii_vault_settings",
     "persist_vault_entries",
 ]

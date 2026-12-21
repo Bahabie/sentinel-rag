@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from backend.app.authz.service import OpenFgaAuthorizer
 from backend.app.db.models import AuditLog, Document, DocumentChunk, DocumentTombstone
 from backend.app.db.session import tenant_scoped_session
+from backend.app.retrieval.embeddings import HybridVector
 from backend.app.retrieval.qdrant_store import QdrantHybridStore, ScoredPointMetadata
 from backend.app.security.context import TenantContext
 
@@ -92,6 +93,7 @@ class HybridRetrievalService:
         top_k: int = 10,
         candidate_limit: int = 50,
         ip_address: str | None = None,
+        query_vector: HybridVector | None = None,
     ) -> AuthorizedRetrievalResult:
         """Retrieve RRF candidates, filter via OpenFGA BatchCheck, and hydrate under FORCE RLS."""
         if not isinstance(actor, TenantContext):
@@ -116,6 +118,7 @@ class HybridRetrievalService:
             tenant_id=actor.tenant_id,
             query_text=cleaned_query,
             limit=candidate_limit,
+            query_vector=query_vector,
         )
         candidates = raw_search.candidates
         malformed_count = raw_search.malformed_dropped_count

@@ -4,6 +4,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -11,6 +12,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 PG_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 COLLECTION_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
 OPENFGA_STORE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+REDIS_KEY_PREFIX_PATTERN = re.compile(r"^[A-Za-z0-9:_-]{3,128}$")
+PROMPT_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 ULID_PATTERN = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 
 ALLOWED_JWT_ALGORITHMS: frozenset[str] = frozenset(
@@ -39,6 +42,7 @@ FORBIDDEN_PLACEHOLDER_SECRETS: frozenset[str] = frozenset(
         "local-dev-only-hs256-signing-key-minimum-32-bytes-long",
         "local_qdrant_api_key_minimum_32_bytes_change_me",
         "local_openfga_preshared_token_minimum_32_bytes_change_me",
+        "local_redis_pw_change_me",
         "changeme",
         "secret",
     }
@@ -87,15 +91,15 @@ def _validate_secret_strength(
     min_bytes: int = 32,
 ) -> None:
     cleaned = raw_secret.strip()
+    if environment not in {"local", "test"} and cleaned in FORBIDDEN_PLACEHOLDER_SECRETS:
+        msg = f"Committed placeholder {field_name} is forbidden when ENVIRONMENT={environment!r}."
+        raise ValueError(msg)
     raw_bytes = cleaned.encode("utf-8")
     if len(raw_bytes) < min_bytes:
         msg = f"{field_name} must be at least {min_bytes} bytes long."
         raise ValueError(msg)
     if len(set(raw_bytes)) < 4:
         msg = f"{field_name} lacks minimum byte entropy (requires >= 4 distinct byte values)."
-        raise ValueError(msg)
-    if environment not in {"local", "test"} and cleaned in FORBIDDEN_PLACEHOLDER_SECRETS:
-        msg = f"Committed placeholder {field_name} is forbidden when ENVIRONMENT={environment!r}."
         raise ValueError(msg)
 
 
@@ -126,6 +130,50 @@ def _enforce_pinned_openfga_ulids_in_deployed_envs(
         raise ValueError(msg)
 
 
+def _validate_and_enforce_redis_url(
+    *,
+    raw_url: str,
+    environment: str,
+    field_name: str = "REDIS_URL",
+) -> None:
+    cleaned = raw_url.strip()
+    if not (cleaned.startswith("redis://") or cleaned.startswith("rediss://")):
+        msg = f"{field_name} must start with redis:// or rediss://."
+        raise ValueError(msg)
+    if environment in {"staging", "production"} and not cleaned.startswith("rediss://"):
+        msg = f"{field_name} must use rediss:// TLS when ENVIRONMENT={environment!r}."
+        raise ValueError(msg)
+
+    parsed = urlsplit(cleaned)
+    if not parsed.hostname:
+        msg = f"{field_name} must include a valid hostname."
+        raise ValueError(msg)
+
+    if environment in {"staging", "production"}:
+        query_params = parse_qs(parsed.query, keep_blank_values=True)
+        for raw_val in query_params.get("ssl_cert_reqs", []):
+            if raw_val.strip().lower() != "required":
+                msg = f"{field_name} ssl_cert_reqs must be 'required' in {environment!r}."
+                raise ValueError(msg)
+        for raw_val in query_params.get("ssl_check_hostname", []):
+            if raw_val.strip().lower() in {"false", "0", "no", ""}:
+                msg = f"{field_name} must not disable ssl_check_hostname in {environment!r}."
+                raise ValueError(msg)
+
+    raw_password = unquote(parsed.password) if parsed.password is not None else ""
+    if not raw_password:
+        msg = f"{field_name} must embed a non-empty authentication password."
+        raise ValueError(msg)
+
+    min_bytes = 32 if environment in {"staging", "production"} else 16
+    _validate_secret_strength(
+        raw_password,
+        field_name=f"{field_name} password",
+        environment=environment,
+        min_bytes=min_bytes,
+    )
+
+
 class Settings(BaseSettings):
     """Runtime and migration configuration validated at startup."""
 
@@ -147,7 +195,7 @@ class Settings(BaseSettings):
     jwt_audience: str = "sentinel-api"
     public_paths: frozenset[str] = frozenset({"/healthz"})
 
-    # Phase 3A: Qdrant tiered vector engine & hybrid ONNX embeddings
+    # Phase 3A & 3B: Qdrant tiered vector engine, hybrid ONNX embeddings & Cross-Encoder reranker
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_api_key: SecretStr | None = None
     qdrant_collection_name: str = "sentinel_chunks_bge_small_en_v1_5_v1"
@@ -156,6 +204,8 @@ class Settings(BaseSettings):
     embedding_sparse_model: str = "Qdrant/bm25"
     embedding_cache_dir: Path = Path(".data/models/fastembed")
     embedding_local_files_only: bool = False
+    reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+    reranker_min_score: float = Field(default=0.05, ge=0.0, le=1.0)
 
     # Phase 3A: OpenFGA Zanzibar authorization engine
     openfga_api_url: str = "http://127.0.0.1:8080"
@@ -164,6 +214,69 @@ class Settings(BaseSettings):
     openfga_store_id: str | None = None
     openfga_model_id: str | None = None
     openfga_timeout_seconds: float = Field(default=3.0, gt=0.0, le=30.0)
+
+    # Phase 3B: Redis Stack ACL-scoped semantic cache
+    redis_url: SecretStr | None = None
+    redis_cache_index_name: str = "sentinel_semantic_cache_v1"
+    redis_cache_key_prefix: str = "sentinel:semcache:v1:"
+    redis_cache_ttl_seconds: int = Field(default=900, ge=10, le=86400)
+    redis_cache_distance_threshold: float = Field(default=0.08, gt=0.0, le=0.30)
+    redis_cache_timeout_seconds: float = Field(default=0.75, gt=0.0, le=10.0)
+    redis_cache_max_acl_docs: int = Field(default=500, ge=1, le=950)
+    cache_prompt_version: str = "phase3b-grounded-retrieval-v1"
+
+    # Phase 3B.1: bounded ONNX CPU isolation and query concurrency gates
+    onnx_intra_op_threads: int = Field(default=2, ge=1, le=16)
+    query_max_concurrency: int = Field(default=8, ge=1, le=256)
+    query_tenant_max_concurrency: int = Field(default=2, ge=1, le=64)
+    query_acquire_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
+
+    def to_qdrant_settings(self) -> "QdrantSettings":
+        """Derive QdrantSettings from this explicit Settings instance (no global getters)."""
+        if self.qdrant_api_key is None:
+            raise ValueError("QDRANT_API_KEY is required to initialize the vector store.")
+        return QdrantSettings(
+            environment=self.environment,
+            qdrant_url=self.qdrant_url,
+            qdrant_api_key=self.qdrant_api_key,
+            qdrant_collection_name=self.qdrant_collection_name,
+            qdrant_timeout_seconds=self.qdrant_timeout_seconds,
+            embedding_dense_model=self.embedding_dense_model,
+            embedding_sparse_model=self.embedding_sparse_model,
+            embedding_cache_dir=self.embedding_cache_dir,
+            embedding_local_files_only=self.embedding_local_files_only,
+            onnx_intra_op_threads=self.onnx_intra_op_threads,
+        )
+
+    def to_openfga_settings(self) -> "OpenFgaSettings":
+        """Derive OpenFgaSettings from this explicit Settings instance (no global getters)."""
+        if self.openfga_api_token is None:
+            raise ValueError("OPENFGA_API_TOKEN is required to initialize the authorizer.")
+        return OpenFgaSettings(
+            environment=self.environment,
+            openfga_api_url=self.openfga_api_url,
+            openfga_api_token=self.openfga_api_token,
+            openfga_store_name=self.openfga_store_name,
+            openfga_store_id=self.openfga_store_id,
+            openfga_model_id=self.openfga_model_id,
+            openfga_timeout_seconds=self.openfga_timeout_seconds,
+        )
+
+    def to_redis_settings(self) -> "RedisSettings":
+        """Derive RedisSettings from this explicit Settings instance (no global getters)."""
+        if self.redis_url is None:
+            raise ValueError("REDIS_URL is required to initialize the semantic cache.")
+        return RedisSettings(
+            environment=self.environment,
+            redis_url=self.redis_url,
+            redis_cache_index_name=self.redis_cache_index_name,
+            redis_cache_key_prefix=self.redis_cache_key_prefix,
+            redis_cache_ttl_seconds=self.redis_cache_ttl_seconds,
+            redis_cache_distance_threshold=self.redis_cache_distance_threshold,
+            redis_cache_timeout_seconds=self.redis_cache_timeout_seconds,
+            redis_cache_max_acl_docs=self.redis_cache_max_acl_docs,
+            cache_prompt_version=self.cache_prompt_version,
+        )
 
     @field_validator("expected_app_db_user")
     @classmethod
@@ -211,12 +324,39 @@ class Settings(BaseSettings):
             raise ValueError(msg)
         return normalized
 
-    @field_validator("embedding_dense_model", "embedding_sparse_model")
+    @field_validator("embedding_dense_model", "embedding_sparse_model", "reranker_model")
     @classmethod
     def validate_embedding_model_identifier(cls, value: str) -> str:
         normalized = value.strip()
         if not normalized or "\x00" in normalized:
-            raise ValueError("Embedding model identifiers must be non-empty strings.")
+            raise ValueError("Model identifiers must be non-empty strings without null bytes.")
+        return normalized
+
+    @field_validator("redis_cache_index_name")
+    @classmethod
+    def validate_redis_index_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if COLLECTION_NAME_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid REDIS_CACHE_INDEX_NAME: {value!r}"
+            raise ValueError(msg)
+        return normalized
+
+    @field_validator("redis_cache_key_prefix")
+    @classmethod
+    def validate_redis_key_prefix(cls, value: str) -> str:
+        normalized = value.strip()
+        if REDIS_KEY_PREFIX_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid REDIS_CACHE_KEY_PREFIX: {value!r}"
+            raise ValueError(msg)
+        return normalized
+
+    @field_validator("cache_prompt_version")
+    @classmethod
+    def validate_cache_prompt_version(cls, value: str) -> str:
+        normalized = value.strip()
+        if PROMPT_VERSION_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid CACHE_PROMPT_VERSION: {value!r}"
+            raise ValueError(msg)
         return normalized
 
     @field_validator("openfga_store_name")
@@ -288,6 +428,16 @@ class Settings(BaseSettings):
                 environment=self.environment,
                 min_bytes=32,
             )
+
+        if self.environment in {"staging", "production"} and self.redis_url is None:
+            msg = f"REDIS_URL is mandatory when ENVIRONMENT={self.environment!r}."
+            raise ValueError(msg)
+        if self.redis_url is not None:
+            _validate_and_enforce_redis_url(
+                raw_url=self.redis_url.get_secret_value(),
+                environment=self.environment,
+                field_name="REDIS_URL",
+            )
         return self
 
 
@@ -310,6 +460,7 @@ class QdrantSettings(BaseSettings):
     embedding_sparse_model: str = "Qdrant/bm25"
     embedding_cache_dir: Path = Path(".data/models/fastembed")
     embedding_local_files_only: bool = False
+    onnx_intra_op_threads: int = Field(default=2, ge=1, le=16)
 
     @field_validator("qdrant_url")
     @classmethod
@@ -416,6 +567,63 @@ class OpenFgaSettings(BaseSettings):
         return self
 
 
+class RedisSettings(BaseSettings):
+    """Fail-closed Redis Stack ACL-scoped semantic cache configuration."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+    )
+
+    environment: Literal["local", "test", "staging", "production"] = "local"
+    redis_url: SecretStr
+    redis_cache_index_name: str = "sentinel_semantic_cache_v1"
+    redis_cache_key_prefix: str = "sentinel:semcache:v1:"
+    redis_cache_ttl_seconds: int = Field(default=900, ge=10, le=86400)
+    redis_cache_distance_threshold: float = Field(default=0.08, gt=0.0, le=0.30)
+    redis_cache_timeout_seconds: float = Field(default=0.75, gt=0.0, le=10.0)
+    redis_cache_max_acl_docs: int = Field(default=500, ge=1, le=950)
+    cache_prompt_version: str = "phase3b-grounded-retrieval-v1"
+
+    @field_validator("redis_cache_index_name")
+    @classmethod
+    def validate_index_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if COLLECTION_NAME_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid REDIS_CACHE_INDEX_NAME: {value!r}"
+            raise ValueError(msg)
+        return normalized
+
+    @field_validator("redis_cache_key_prefix")
+    @classmethod
+    def validate_key_prefix(cls, value: str) -> str:
+        normalized = value.strip()
+        if REDIS_KEY_PREFIX_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid REDIS_CACHE_KEY_PREFIX: {value!r}"
+            raise ValueError(msg)
+        return normalized
+
+    @field_validator("cache_prompt_version")
+    @classmethod
+    def validate_prompt_version(cls, value: str) -> str:
+        normalized = value.strip()
+        if PROMPT_VERSION_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid CACHE_PROMPT_VERSION: {value!r}"
+            raise ValueError(msg)
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_redis_url_and_password_strength(self) -> "RedisSettings":
+        _validate_and_enforce_redis_url(
+            raw_url=self.redis_url.get_secret_value(),
+            environment=self.environment,
+            field_name="REDIS_URL",
+        )
+        return self
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """Return cached validated Settings instance."""
@@ -432,3 +640,9 @@ def get_qdrant_settings() -> QdrantSettings:
 def get_openfga_settings() -> OpenFgaSettings:
     """Return cached validated OpenFgaSettings instance."""
     return OpenFgaSettings()
+
+
+@lru_cache(maxsize=1)
+def get_redis_settings() -> RedisSettings:
+    """Return cached validated RedisSettings instance."""
+    return RedisSettings()

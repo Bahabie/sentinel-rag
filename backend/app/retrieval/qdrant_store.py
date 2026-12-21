@@ -291,6 +291,8 @@ def parse_and_validate_scored_point(
     payload = point.payload
     if not isinstance(payload, Mapping):
         return None
+    if not math.isfinite(point.score):
+        return None
     if FORBIDDEN_QDRANT_TEXT_KEYS.intersection(payload.keys()):
         return None
     if payload.get("is_active") is not True:
@@ -974,6 +976,7 @@ class QdrantHybridStore:
         tenant_id: UUID,
         query_text: str,
         limit: int = 50,
+        query_vector: HybridVector | None = None,
     ) -> HybridSearchRawResult:
         """Execute tenant-filtered Dense + Sparse RRF search returning validated metadata only."""
         checked_tid = _require_non_nil_uuid(tenant_id, field_name="tenant_id")
@@ -981,7 +984,19 @@ class QdrantHybridStore:
             raise ValueError("limit must be an integer between 1 and 100.")
 
         await self.ensure_and_verify_collection()
-        q_vec = await asyncio.to_thread(self.embedder.embed_query, query_text)
+        if query_vector is not None:
+            if not isinstance(query_vector, HybridVector):
+                raise TypeError("query_vector must be a HybridVector instance.")
+            expected_dim = self.embedder.dense_dim
+            if len(query_vector.dense) != expected_dim:
+                msg = (
+                    f"Pre-computed query_vector dense dim ({len(query_vector.dense)}) "
+                    f"mismatched embedder dense_dim ({expected_dim})."
+                )
+                raise ValueError(msg)
+            q_vec = query_vector
+        else:
+            q_vec = await asyncio.to_thread(self.embedder.embed_query, query_text)
 
         tenant_filter = models.Filter(
             must=[

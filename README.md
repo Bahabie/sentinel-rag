@@ -1,6 +1,6 @@
 # Sentinel RAG
 
-Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineered around defense-in-depth tenant isolation across PostgreSQL 17 Row-Level Security (RLS), PgBouncer transaction pooling, Microsoft Presidio local PII pseudonymization, Hatchet v1 durable DAG orchestration, Qdrant tiered multitenancy, OpenFGA ReBAC, and RedisVL semantic caching.
+Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineered around defense-in-depth tenant isolation across PostgreSQL 17 Row-Level Security (RLS), PgBouncer transaction pooling, Microsoft Presidio local PII pseudonymization, Hatchet v1 durable DAG orchestration, Qdrant tiered multitenancy, OpenFGA ReBAC, and RediSearch `@acl_scope_hash` semantic caching.
 
 ## Current Status
 
@@ -11,9 +11,11 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 | **Phase 2A** | Layout Parsing & Chunking (IBM Docling `[0,1]` visual grounding BBoxes, section-bounded Parent-Child chunking, two-tier intra-tenant SHA-256 dedup, ADR-004) | **Completed** |
 | **Phase 2B** | PII Vault, Hatchet Durable DAG & Lifecycle Controls (Offline Presidio + HKDF/AES-256-GCM vault, Hatchet v1 `GROUP_ROUND_ROBIN` fair queueing, atomic `active_version` publish, tombstones & Delete Circuit Breaker, ADRs 005–006) | **Completed** |
 | **Phase 3A** | Tiered Qdrant Metadata-Only Hybrid Indexing (`m=0`, `payload_m=16`, `is_tenant=True`, ONNX FastEmbed Dense + BM25 RRF), Tenant-Scoped OpenFGA `schema 1.1` Pre-Rerank `BatchCheck`, Post-Authz `FORCE RLS` Hydration & Vault Document Authz (ADR-007) | **Completed** |
-| **Phase 3B** | Cross-Encoder Reranker, Parent-Child Expansion, `POST /api/v1/query` Visual Citations, RedisVL `@acl_scope_hash` Cache & 6 Isolation Canaries | Planned |
+| **Phase 3B** | Post-Authz ONNX Cross-Encoder Reranker, `FORCE RLS` Parent-Child Expansion, `POST /api/v1/query` `[0,1]` Visual Citations, RediSearch 4-TAG `@acl_scope_hash` Cache & 6 Isolation Canaries (ADR-008) | **Completed** |
+| **Phase 3B.1** | Post-audit hardening: strict Redis TLS verification, isolated ONNX executors with bounded concurrency gates, ULID-validated OpenFGA paths, finite-float/zero-norm guards, RediSearch schema verification, mid-flight cache-write skip | **Completed** |
+| **Phase 4** | Spotlighting LLM Answer Generation, Authorized PDF Page Rendering + Visual Demo Web UI (`[0,1]` BBox Highlights) & RAG Ablation Harness | Planned |
 
-## Phase 1, Phase 2 & Phase 3A Architecture Highlights
+## Phase 1–3B Architecture Highlights
 
 - **Zero-Trust JWT Boundary (`backend/app/security/`)**: Pure-ASGI `ZeroTrustJWTMiddleware` extracts `tenant_id` (non-nil UUID), `user_id`, and `roles` strictly from signed JWT claims into an immutable request-scoped `ContextVar` and resets it in `finally:`.
 - **Role-Separated PostgreSQL 17 `FORCE RLS` (`deploy/postgres/`, `backend/alembic/`)**:
@@ -30,8 +32,12 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 - **Tiered Qdrant Metadata-Only Hybrid Indexing & OpenFGA `BatchCheck` (`backend/app/retrieval/`, `backend/app/authz/`, `deploy/openfga/model.fga`)**:
   - Single Qdrant (`v1.20.3`) collection per embedding model configured with `m=0`, `payload_m=16`, pre-upsert `tenant_id` (`is_tenant=True`) keyword index, local ONNX FastEmbed (`BAAI/bge-small-en-v1.5` + `Qdrant/bm25` with `Modifier.IDF`), and strictly metadata-only child payloads (zero corpus text stored in Qdrant).
   - Tenant-scoped OpenFGA `schema 1.1` model (`user:<tid>/<uid>`, `group:<tid>/<gid>`, `folder:<tid>/<fid>`, `document:<tid>/<did>`) executes post-ANN / pre-rerank `BatchCheck`, writes `decision="deny"` `AuditLog` entries on unauthorized candidates, hydrates surviving child chunks from PostgreSQL under `FORCE RLS`, and enforces document-level access in `detokenize_for_authorized_actor`.
+- **Post-Authz ONNX Cross-Encoder Reranking, Parent-Child Visual Grounding & RediSearch `@acl_scope_hash` Semantic Cache (`backend/app/retrieval/`, `backend/app/cache/`, `backend/app/api/query_routes.py`, `evals/canaries/`)**:
+  - `FastEmbedCrossEncoderReranker` (`Xenova/ms-marco-MiniLM-L-6-v2` CPU ONNX) runs strictly out-of-transaction after OpenFGA `BatchCheck` + `FORCE RLS` child hydration, followed by `ParentContextExpander` deduplicating shared `parent_chunk_id`s while preserving top child rank and validated `[0, 1]` PDF `bboxes` (`supporting_spans`) for `POST /api/v1/query`.
+  - `AclScopeResolver` + `SemanticCacheService` enforce 4 pure-hex RediSearch `TAG` predicates (`@tenant_id`, `@acl_scope_hash`, `@model_version`, `@prompt_version`) over a `FLAT` Cosine index on Redis Stack 7.4, deriving `@acl_scope_hash` live from OpenFGA `ListObjects` (`< 500` truncation-safe `>=` guard) intersected with PostgreSQL `FORCE RLS` `(document_id, active_version_id)` pairs so tuple revocations, version updates, and tombstones invalidate stale entries in 0 ms.
+  - Uniform `confidence_refused=True` empty-result semantics prevent unauthorized document existence oracles, verified continuously across all 6 adversarial `PROJECT-FALCON` vs `PROJECT-ORION` isolation canaries in `evals/canaries/`.
 
-## Repository Layout (Verified Phase 1 + Phase 2)
+## Repository Layout (Verified Phase 1–3B)
 
 ```text
 .
@@ -42,20 +48,23 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 ├── backend/
 │   ├── alembic/                            # Async migration runner & migrations 0001..0003
 │   ├── app/
-│   │   ├── api/routes.py                   # /healthz, /api/v1/context, /api/v1/documents
-│   │   ├── authz/                          # OpenFGA schema 1.1 manifest, bootstrap & BatchCheck
-│   │   ├── core/config.py                  # Validated environment, Qdrant & OpenFGA settings
+│   │   ├── api/{routes.py,query_routes.py,schemas.py} # /healthz, /context, /documents, POST /api/v1/query
+│   │   ├── authz/                          # OpenFGA schema 1.1 manifest, bootstrap, ListObjects & BatchCheck
+│   │   ├── cache/{acl_scope.py,semantic_cache.py} # Live @acl_scope_hash resolver & 4-TAG RediSearch cache
+│   │   ├── core/config.py                  # Validated environment, Qdrant, OpenFGA & Redis settings
 │   │   ├── db/{models.py,session.py}       # 7 composite-key ORM models & PgBouncer RLS session
-│   │   ├── retrieval/                      # ONNX/deterministic embedders, Qdrant store & RLS hydration
+│   │   ├── retrieval/                      # ONNX embedders/reranker, Qdrant store, RLS parent expansion
 │   │   ├── security/{auth.py,context.py}   # Pure-ASGI JWT middleware & immutable ContextVar
-│   │   └── main.py                         # FastAPI application factory
-│   └── tests/                              # JWT, PgBouncer RLS, OpenFGA & Qdrant hybrid retrieval suites
+│   │   └── main.py                         # FastAPI application factory & lifespan teardown
+│   └── tests/                              # JWT, PgBouncer RLS, OpenFGA, Qdrant, reranker & cache suites
 ├── deploy/
 │   ├── openfga/model.fga                   # Tenant-scoped OpenFGA schema 1.1 authorization model
 │   └── postgres/
 │       ├── bootstrap/10-hatchet-db.sh      # Idempotent isolated hatchet_user / hatchet DB bootstrap
 │       └── init/01-init-roles-and-dbs.sh   # Cluster role & isolated database init script
-├── docs/decisions/                         # MADR v4 ADRs (ADR-001 through ADR-007)
+├── docs/decisions/                         # MADR v4 ADRs (ADR-001 through ADR-008)
+├── evals/
+│   └── canaries/                           # Mandatory 6-test live PROJECT-FALCON vs PROJECT-ORION canaries
 ├── worker/
 │   ├── app/
 │   │   ├── chunking/                       # Section-bounded Parent-Child chunker & ContextEnricher
@@ -95,16 +104,19 @@ uv sync
 uv run alembic -c backend/alembic.ini upgrade head
 ```
 
-### 3. Run Phase 1 + Phase 2 Verification Gates
+### 3. Run Phase 1–3B Verification Gates
 ```bash
 # 1. PostgreSQL catalog, 7-table grant matrix & SECURITY DEFINER audit (must exit 0)
 uv run python .agents/skills/rls-audit/check_rls.py
 
-# 2. Full backend + worker unit, PgBouncer FORCE RLS, and live Hatchet DAG test suites
+# 2. Full backend + worker unit, PgBouncer FORCE RLS, Qdrant, OpenFGA, Redis & Hatchet suites
 uv run pytest backend/tests worker/tests -v
 
-# 3. Lint, format, and strict static type checks
-uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app
+# 3. Mandatory 6-canary cross-tenant isolation suite (PROJECT-FALCON vs PROJECT-ORION)
+uv run pytest evals/canaries/ -v
+
+# 4. Lint, format, and strict static type checks
+uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries
 ```
 
 ## Architecture Decision Records
@@ -116,3 +128,4 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app w
 - [ADR-005: Hatchet v1 PostgreSQL-Backed Durable Ingestion DAG, Per-Tenant Round-Robin Fair Queueing, and Encrypted Artifact Staging](docs/decisions/ADR-005-hatchet-durable-ingestion-and-fair-queueing.md)
 - [ADR-006: Local Microsoft Presidio PII Scrubbing and Per-Tenant HKDF/AES-256-GCM Pseudonymization Vault](docs/decisions/ADR-006-presidio-pii-pseudonymization-vault.md)
 - [ADR-007: Metadata-Only Qdrant Hybrid RRF Indexing, Tenant-Scoped OpenFGA `schema 1.1` `BatchCheck`, and Post-Authz `FORCE RLS` Hydration](docs/decisions/ADR-007-qdrant-hybrid-rrf-and-openfga-batchcheck.md)
+- [ADR-008: Post-Authz ONNX Cross-Encoder Reranking, `FORCE RLS` Parent-Child Visual Grounding, and Pure-Hex RediSearch `@acl_scope_hash` Semantic Caching](docs/decisions/ADR-008-onnx-reranker-parent-expansion-and-acl-semantic-cache.md)

@@ -20,6 +20,7 @@ from backend.app.core.config import QdrantSettings, get_qdrant_settings
 DEFAULT_DENSE_MODEL = "BAAI/bge-small-en-v1.5"
 DEFAULT_SPARSE_MODEL = "Qdrant/bm25"
 DEFAULT_DENSE_DIM = 384
+DEFAULT_ONNX_THREADS = 2
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,64}")
 
@@ -98,8 +99,10 @@ class FastEmbedHybridEmbedder:
         sparse_model_name: str = DEFAULT_SPARSE_MODEL,
         cache_dir: Path | None = Path(".data/models/fastembed"),
         local_files_only: bool = False,
-        threads: int | None = None,
+        threads: int | None = DEFAULT_ONNX_THREADS,
     ) -> None:
+        if threads is not None and (isinstance(threads, bool) or threads < 1):
+            raise ValueError("threads must be an integer >= 1 or None.")
         self._dense_model_name = dense_model_name.strip()
         self._sparse_model_name = sparse_model_name.strip()
         if not self._dense_model_name or not self._sparse_model_name:
@@ -121,6 +124,7 @@ class FastEmbedHybridEmbedder:
             sparse_model_name=active.embedding_sparse_model,
             cache_dir=active.embedding_cache_dir,
             local_files_only=active.embedding_local_files_only,
+            threads=active.onnx_intra_op_threads,
         )
 
     @property

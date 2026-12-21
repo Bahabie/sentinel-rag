@@ -5,7 +5,11 @@
 - **PostgreSQL RLS enforcement**: Connect runtime services only as the least-privilege `app_user` role (`NOSUPERUSER NOBYPASSRLS`), separate from the Alembic migration owner. Every tenant-scoped table must define `tenant_id UUID NOT NULL`, composite `(tenant_id, id)` primary/foreign keys, `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, and fail-closed `USING`/`WITH CHECK` policies via `nullif(current_setting('app.tenant_id', true), '')::uuid`.
 - **PgBouncer safety**: Set tenant context exclusively inside an explicit transaction using parameterized `SELECT set_config('app.tenant_id', $1, true)`. Never use session-level `SET` or autocommit `SET LOCAL`.
 - **Authorization order**: Run OpenFGA `BatchCheck` on retrieved `parent_doc_id` values before passing any chunk to the reranker or LLM context. Missing or malformed ACLs fail closed.
-- **Vector & cache isolation**: Use a single Qdrant collection per embedding model with `m=0`, `payload_m=16`, and `is_tenant: true` keyword index created before upserting points. Scope every RedisVL semantic cache lookup by `@tenant_id`, `@acl_scope_hash`, `@model_version`, and `@prompt_version`.
+- **Vector & cache isolation**:
+  - Qdrant: one collection per embedding model with `m=0`, `payload_m=16`, and `is_tenant: true` keyword index created before upserting. Payloads are metadata-only (IDs, hashes, versions); never store text or `section_path` there.
+  - OpenFGA: objects/principals use `<type>:<tid>/<id>` (`/` delimiter, zero `[user:*]`). Validate store/model IDs as ULIDs before building request paths; `delete_store` is allowed only in `local`/`test`.
+  - Retrieval order: Qdrant RRF → OpenFGA `BatchCheck` → `FORCE RLS` Postgres hydration → ONNX rerank (dedicated bounded executors + global/per-tenant gates) → parent expansion.
+  - Cache: RediSearch `FLAT` index with 4 pure-hex `CASESENSITIVE` TAGs (`@tenant_id`, `@acl_scope_hash`, `@model_version`, `@prompt_version`). Skip caching when `ListObjects` returns `>= max_acl_docs` (default 500, ceiling 950), when mid-flight state drifted, or when the live index schema drifted.
 - **Pinned security baselines**: Require `qdrant >= 1.20.0`, `pgvector >= 0.8.7` (if enabled), and pinned Docker image tags. Never use `:latest`.
 - **Secrets & PII**: Never hardcode credentials or log raw PII/prompt contents in production traces. Scrub PII locally through Microsoft Presidio **before chunking** (`worker/app/pii/`), pass only IDs/hashes/`StagedArtifactRef`s through Hatchet (`EncryptedStagingStore`), and execute vault erasure exclusively through `public.erase_pii_vault_entries`.
 
@@ -13,8 +17,9 @@
 Run only the checks relevant to modified areas before reporting completion:
 - Alembic migrations (when DB schema changes): `uv run alembic -c backend/alembic.ini upgrade head`
 - Python lint & format: `uv run ruff check . && uv run ruff format --check .`
-- Python types: `uv run mypy backend/app worker/app`
-- Unit & RLS integration tests: `uv run pytest backend/tests worker/tests`
+- Python types: `uv run mypy backend/app worker/app evals/canaries`
+- Dependency bloat guard: `! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton'`
+- Unit & RLS integration tests: `RUN_LIVE_HATCHET_TESTS=1 uv run pytest backend/tests worker/tests`
 - RLS catalog audit (when DB schema changes): `uv run python .agents/skills/rls-audit/check_rls.py`
 - Cross-tenant canary suite (when retrieval, auth, or caching changes): `uv run pytest evals/canaries/`
 - Frontend build (when `web/` changes): `pnpm --dir web typecheck && pnpm --dir web build`
@@ -29,10 +34,14 @@ Run only the checks relevant to modified areas before reporting completion:
 ## Important locations
 - `.agents/rules/` — Scoped rules (`postgres-rls.md`, `eval-and-testing.md`, `release-gate.md`)
 - `.agents/skills/` — Reusable procedures (`rls-audit`, `cross-tenant-canary`, `rag-ablation`, `adr-author`, `security-audit`, `optimization-audit`)
+- `backend/app/authz/` — OpenFGA client (ULID-validated paths), bootstrap, `BatchCheck`/`ListObjects` authorizer
+- `backend/app/retrieval/` — Qdrant hybrid store, ONNX embedder/reranker, parent expansion, `GroundedQueryService`
+- `backend/app/cache/` — `@acl_scope_hash` resolver and RediSearch semantic cache
+- `deploy/openfga/model.fga` — Tenant-scoped OpenFGA `schema 1.1` model
 - `backend/app/db/` & `backend/alembic/` — RLS session helpers, 7 composite-key tenant models, Alembic migrations (`0001`–`0003`)
 - `worker/app/` — Layout parsing (`parsers/`), offline Presidio PII vault (`pii/`), Parent-Child chunking (`chunking/`), intra-tenant SHA-256 dedup (`dedup/`), atomic lifecycle & Delete Circuit Breaker (`ingestion/`), and Hatchet v1 DAG + encrypted staging (`workflows/`)
 - `deploy/postgres/` — `init/` cluster bootstrap + `bootstrap/10-hatchet-db.sh` idempotent isolated DB/role provisioning (`migration_owner`, `app_user`, `openfga`, `hatchet`)
-- `evals/canaries/` — Mandatory 6-test cross-tenant isolation suite (`PROJECT-FALCON` vs `PROJECT-ORION`)
+- `evals/canaries/` — Mandatory 6-test cross-tenant isolation suite (`PROJECT-FALCON` vs `PROJECT-ORION`) with fault-isolated per-store teardown
 - `scripts/antigravity/` — Deterministic `PreToolUse` safety hooks
 
 ## Change safety rules
@@ -50,6 +59,17 @@ Run only the checks relevant to modified areas before reporting completion:
 - Never deduplicate vectors across different tenants; SHA-256 content deduplication is strictly intra-tenant.
 - Ingestion writes and `DOCUMENT_DELETED` tombstones share `acquire_document_lock` (`pg_advisory_xact_lock`); test teardowns must clear `documents.active_version_*` before deleting `document_versions` (`ON DELETE RESTRICT`).
 - `/docker-entrypoint-initdb.d/` scripts run only when a Postgres volume is first initialized; use idempotent `deploy/postgres/bootstrap/` jobs for isolated service databases on existing volumes.
+
+## Phase 3A/3B gotchas
+- OpenFGA object IDs must use `/` (`document:<tid>/<did>`); `:` inside the ID is ambiguous. `ListObjects` is capped near 1000 results, so treat `>= max_acl_docs` as cache-ineligible rather than hashing a truncated scope.
+- `redis-py` 5.x can fall back to `ssl_check_hostname=False` on `rediss://`; always pass `ssl_cert_reqs="required"` and `ssl_check_hostname=True`, and reject weakened `ssl_*` query params in `staging`/`production`.
+- Qdrant payloads are metadata-only: text is hydrated from Postgres under `FORCE RLS` after `BatchCheck`, so a Qdrant leak exposes IDs, never content.
+- ONNX CPU work must never use asyncio's default executor; use the dedicated executors with pinned intra-op `threads` and acquire-timeout gates (saturation returns sanitized `429`/`503`).
+- Reject non-finite scores/vectors at the edge: float32 overflow, zero-norm, or underflow vectors bypass the cache instead of being stored.
+- `QueryServiceRuntime` derives Qdrant/OpenFGA/Redis configs from its explicit `Settings` via `to_*_settings()`; never mix with the global `@lru_cache` getters. Close every client in an independent guard so one failure cannot leak another pool.
+- Init and query failures log only `type(exc).__name__` and return a sanitized `503`; never echo ULIDs, URLs, or credentials in logs or bodies (`InactiveTenantError` still propagates as `403`).
+- Canary teardown guards Redis, Qdrant, OpenFGA, `.data/staging/`, and Postgres independently, then raises, so one failing store never orphans the others.
+- Remaining Spotlighting and Agent Memory canaries (`.agents/rules/eval-and-testing.md`) land in Phase 4.
 
 ## Agent operating directives
 <investigate_before_answering>

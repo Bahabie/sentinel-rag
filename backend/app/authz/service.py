@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from uuid import UUID
@@ -15,6 +16,7 @@ from backend.app.authz.identifiers import (
     format_group_object,
     format_tenant_object,
     format_user_principal,
+    parse_document_object,
     require_non_nil_uuid,
     validate_relation_name,
 )
@@ -27,6 +29,8 @@ from backend.app.authz.openfga import (
 )
 from backend.app.core.config import OpenFgaSettings, get_openfga_settings
 
+logger = logging.getLogger(__name__)
+
 DocumentAuthorizerCallback = Callable[[UUID, UUID, str], Awaitable[bool]]
 
 
@@ -37,6 +41,15 @@ class DocumentBatchAuthzOutcome:
     allowed_document_ids: frozenset[UUID]
     denied_document_ids: tuple[UUID, ...]
     deny_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AccessibleDocumentsOutcome:
+    """Fail-closed outcome of enumerating accessible document_ids via OpenFGA ListObjects."""
+
+    document_ids: tuple[UUID, ...]
+    ok: bool
+    error_reason: str | None = None
 
 
 class OpenFgaAuthorizer:
@@ -161,6 +174,52 @@ class OpenFgaAuthorizer:
             allowed_document_ids=frozenset(allowed),
             denied_document_ids=(*malformed_ids, *denied),
             deny_reason=reason,
+        )
+
+    async def list_accessible_documents(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: str,
+        relation: str = "viewer",
+    ) -> AccessibleDocumentsOutcome:
+        """Enumerate accessible document UUIDs via OpenFGA ListObjects, failing closed on error."""
+        try:
+            checked_tid = require_non_nil_uuid(tenant_id, field_name="tenant_id")
+            user_principal = format_user_principal(checked_tid, user_id)
+            checked_rel = validate_relation_name(relation)
+            raw_objects = await self._client.list_objects(
+                store_id=self._binding.store_id,
+                authorization_model_id=self._binding.authorization_model_id,
+                user=user_principal,
+                relation=checked_rel,
+                object_type="document",
+            )
+            parsed_ids: set[UUID] = set()
+            for raw_obj in raw_objects:
+                doc_uuid = parse_document_object(raw_obj, expected_tenant_id=checked_tid)
+                parsed_ids.add(doc_uuid)
+        except AuthzIdentifierError:
+            logger.warning(
+                "OpenFGA ListObjects returned malformed or cross-tenant object identifier."
+            )
+            return AccessibleDocumentsOutcome(
+                document_ids=(),
+                ok=False,
+                error_reason="invalid_identifier",
+            )
+        except (OpenFgaUnavailableError, OpenFgaError):
+            return AccessibleDocumentsOutcome(
+                document_ids=(),
+                ok=False,
+                error_reason="openfga_unavailable",
+            )
+
+        ordered = tuple(sorted(parsed_ids, key=str))
+        return AccessibleDocumentsOutcome(
+            document_ids=ordered,
+            ok=True,
+            error_reason=None,
         )
 
     async def grant_document_user_relation(

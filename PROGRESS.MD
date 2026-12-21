@@ -116,12 +116,37 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
 - **OpenFGA**: invalid/nil candidate IDs returned as explicit denials (`invalid_document_id`); `write_tuples` enforces matching tenant prefix on `user`/`object`; `_BINDING_CACHE` capped at 64 entries.
 - **Tests**: unit tests for nil-ID denial, cross-tenant tuple rejection, bounded cache, deployed-env config guards, and Qdrant `< 1.20.0` rejection; live tests for concurrent-writer dark staging with safe loser rollback and reconcile partial-failure resilience with 24h tombstone self-healing.
 
-## Next Concrete Step — Phase 3B (Cross-Encoder Reranker, Parent-Child Expansion, `POST /api/v1/query`, RedisVL Cache & 6 Isolation Canaries)
-- **Phase 3B In-Scope Deliverables**:
-  - Local ONNX Cross-Encoder Reranker over authorized hydrated child chunks + confidence refusal threshold.
-  - Parent-Child context expansion + `[0, 1]` visual citation bounding-box grounding + Spotlighting prompt builder + `POST /api/v1/query` endpoint.
-  - RedisVL semantic cache scoped jointly by `@tenant_id`, `@acl_scope_hash`, `@model_version`, and `@prompt_version`.
-  - Mandatory 6-test cross-tenant isolation canary suite (`evals/canaries/`: `PROJECT-FALCON` vs `PROJECT-ORION`).
+### Phase 3B — Cross-Encoder Reranker, `FORCE RLS` Parent-Child Visual Grounding, `POST /api/v1/query`, Pure-Hex RediSearch `@acl_scope_hash` Cache & 6 Isolation Canaries (Completed — 2026-12-21)
+- **Post-Authz Lightweight ONNX Cross-Encoder Reranker (`backend/app/retrieval/reranker.py`)**:
+  - Implemented `CrossEncoderReranker` protocol with `FastEmbedCrossEncoderReranker` (`Xenova/ms-marco-MiniLM-L-6-v2` on ARM64 `onnxruntime`, zero PyTorch/CUDA bloat, honoring `embedding_cache_dir` and `embedding_local_files_only=True` in `staging`/`production`), overflow-safe `[0.0, 1.0]` logistic sigmoid calibration, `reranker_min_score` confidence gate, and zero-network `DeterministicLexicalReranker` for offline CI.
+  - Enforced strict ADR-002 / ADR-007 ordering: reranking executes out-of-transaction via `asyncio.to_thread` strictly after OpenFGA `BatchCheck` and PostgreSQL `FORCE RLS` child hydration (`Sequence[RetrievedChildChunk]`).
+- **Parent-Child Context Expansion & `[0, 1]` Visual Citation Grounding (`backend/app/retrieval/expansion.py`)**:
+  - Implemented `ParentContextExpander` hydrating parent `DocumentChunk` rows and `Document.title` inside `tenant_scoped_session(actor.tenant_id)` (`FORCE RLS`, `Document.status == 'ready'`, `active_version_id == version_id`, `~exists(DocumentTombstone)`).
+  - Deduplicated shared `parent_chunk_id`s across top-ranked sibling children while preserving top child rank, strictly validating every JSONB bounding box against `NormalizedBBox.to_json_dict()`, unioning `[0, 1]` `bboxes`, and retaining per-child `supporting_spans` with zero raw PII.
+- **Pure-Hex 4-TAG RediSearch `@acl_scope_hash` Semantic Cache (`backend/app/cache/`, `backend/app/authz/`)**:
+  - Added `redis[hiredis]>=5.2.0,<6.0.0` (zero `torch`/`nvidia-`/`triton`/`scipy`/`nltk` bloat in `sentinel-backend`) and validated `RedisSettings` / `Settings` (`rediss://` TLS and `>= 32`-byte non-placeholder password in `staging`/`production`, `"local_redis_pw_change_me"` added to `FORBIDDEN_PLACEHOLDER_SECRETS`).
+  - Added `OpenFgaClient.list_objects` + `OpenFgaAuthorizer.list_accessible_documents` and `AclScopeResolver` computing `@acl_scope_hash` from live OpenFGA `ListObjects` (guarded by strict `len(accessible_doc_ids) >= redis_cache_max_acl_docs` default `500`, `<= 950` below OpenFGA's `1000` ceiling) intersected with PostgreSQL `FORCE RLS` `(document_id, active_version_id)` pairs.
+  - Implemented `SemanticCacheService` on Redis Stack 7.4 (`VECTOR FLAT` `FLOAT32` Cosine) with 4 injection-free pure-hex `CASESENSITIVE` `TAG` fields (`@tenant_id`, `@acl_scope_hash`, `@model_version`, `@prompt_version`), post-read raw string equality + live `(document_id, version_id)` subset verification, fail-open fallback to live retrieval on Redis errors, and zero caching of empty/refused results.
+- **Authenticated `POST /api/v1/query` Endpoint, 6 Isolation Canaries & `ADR-008` (`backend/app/api/`, `backend/app/retrieval/query_service.py`, `evals/canaries/`, `docs/decisions/`)**:
+  - Implemented `GroundedQueryService`, strict `extra="forbid"` Pydantic schemas (`QueryRequest`, `QueryResponse`, `GroundedCitation`, `CitedChildSpan`, `CitationBBox`), uniform `confidence_refused=True` empty-result semantics (zero existence oracles), and lazy/disposable `QueryServiceRuntime` wiring in `backend/app/main.py`.
+  - Added `backend/tests/test_reranker_and_expansion.py`, `backend/tests/test_semantic_cache_and_query_api.py`, and all 6 mandatory live adversarial isolation canaries in `evals/canaries/` (`PROJECT-FALCON` vs `PROJECT-ORION`) covering Postgres `FORCE RLS`/PgBouncer, Qdrant tiered hybrid RRF, OpenFGA pre-rerank `BatchCheck` & instant revocation, Presidio PII vault RBAC+ReBAC, Redis `@acl_scope_hash` semantic cache, and `DOCUMENT_DELETED` tombstones/anti-resurrection (`77` backend+worker tests + `6` isolation canaries passing with zero warnings).
+  - Authored `docs/decisions/ADR-008-onnx-reranker-parent-expansion-and-acl-semantic-cache.md`.
+
+### Phase 3B.1 — Post-Audit Security Hardening (Completed — 2026-12-21)
+- **Redis TLS**: `staging`/`production` reject `ssl_cert_reqs != required` and `ssl_check_hostname` of `false`/`0`/`no`/blank in `REDIS_URL`; `SemanticCacheService.from_settings` pins `ssl_cert_reqs="required"` + `ssl_check_hostname=True` on `rediss://`.
+- **ONNX isolation & backpressure**: pinned intra-op `threads` (default `2`, `ONNX_INTRA_OP_THREADS`) on embedder/reranker; `GroundedQueryService` runs embed/rerank on dedicated bounded `ThreadPoolExecutor`s behind per-tenant then global `asyncio.Semaphore` gates with an acquire timeout. Saturation raises `QuerySaturatedError` → sanitized `429` (tenant) / `503` (global) with `Retry-After`; executors shut down in `aclose()`.
+- **Init boundary & wiring**: `get_query_service` logs only `type(exc).__name__` and returns sanitized `503` (`InactiveTenantError` still `403`); `QueryServiceRuntime` derives Qdrant/OpenFGA/Redis configs from explicit `Settings` (`to_*_settings()`); every `aclose()` in init rollback/shutdown is independently guarded.
+- **OpenFGA**: `_require_ulid` on `store_id`/`authorization_model_id` before any path is built; `OpenFgaClient.environment` (fail-safe default `production`) forbids `delete_store` outside `local`/`test`; `list_accessible_documents` logs a zero-ID warning on malformed/cross-tenant objects.
+- **Finite floats, cache consistency**: reranker skips non-finite raw/calibrated scores, Qdrant parser rejects non-finite `point.score`, `_pack_float32_vector` converts `OverflowError` and rejects zero/underflow float32 norms (`<= 1e-12`), `ensure_index` verifies live `FT.INFO` (PREFIX, `FLAT`, `FLOAT32`, `COSINE`, `DIM`, 4 `CASESENSITIVE` TAGs) and fails closed to cache bypass, and `execute_query` skips `semantic_cache.store()` after stale-hydration/expansion drops or in-scope denials.
+- **Canaries**: Canary 5 now asserts `cache_hit is False` on cold exact + paraphrased `PROJECT-ORION` probes against a warm `PROJECT-FALCON` cache (read-only cache wrapper, zero ORION keys) before ORION writes; `evals/canaries/conftest.py` tears down Redis, Qdrant, OpenFGA, staging, and Postgres in independent guards.
+- **Verification (2026-12-21)**: `RUN_LIVE_HATCHET_TESTS=1 uv run pytest backend/tests worker/tests`: `132 passed` (77 prior + 55 new in `backend/tests/test_phase3b1_hardening.py`); `uv run pytest evals/canaries/`: `6 passed` with no orphaned Redis indexes; `ruff check`/`ruff format --check`, `mypy backend/app worker/app evals/canaries`, `check_rls.py` (7 tables), and the `torch`/`nvidia-`/`triton` tree guard all clean.
+
+## Next Concrete Step — Phase 4 (Spotlighting LLM Generation, Authorized PDF Page Rendering, Visual Demo Web UI & RAG Ablation Harness)
+- **Phase 4 In-Scope Deliverables**:
+  - Spotlighting datamarking prompt builder + grounded LLM answer generation & indirect prompt-injection guardrails.
+  - Tenant-scoped, OpenFGA-authorized PDF page rendering endpoint + Visual Demo Web UI (`web/`) rendering PDF pages and overlaying `[0, 1]` citation `bboxes` from `POST /api/v1/query`.
+  - Remaining mandatory canaries from `.agents/rules/eval-and-testing.md` (Spotlighting indirect-prompt-injection and Agent Memory isolation) are added in Phase 4.
+  - Full RAG retrieval ablation matrix (`Dense`, `BM25`, `Hybrid RRF`, `Contextual Hybrid`, `+ Cross-Encoder Reranker`) and DeepEval/RAGAS faithfulness/recall suite (`evals/`).
 
 ## Local Runtime Quick Reference
 
@@ -141,9 +166,11 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
 
 ### Validation Commands
 ```bash
+! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton'
 uv run alembic -c backend/alembic.ini upgrade head
 uv run python .agents/skills/rls-audit/check_rls.py
 uv run pytest backend/tests worker/tests -v
+uv run pytest evals/canaries/ -v
 RUN_LIVE_HATCHET_TESTS=1 uv run pytest worker/tests/test_ingestion_workflow.py -v
-uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app
+uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries
 ```

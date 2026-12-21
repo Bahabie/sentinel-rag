@@ -12,11 +12,18 @@ from uuid import UUID
 import httpx
 
 from backend.app.authz.identifiers import format_document_object, require_non_nil_uuid
-from backend.app.core.config import OpenFgaSettings, get_openfga_settings
+from backend.app.core.config import (
+    ULID_PATTERN,
+    OpenFgaSettings,
+    get_openfga_settings,
+)
 
 MAX_CHECKS_PER_BATCH_CHECK = 50
 MAX_TUPLES_PER_WRITE = 100
 CORRELATION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,36}$")
+
+
+_DESTRUCTIVE_ALLOWED_ENVIRONMENTS: frozenset[str] = frozenset({"local", "test"})
 
 
 class OpenFgaError(RuntimeError):
@@ -25,6 +32,14 @@ class OpenFgaError(RuntimeError):
 
 class OpenFgaUnavailableError(OpenFgaError):
     """Raised when OpenFGA times out, refuses connections, or returns 5xx/protocol errors."""
+
+
+def _require_ulid(value: object, *, field_name: str) -> str:
+    """Fail closed unless value is a 26-char uppercase Crockford ULID (blocks path injection)."""
+    if not isinstance(value, str) or ULID_PATTERN.fullmatch(value) is None:
+        msg = f"OpenFGA {field_name} must be a 26-character uppercase ULID."
+        raise OpenFgaError(msg)
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +105,7 @@ class OpenFgaClient:
         api_token: str,
         timeout_seconds: float = 3.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        environment: str = "production",
     ) -> None:
         cleaned_url = api_url.strip().rstrip("/")
         cleaned_token = api_token.strip()
@@ -100,6 +116,7 @@ class OpenFgaClient:
         if timeout_seconds <= 0.0:
             raise ValueError("timeout_seconds must be > 0.")
 
+        self._environment = environment
         timeout = httpx.Timeout(
             timeout=timeout_seconds,
             connect=min(1.0, timeout_seconds),
@@ -129,7 +146,13 @@ class OpenFgaClient:
             api_token=active.openfga_api_token.get_secret_value(),
             timeout_seconds=active.openfga_timeout_seconds,
             transport=transport,
+            environment=active.environment,
         )
+
+    @staticmethod
+    def _store_path(store_id: str, suffix: str = "") -> str:
+        checked = _require_ulid(store_id, field_name="store_id")
+        return f"/stores/{checked}{suffix}"
 
     async def aclose(self) -> None:
         """Close the underlying httpx.AsyncClient connection pool."""
@@ -209,7 +232,7 @@ class OpenFgaClient:
 
     async def get_store(self, store_id: str) -> dict[str, Any]:
         """Fetch store metadata by 26-char ULID."""
-        return await self._request_json("GET", f"/stores/{store_id}")
+        return await self._request_json("GET", self._store_path(store_id, ""))
 
     async def create_store(self, name: str) -> str:
         """Create a new OpenFGA store and return its store_id ULID."""
@@ -218,6 +241,12 @@ class OpenFgaClient:
         if not isinstance(store_id, str) or not store_id:
             raise OpenFgaUnavailableError("OpenFGA create_store response missing 'id'.")
         return store_id
+
+    async def delete_store(self, store_id: str) -> None:
+        """Delete an isolated OpenFGA store and all its tuples (local/test teardown only)."""
+        if self._environment not in _DESTRUCTIVE_ALLOWED_ENVIRONMENTS:
+            raise OpenFgaError("OpenFGA delete_store is forbidden outside local/test environments.")
+        await self._request_json("DELETE", self._store_path(store_id, ""))
 
     async def list_authorization_models(
         self,
@@ -228,7 +257,7 @@ class OpenFgaClient:
         """Fetch recent authorization models for store_id."""
         data = await self._request_json(
             "GET",
-            f"/stores/{store_id}/authorization-models",
+            self._store_path(store_id, "/authorization-models"),
             params={"page_size": page_size},
         )
         models = data.get("authorization_models", [])
@@ -238,9 +267,10 @@ class OpenFgaClient:
 
     async def get_authorization_model(self, store_id: str, model_id: str) -> dict[str, Any]:
         """Fetch a specific authorization model by ULID."""
+        checked_model = _require_ulid(model_id, field_name="authorization_model_id")
         data = await self._request_json(
             "GET",
-            f"/stores/{store_id}/authorization-models/{model_id}",
+            self._store_path(store_id, f"/authorization-models/{checked_model}"),
         )
         model = data.get("authorization_model")
         if not isinstance(model, dict):
@@ -255,7 +285,7 @@ class OpenFgaClient:
         """Publish a schema 1.1 authorization model and return authorization_model_id."""
         data = await self._request_json(
             "POST",
-            f"/stores/{store_id}/authorization-models",
+            self._store_path(store_id, "/authorization-models"),
             json_body=model_json,
         )
         model_id = data.get("authorization_model_id")
@@ -273,9 +303,10 @@ class OpenFgaClient:
         tuple_key: FgaTupleKey,
     ) -> bool:
         """Execute a single pinned-model Check call."""
+        _require_ulid(authorization_model_id, field_name="authorization_model_id")
         data = await self._request_json(
             "POST",
-            f"/stores/{store_id}/check",
+            self._store_path(store_id, "/check"),
             json_body={
                 "authorization_model_id": authorization_model_id,
                 "tuple_key": tuple_key.to_dict(),
@@ -291,6 +322,7 @@ class OpenFgaClient:
         checks: Sequence[BatchCheckQuery],
     ) -> dict[str, BatchCheckItemOutcome]:
         """Execute server-side OpenFGA BatchCheck chunked at <= 50 items with fail-closed map."""
+        _require_ulid(authorization_model_id, field_name="authorization_model_id")
         if not checks:
             return {}
 
@@ -306,7 +338,7 @@ class OpenFgaClient:
             chunk = checks[offset : offset + MAX_CHECKS_PER_BATCH_CHECK]
             data = await self._request_json(
                 "POST",
-                f"/stores/{store_id}/batch-check",
+                self._store_path(store_id, "/batch-check"),
                 json_body={
                     "authorization_model_id": authorization_model_id,
                     "checks": [
@@ -354,6 +386,42 @@ class OpenFgaClient:
 
         return outcomes
 
+    async def list_objects(
+        self,
+        *,
+        store_id: str,
+        authorization_model_id: str,
+        user: str,
+        relation: str,
+        object_type: str = "document",
+    ) -> tuple[str, ...]:
+        """Execute pinned-model ListObjects returning raw Zanzibar object identifiers."""
+        _require_ulid(authorization_model_id, field_name="authorization_model_id")
+        cleaned_user = user.strip()
+        cleaned_rel = relation.strip()
+        cleaned_type = object_type.strip()
+        if not cleaned_user or not cleaned_rel or not cleaned_type:
+            raise ValueError("user, relation, and object_type must be non-empty.")
+
+        data = await self._request_json(
+            "POST",
+            self._store_path(store_id, "/list-objects"),
+            json_body={
+                "authorization_model_id": authorization_model_id,
+                "user": cleaned_user,
+                "relation": cleaned_rel,
+                "type": cleaned_type,
+            },
+        )
+        raw_objects = data.get("objects")
+        if not isinstance(raw_objects, list) or not all(
+            isinstance(obj, str) for obj in raw_objects
+        ):
+            raise OpenFgaUnavailableError(
+                "OpenFGA list-objects response missing string 'objects' list."
+            )
+        return tuple(raw_objects)
+
     async def write_tuples(
         self,
         *,
@@ -363,6 +431,7 @@ class OpenFgaClient:
         deletes: Sequence[FgaTupleKey] = (),
     ) -> None:
         """Write and/or delete tuples idempotently in <= 100-item chunks."""
+        _require_ulid(authorization_model_id, field_name="authorization_model_id")
         unique_writes = list(dict.fromkeys(writes))
         unique_deletes = list(dict.fromkeys(deletes))
         for key in (*unique_writes, *unique_deletes):
@@ -394,7 +463,7 @@ class OpenFgaClient:
         try:
             await self._request_json(
                 "POST",
-                f"/stores/{store_id}/write",
+                self._store_path(store_id, "/write"),
                 json_body={
                     "authorization_model_id": authorization_model_id,
                     "writes": {
@@ -411,7 +480,7 @@ class OpenFgaClient:
                 try:
                     await self._request_json(
                         "POST",
-                        f"/stores/{store_id}/write",
+                        self._store_path(store_id, "/write"),
                         json_body={
                             "authorization_model_id": authorization_model_id,
                             "writes": {"tuple_keys": [tk.to_dict()]},
@@ -431,7 +500,7 @@ class OpenFgaClient:
         try:
             await self._request_json(
                 "POST",
-                f"/stores/{store_id}/write",
+                self._store_path(store_id, "/write"),
                 json_body={
                     "authorization_model_id": authorization_model_id,
                     "deletes": {
@@ -448,7 +517,7 @@ class OpenFgaClient:
                 try:
                     await self._request_json(
                         "POST",
-                        f"/stores/{store_id}/write",
+                        self._store_path(store_id, "/write"),
                         json_body={
                             "authorization_model_id": authorization_model_id,
                             "deletes": {"tuple_keys": [tk.to_dict()]},
@@ -476,7 +545,7 @@ class OpenFgaClient:
                 body["continuation_token"] = continuation_token
             data = await self._request_json(
                 "POST",
-                f"/stores/{store_id}/read",
+                self._store_path(store_id, "/read"),
                 json_body=body,
             )
             raw_tuples = data.get("tuples", [])

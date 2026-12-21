@@ -957,6 +957,9 @@ async def test_documents_route_enforces_rbac_pagination_and_prod_disables_openap
         openfga_api_token=SecretStr("prod-openfga-api-token-with-strong-entropy-48b!!"),
         openfga_store_id="01JFA000000000000000000001",
         openfga_model_id="01JFA000000000000000000002",
+        redis_url=SecretStr(
+            "rediss://:prod-redis-password-with-strong-entropy-48b!!@redis.prod.sentinel.internal:6379/0"
+        ),
     )
     prod_token = _mint_jwt(
         prod_settings,

@@ -6,20 +6,29 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
+from backend.app.api.query_routes import QueryServiceRuntime, query_router
 from backend.app.api.routes import router
 from backend.app.core.config import Settings, get_settings
 from backend.app.db.session import InactiveTenantError, dispose_runtime_engine
+from backend.app.retrieval.query_service import GroundedQueryService
 from backend.app.security.auth import ZeroTrustJWTMiddleware
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Manage clean disposal of runtime database connections on shutdown."""
+async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+    """Manage clean disposal of runtime database and external retrieval clients on shutdown."""
     yield
+    runtime = getattr(application.state, "query_runtime", None)
+    if isinstance(runtime, QueryServiceRuntime):
+        await runtime.aclose()
     await dispose_runtime_engine()
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    query_service: GroundedQueryService | None = None,
+) -> FastAPI:
     """Construct FastAPI application wrapped with ZeroTrustJWTMiddleware."""
     active_settings = settings or get_settings()
     is_production = active_settings.environment == "production"
@@ -31,6 +40,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url=None if is_production else "/docs",
         redoc_url=None if is_production else "/redoc",
         openapi_url=None if is_production else "/openapi.json",
+    )
+    application.state.query_runtime = QueryServiceRuntime(
+        settings=active_settings,
+        override_service=query_service,
     )
 
     @application.exception_handler(InactiveTenantError)
@@ -46,6 +59,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     provider = (lambda: active_settings) if settings is not None else get_settings
     application.add_middleware(ZeroTrustJWTMiddleware, settings_provider=provider)
     application.include_router(router)
+    application.include_router(query_router)
     return application
 
 

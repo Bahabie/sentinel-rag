@@ -34,6 +34,7 @@ from backend.app.authz.openfga import (
     OpenFgaUnavailableError,
 )
 from backend.app.authz.service import (
+    AccessibleDocumentsOutcome,
     DocumentAuthorizerCallback,
     DocumentBatchAuthzOutcome,
     OpenFgaAuthorizer,
@@ -49,6 +50,7 @@ __all__ = [
     "MAX_TUPLES_PER_WRITE",
     "OPENFGA_AUTHORIZATION_MODEL_JSON",
     "OPENFGA_SCHEMA_VERSION",
+    "AccessibleDocumentsOutcome",
     "AuthzIdentifierError",
     "BatchCheckItemOutcome",
     "BatchCheckQuery",

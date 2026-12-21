@@ -1,4 +1,4 @@
-"""Authenticated zero-trust POST /api/v1/query grounded retrieval endpoint."""
+"""Authenticated zero-trust POST /api/v1/query and POST /api/v1/answer endpoints."""
 
 from __future__ import annotations
 
@@ -8,9 +8,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from backend.app.api.routes import DOCUMENT_READ_ROLES
 from backend.app.api.schemas import (
+    AnswerRequest,
+    AnswerResponse,
     CitationBBox,
+    CitationMapEntry,
     CitedChildSpan,
     GroundedCitation,
     QueryRequest,
@@ -22,6 +24,15 @@ from backend.app.authz.service import OpenFgaAuthorizer
 from backend.app.cache.semantic_cache import SemanticCacheService
 from backend.app.core.config import Settings, get_settings
 from backend.app.db.session import InactiveTenantError
+from backend.app.documents.artifact_store import EncryptedDocumentArtifactStore
+from backend.app.documents.pdf_renderer import BoundedPdfPageRenderer
+from backend.app.generation.service import AnswerService
+from backend.app.generation.synthesizer import (
+    AnswerSynthesizer,
+    SynthesisError,
+    build_synthesizer_from_settings,
+)
+from backend.app.memory.session_memory import SessionMemoryStore, SessionOwnershipError
 from backend.app.retrieval.expansion import ExpandedCitation
 from backend.app.retrieval.qdrant_store import QdrantHybridStore
 from backend.app.retrieval.query_service import GroundedQueryService, QuerySaturatedError
@@ -32,6 +43,9 @@ logger = logging.getLogger(__name__)
 
 query_router = APIRouter()
 
+DOCUMENT_READ_ROLES: frozenset[str] = frozenset(
+    {"reader", "analyst", "editor", "reviewer", "admin"}
+)
 QUERY_EXECUTE_ROLES: frozenset[str] = DOCUMENT_READ_ROLES
 
 
@@ -59,21 +73,68 @@ async def _close_all(*resources: object) -> None:
 
 
 class QueryServiceRuntime:
-    """Lazily initialized, cleanly disposable container for GroundedQueryService resources."""
+    """Lazily initialized, cleanly disposable container for retrieval, answer, and PDF resources."""
 
     def __init__(
         self,
         *,
         settings: Settings | None = None,
         override_service: GroundedQueryService | None = None,
+        override_answer_service: AnswerService | None = None,
+        override_authorizer: OpenFgaAuthorizer | None = None,
+        override_artifact_store: EncryptedDocumentArtifactStore | None = None,
+        override_pdf_renderer: BoundedPdfPageRenderer | None = None,
     ) -> None:
         self._settings = settings
         self._service = override_service
-        self._owns_resources = override_service is None
+        self._owns_query_service = override_service is None
+        self._answer_service = override_answer_service
+        self._owns_answer_service = override_answer_service is None
+        self._authorizer = override_authorizer
+        self._owns_authorizer_client = override_authorizer is None
+        self._artifact_store = override_artifact_store
+        self._pdf_renderer = override_pdf_renderer
+        self._owns_pdf_renderer = override_pdf_renderer is None
+
         self._lock = asyncio.Lock()
         self._qdrant_store: QdrantHybridStore | None = None
         self._fga_client: OpenFgaClient | None = None
         self._semantic_cache: SemanticCacheService | None = None
+        self._session_memory: SessionMemoryStore | None = None
+        self._synthesizer: AnswerSynthesizer | None = None
+
+    @property
+    def settings(self) -> Settings:
+        """Active explicit settings or cached global settings."""
+        return self._settings or get_settings()
+
+    async def get_or_init_authorizer(self) -> OpenFgaAuthorizer:
+        """Lazily initialize or return the shared OpenFgaAuthorizer."""
+        if self._authorizer is not None:
+            return self._authorizer
+        if self._service is not None:
+            svc_authz = getattr(self._service, "_authorizer", None)
+            if isinstance(svc_authz, OpenFgaAuthorizer):
+                self._authorizer = svc_authz
+                self._owns_authorizer_client = False
+                return svc_authz
+
+        async with self._lock:
+            if self._authorizer is not None:
+                return self._authorizer
+            active = self.settings
+            fga_client: OpenFgaClient | None = None
+            try:
+                fga_settings = active.to_openfga_settings()
+                fga_client = OpenFgaClient.from_settings(fga_settings)
+                binding = await ensure_openfga_store_and_model(fga_client, settings=fga_settings)
+                authorizer = OpenFgaAuthorizer(client=fga_client, binding=binding)
+            except BaseException:
+                await _close_all(fga_client)
+                raise
+            self._fga_client = fga_client
+            self._authorizer = authorizer
+            return authorizer
 
     async def get_or_init_service(self) -> GroundedQueryService:
         """Lazily initialize live clients on first query to keep create_app side-effect-free."""
@@ -84,16 +145,25 @@ class QueryServiceRuntime:
             if self._service is not None:
                 return self._service
 
-            active = self._settings or get_settings()
+            active = self.settings
             qdrant_store: QdrantHybridStore | None = None
             fga_client: OpenFgaClient | None = None
             semantic_cache: SemanticCacheService | None = None
+            created_new_fga = False
             try:
-                fga_settings = active.to_openfga_settings()
                 qdrant_store = QdrantHybridStore.from_settings(active.to_qdrant_settings())
-                fga_client = OpenFgaClient.from_settings(fga_settings)
-                binding = await ensure_openfga_store_and_model(fga_client, settings=fga_settings)
-                authorizer = OpenFgaAuthorizer(client=fga_client, binding=binding)
+                if self._authorizer is not None:
+                    authorizer = self._authorizer
+                else:
+                    created_new_fga = True
+                    fga_settings = active.to_openfga_settings()
+                    fga_client = OpenFgaClient.from_settings(fga_settings)
+                    binding = await ensure_openfga_store_and_model(
+                        fga_client,
+                        settings=fga_settings,
+                    )
+                    authorizer = OpenFgaAuthorizer(client=fga_client, binding=binding)
+
                 reranker = FastEmbedCrossEncoderReranker.from_settings(active)
                 if active.redis_url is not None:
                     semantic_cache = SemanticCacheService.from_settings(
@@ -113,38 +183,108 @@ class QueryServiceRuntime:
                     acquire_timeout_seconds=active.query_acquire_timeout_seconds,
                 )
             except BaseException:
-                await _close_all(semantic_cache, qdrant_store, fga_client)
+                if created_new_fga:
+                    await _close_all(semantic_cache, qdrant_store, fga_client)
+                else:
+                    await _close_all(semantic_cache, qdrant_store)
                 raise
 
             self._qdrant_store = qdrant_store
-            self._fga_client = fga_client
+            if created_new_fga:
+                self._fga_client = fga_client
+                self._authorizer = authorizer
             self._semantic_cache = semantic_cache
             self._service = service
             return service
 
+    async def get_or_init_answer_service(self) -> AnswerService:
+        """Lazily initialize AnswerService wrapping GroundedQueryService, Spotlighting & Memory."""
+        if self._answer_service is not None:
+            return self._answer_service
+
+        query_service = await self.get_or_init_service()
+        async with self._lock:
+            if self._answer_service is not None:
+                return self._answer_service
+
+            active = self.settings
+            synthesizer: AnswerSynthesizer | None = None
+            session_memory: SessionMemoryStore | None = None
+            try:
+                synthesizer = build_synthesizer_from_settings(active)
+                if active.redis_url is not None:
+                    svc_authz = self._authorizer or getattr(query_service, "_authorizer", None)
+                    resolved_authz = svc_authz if isinstance(svc_authz, OpenFgaAuthorizer) else None
+                    session_memory = SessionMemoryStore.from_settings(
+                        active.to_redis_settings(),
+                        authorizer=resolved_authz,
+                    )
+                answer_service = AnswerService(
+                    query_service=query_service,
+                    synthesizer=synthesizer,
+                    session_memory=session_memory,
+                )
+            except BaseException:
+                await _close_all(synthesizer, session_memory)
+                raise
+
+            self._synthesizer = synthesizer
+            self._session_memory = session_memory
+            self._answer_service = answer_service
+            return answer_service
+
+    def get_or_init_artifact_store(self) -> EncryptedDocumentArtifactStore:
+        """Lazily initialize EncryptedDocumentArtifactStore from explicit Settings."""
+        if self._artifact_store is None:
+            self._artifact_store = EncryptedDocumentArtifactStore.from_settings(self.settings)
+        return self._artifact_store
+
+    def get_or_init_pdf_renderer(self) -> BoundedPdfPageRenderer:
+        """Lazily initialize BoundedPdfPageRenderer from explicit Settings."""
+        if self._pdf_renderer is None:
+            active = self.settings
+            self._pdf_renderer = BoundedPdfPageRenderer(
+                max_concurrency=active.pdf_render_max_concurrency,
+                tenant_max_concurrency=active.pdf_render_tenant_max_concurrency,
+                acquire_timeout_seconds=active.query_acquire_timeout_seconds,
+            )
+        return self._pdf_renderer
+
     async def aclose(self) -> None:
-        """Close all owned network clients during FastAPI lifespan teardown."""
-        if not self._owns_resources:
-            return
-        service, cache, store, fga = (
-            self._service,
-            self._semantic_cache,
-            self._qdrant_store,
-            self._fga_client,
-        )
-        self._service = None
-        self._semantic_cache = None
-        self._qdrant_store = None
-        self._fga_client = None
-        await _close_all(service, cache, store, fga)
+        """Close all owned network clients and executors during FastAPI lifespan teardown."""
+        to_close: list[object] = []
+        if self._owns_answer_service:
+            to_close.extend([self._answer_service, self._synthesizer, self._session_memory])
+            self._answer_service = None
+            self._synthesizer = None
+            self._session_memory = None
+        if self._owns_pdf_renderer and self._pdf_renderer is not None:
+            to_close.append(self._pdf_renderer)
+            self._pdf_renderer = None
+        if self._owns_query_service:
+            to_close.extend([self._service, self._semantic_cache, self._qdrant_store])
+            self._service = None
+            self._semantic_cache = None
+            self._qdrant_store = None
+        if self._owns_authorizer_client and self._fga_client is not None:
+            to_close.append(self._fga_client)
+            self._fga_client = None
+            self._authorizer = None
+        await _close_all(*to_close)
 
 
-async def get_query_service(request: Request) -> GroundedQueryService:
-    """FastAPI dependency resolving the application's GroundedQueryService."""
+def get_query_runtime(request: Request) -> QueryServiceRuntime:
+    """Resolve QueryServiceRuntime attached to FastAPI application state."""
     runtime = getattr(request.app.state, "query_runtime", None)
     if not isinstance(runtime, QueryServiceRuntime):
         msg = "QueryServiceRuntime is not attached to application state."
         raise RuntimeError(msg)
+    return runtime
+
+
+async def get_query_service(request: Request) -> GroundedQueryService:
+    """FastAPI dependency resolving the application's GroundedQueryService."""
+    runtime = get_query_runtime(request)
     try:
         return await runtime.get_or_init_service()
     except InactiveTenantError:
@@ -154,6 +294,34 @@ async def get_query_service(request: Request) -> GroundedQueryService:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Grounded retrieval service is temporarily unavailable.",
+        ) from None
+
+
+async def get_answer_service(request: Request) -> AnswerService:
+    """FastAPI dependency resolving the application's Spotlighting AnswerService."""
+    runtime = get_query_runtime(request)
+    try:
+        return await runtime.get_or_init_answer_service()
+    except InactiveTenantError:
+        raise
+    except Exception as exc:
+        logger.error("Answer service initialization failed (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Grounded answer synthesis service is temporarily unavailable.",
+        ) from None
+
+
+async def get_openfga_authorizer(request: Request) -> OpenFgaAuthorizer:
+    """FastAPI dependency resolving the application's shared OpenFgaAuthorizer."""
+    runtime = get_query_runtime(request)
+    try:
+        return await runtime.get_or_init_authorizer()
+    except Exception as exc:
+        logger.error("OpenFGA authorizer initialization failed (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authorization service is temporarily unavailable.",
         ) from None
 
 
@@ -232,4 +400,89 @@ async def execute_grounded_query(
         acl_scope_hash_prefix=outcome.acl_scope_hash_prefix,
         confidence_refused=outcome.confidence_refused,
         reranker_model=outcome.reranker_model,
+    )
+
+
+@query_router.post(
+    "/api/v1/answer",
+    response_model=AnswerResponse,
+)
+async def execute_grounded_answer(
+    payload: AnswerRequest,
+    request: Request,
+    actor: Annotated[TenantContext, Depends(require_query_role)],
+    service: Annotated[AnswerService, Depends(get_answer_service)],
+) -> AnswerResponse:
+    """Execute Spotlighting-guarded grounded answer synthesis with optional session memory."""
+    raw_host = request.client.host if request.client is not None else None
+    client_ip = raw_host[:64] if isinstance(raw_host, str) and raw_host else None
+
+    try:
+        outcome = await service.execute_answer(
+            actor=actor,
+            query=payload.query,
+            top_k=payload.top_k,
+            rerank_top_n=payload.rerank_top_n,
+            use_cache=payload.use_cache,
+            session_id=payload.session_id,
+            ip_address=client_ip,
+        )
+    except InactiveTenantError:
+        raise
+    except SessionOwnershipError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Caller is not authorized to access the requested conversation session.",
+        ) from None
+    except QuerySaturatedError as exc:
+        logger.warning("Grounded answer rejected: concurrency gate saturated.")
+        raise HTTPException(
+            status_code=(
+                status.HTTP_429_TOO_MANY_REQUESTS
+                if exc.tenant_scoped
+                else status.HTTP_503_SERVICE_UNAVAILABLE
+            ),
+            detail="Grounded retrieval service is busy; retry shortly.",
+            headers={"Retry-After": "1"},
+        ) from None
+    except SynthesisError as exc:
+        logger.error("Grounded answer synthesis failed (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Grounded answer synthesis service is temporarily unavailable.",
+        ) from None
+    except Exception as exc:
+        logger.error("Grounded answer execution failed (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Grounded answer synthesis service is temporarily unavailable.",
+        ) from None
+
+    citation_models = [_to_citation_model(item) for item in outcome.citations]
+    citation_map: dict[str, CitationMapEntry] = {}
+    for idx in outcome.cited_indices:
+        if 1 <= idx <= len(citation_models):
+            cit = citation_models[idx - 1]
+            citation_map[str(idx)] = CitationMapEntry(
+                citation_index=idx,
+                document_id=cit.document_id,
+                document_title=cit.document_title,
+                version_num=cit.version_num,
+                child_chunk_id=cit.child_chunk_id,
+                parent_chunk_id=cit.parent_chunk_id,
+                page_no=cit.page_no,
+                bboxes=cit.bboxes,
+                rerank_score=cit.rerank_score,
+            )
+
+    return AnswerResponse(
+        answer=outcome.answer,
+        citations=citation_models,
+        citation_map=citation_map,
+        cache_hit=outcome.cache_hit,
+        acl_scope_hash_prefix=outcome.acl_scope_hash_prefix,
+        confidence_refused=outcome.confidence_refused,
+        spotlighting_applied=outcome.spotlighting_applied,
+        synthesizer_model=outcome.synthesizer_model,
+        session_id=outcome.session_id,
     )

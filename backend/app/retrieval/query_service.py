@@ -193,6 +193,11 @@ class GroundedQueryService:
         """Configured post-authz cross-encoder reranker."""
         return self._reranker
 
+    @property
+    def authorizer(self) -> OpenFgaAuthorizer:
+        """Configured OpenFGA document authorizer."""
+        return self._authorizer
+
     async def execute_query(
         self,
         *,

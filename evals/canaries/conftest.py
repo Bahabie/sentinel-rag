@@ -45,7 +45,10 @@ from backend.app.db.models import (
     Tenant,
 )
 from backend.app.db.session import dispose_runtime_engine
+from backend.app.documents import EncryptedDocumentArtifactStore
+from backend.app.generation import AnswerService, GroundedExtractiveSynthesizer
 from backend.app.main import create_app
+from backend.app.memory import SessionMemoryStore
 from backend.app.retrieval import (
     DeterministicHashHybridEmbedder,
     DeterministicLexicalReranker,
@@ -53,6 +56,7 @@ from backend.app.retrieval import (
     QdrantHybridStore,
 )
 from worker.app.config import get_worker_settings
+from worker.app.pii.config import get_pii_vault_settings
 
 SHARED_CONSULTANT_ID = "alex.mercer@partner.example"
 
@@ -108,7 +112,10 @@ class CanaryHarness:
     fga_client: OpenFgaClient
     authorizer: OpenFgaAuthorizer
     semantic_cache: SemanticCacheService
+    session_memory: SessionMemoryStore
+    artifact_store: EncryptedDocumentArtifactStore
     query_service: GroundedQueryService
+    answer_service: AnswerService
     app: FastAPI
 
     def mint_jwt(
@@ -156,6 +163,7 @@ async def canary_harness() -> AsyncIterator[CanaryHarness]:
     collection_name = f"sentinel_canary_qdrant_{run_tag}"
     redis_index = f"sentinel_canary_redis_{run_tag}"
     redis_prefix = f"sentinel:canary:{run_tag}:"
+    sessmem_prefix = f"sentinel:canary:sessmem:{run_tag}:"
     fga_store_name = f"sentinel-canary-{run_tag}"
 
     for tid, slug_prefix, display_name in (
@@ -200,6 +208,20 @@ async def canary_harness() -> AsyncIterator[CanaryHarness]:
         )
         binding = OpenFgaStoreBinding(store_id=store_id, authorization_model_id=model_id)
         authorizer = OpenFgaAuthorizer(client=fga_client, binding=binding)
+        pii_settings = get_pii_vault_settings()
+        artifact_store = EncryptedDocumentArtifactStore(
+            root_dir=get_worker_settings().document_artifact_dir,
+            master_key=pii_settings.master_key_bytes(),
+            key_version=pii_settings.pii_vault_key_version,
+        )
+        session_memory = SessionMemoryStore(
+            client=semantic_cache.client,
+            authorizer=authorizer,
+            key_prefix=sessmem_prefix,
+            ttl_seconds=900,
+            max_turns=6,
+            owns_client=False,
+        )
 
         query_service = GroundedQueryService(
             vector_store=qdrant_store,
@@ -208,7 +230,18 @@ async def canary_harness() -> AsyncIterator[CanaryHarness]:
             semantic_cache=semantic_cache,
             rerank_min_score=0.05,
         )
-        app = create_app(settings, query_service=query_service)
+        answer_service = AnswerService(
+            query_service=query_service,
+            synthesizer=GroundedExtractiveSynthesizer(),
+            session_memory=session_memory,
+        )
+        app = create_app(
+            settings,
+            query_service=query_service,
+            answer_service=answer_service,
+            authorizer=authorizer,
+            artifact_store=artifact_store,
+        )
 
         try:
             yield CanaryHarness(
@@ -221,12 +254,17 @@ async def canary_harness() -> AsyncIterator[CanaryHarness]:
                 fga_client=fga_client,
                 authorizer=authorizer,
                 semantic_cache=semantic_cache,
+                session_memory=session_memory,
+                artifact_store=artifact_store,
                 query_service=query_service,
+                answer_service=answer_service,
                 app=app,
             )
         finally:
+            await query_service.aclose()
             await _teardown_isolated_stores(
                 semantic_cache=semantic_cache,
+                session_memory=session_memory,
                 qdrant_store=qdrant_store,
                 fga_client=fga_client,
                 collection_name=collection_name,
@@ -240,6 +278,7 @@ async def canary_harness() -> AsyncIterator[CanaryHarness]:
 async def _teardown_isolated_stores(
     *,
     semantic_cache: SemanticCacheService,
+    session_memory: SessionMemoryStore,
     qdrant_store: QdrantHybridStore,
     fga_client: OpenFgaClient,
     collection_name: str,
@@ -249,6 +288,10 @@ async def _teardown_isolated_stores(
     """Fault-isolated teardown: a failure in one store never orphans cleanup in the others."""
     failures: list[str] = []
 
+    try:
+        await session_memory.drop_keys_by_prefix()
+    except Exception as exc:
+        failures.append(f"redis_sessmem:{type(exc).__name__}")
     try:
         await semantic_cache.drop_index_and_keys()
     except Exception as exc:
@@ -262,11 +305,12 @@ async def _teardown_isolated_stores(
     except Exception as exc:
         failures.append(f"openfga:{type(exc).__name__}")
     try:
-        staging_root = get_worker_settings().staging_dir
-        for tid in tenants:
-            tenant_stage = staging_root / tid.hex
-            if tenant_stage.exists():
-                shutil.rmtree(tenant_stage, ignore_errors=True)
+        worker_cfg = get_worker_settings()
+        for root in (worker_cfg.staging_dir, worker_cfg.document_artifact_dir):
+            for tid in tenants:
+                tenant_dir = root / tid.hex
+                if tenant_dir.exists():
+                    shutil.rmtree(tenant_dir, ignore_errors=True)
     except Exception as exc:
         failures.append(f"staging:{type(exc).__name__}")
 

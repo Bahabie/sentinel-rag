@@ -58,6 +58,7 @@ module = [
     "docling_core.*",
     "phonenumbers.*",
     "presidio_analyzer.*",
+    "pypdfium2.*",
     "reportlab.*",
     "spacy.*",
     "tldextract.*",

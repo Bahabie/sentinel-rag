@@ -13,9 +13,10 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 | **Phase 3A** | Tiered Qdrant Metadata-Only Hybrid Indexing (`m=0`, `payload_m=16`, `is_tenant=True`, ONNX FastEmbed Dense + BM25 RRF), Tenant-Scoped OpenFGA `schema 1.1` Pre-Rerank `BatchCheck`, Post-Authz `FORCE RLS` Hydration & Vault Document Authz (ADR-007) | **Completed** |
 | **Phase 3B** | Post-Authz ONNX Cross-Encoder Reranker, `FORCE RLS` Parent-Child Expansion, `POST /api/v1/query` `[0,1]` Visual Citations, RediSearch 4-TAG `@acl_scope_hash` Cache & 6 Isolation Canaries (ADR-008) | **Completed** |
 | **Phase 3B.1** | Post-audit hardening: strict Redis TLS verification, isolated ONNX executors with bounded concurrency gates, ULID-validated OpenFGA paths, finite-float/zero-norm guards, RediSearch schema verification, mid-flight cache-write skip | **Completed** |
-| **Phase 4** | Spotlighting LLM Answer Generation, Authorized PDF Page Rendering + Visual Demo Web UI (`[0,1]` BBox Highlights) & RAG Ablation Harness | Planned |
+| **Phase 4A** | Spotlighting Answer Synthesis (`POST /api/v1/answer`), Pure-Hex Redis Session Memory, Authorized PDF Page Rendering with Visual PII Redaction Overlays, 8 Isolation Canaries & Local Demo Seed (ADR-009) | **Completed** |
+| **Phase 4B** | Visual Demo Web UI (`web/` with `[0,1]` PDF BBox Highlights & Live 0-ms ACL Revocation Toggle) & RAG Ablation Harness | Planned |
 
-## Phase 1–3B Architecture Highlights
+## Phase 1–4A Architecture Highlights
 
 - **Zero-Trust JWT Boundary (`backend/app/security/`)**: Pure-ASGI `ZeroTrustJWTMiddleware` extracts `tenant_id` (non-nil UUID), `user_id`, and `roles` strictly from signed JWT claims into an immutable request-scoped `ContextVar` and resets it in `finally:`.
 - **Role-Separated PostgreSQL 17 `FORCE RLS` (`deploy/postgres/`, `backend/alembic/`)**:
@@ -35,9 +36,13 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 - **Post-Authz ONNX Cross-Encoder Reranking, Parent-Child Visual Grounding & RediSearch `@acl_scope_hash` Semantic Cache (`backend/app/retrieval/`, `backend/app/cache/`, `backend/app/api/query_routes.py`, `evals/canaries/`)**:
   - `FastEmbedCrossEncoderReranker` (`Xenova/ms-marco-MiniLM-L-6-v2` CPU ONNX) runs strictly out-of-transaction after OpenFGA `BatchCheck` + `FORCE RLS` child hydration, followed by `ParentContextExpander` deduplicating shared `parent_chunk_id`s while preserving top child rank and validated `[0, 1]` PDF `bboxes` (`supporting_spans`) for `POST /api/v1/query`.
   - `AclScopeResolver` + `SemanticCacheService` enforce 4 pure-hex RediSearch `TAG` predicates (`@tenant_id`, `@acl_scope_hash`, `@model_version`, `@prompt_version`) over a `FLAT` Cosine index on Redis Stack 7.4, deriving `@acl_scope_hash` live from OpenFGA `ListObjects` (`< 500` truncation-safe `>=` guard) intersected with PostgreSQL `FORCE RLS` `(document_id, active_version_id)` pairs so tuple revocations, version updates, and tombstones invalidate stale entries in 0 ms.
-  - Uniform `confidence_refused=True` empty-result semantics prevent unauthorized document existence oracles, verified continuously across all 6 adversarial `PROJECT-FALCON` vs `PROJECT-ORION` isolation canaries in `evals/canaries/`.
+  - Uniform `confidence_refused=True` empty-result semantics prevent unauthorized document existence oracles, verified continuously across all 8 adversarial `PROJECT-FALCON` vs `PROJECT-ORION` isolation canaries in `evals/canaries/`.
+- **Microsoft-Style Spotlighting Answer Synthesis, Redis Session Memory & Visual PII-Redacted PDF Rendering (`backend/app/generation/`, `backend/app/memory/`, `backend/app/documents/`, `backend/app/api/document_routes.py`)**:
+  - `SpotlightingEngine` wraps authorized citations in per-request 128-bit hex `<untrusted_evidence_{nonce}>` tags with spoof-proof `\u02c6` token datamarking and $O(N)$ indirect prompt-injection quarantine, powering `POST /api/v1/answer` via deterministic `GroundedExtractiveSynthesizer` (zero-API-key default) or optional TLS/SSRF-hardened `OpenAICompatibleSynthesizer`.
+  - `SessionMemoryStore` isolates multi-turn follow-up context under pure-hex `tenant_id` + `sha256(user_id)` + `session_id` Redis keys with atomic Lua ownership enforcement, `redact_query_pii` query sanitization, and live 0-ms OpenFGA `BatchCheck` re-verification of historical turns.
+  - `EncryptedDocumentArtifactStore` seals source PDFs together with Presidio `[0, 1]` PII `redaction_bboxes` inside `0600` per-tenant AES-256-GCM `.data/documents/.../source.pdf.enc` bundles (purged on tombstone/erasure); `GET /api/v1/documents/{document_id}/pages/{page_no}` renders bounded PNGs via `pypdfium2` with solid black PII redaction masks by default (`?unredacted=true` gated by `PII_DETOKENIZE_ROLES` + pre-committed `AuditLog`).
 
-## Repository Layout (Verified Phase 1–3B)
+## Repository Layout (Verified Phase 1–4A)
 
 ```text
 .
@@ -48,23 +53,28 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 ├── backend/
 │   ├── alembic/                            # Async migration runner & migrations 0001..0003
 │   ├── app/
-│   │   ├── api/{routes.py,query_routes.py,schemas.py} # /healthz, /context, /documents, POST /api/v1/query
+│   │   ├── api/{routes.py,query_routes.py,document_routes.py,demo_routes.py,schemas.py}
 │   │   ├── authz/                          # OpenFGA schema 1.1 manifest, bootstrap, ListObjects & BatchCheck
 │   │   ├── cache/{acl_scope.py,semantic_cache.py} # Live @acl_scope_hash resolver & 4-TAG RediSearch cache
-│   │   ├── core/config.py                  # Validated environment, Qdrant, OpenFGA & Redis settings
+│   │   ├── core/config.py                  # Validated environment, Qdrant, OpenFGA, Redis, LLM & CORS settings
+│   │   ├── crypto/hkdf_aead.py             # Shared per-tenant HKDF-SHA256 & AES-256-GCM primitives
 │   │   ├── db/{models.py,session.py}       # 7 composite-key ORM models & PgBouncer RLS session
+│   │   ├── documents/{artifact_store.py,pdf_renderer.py} # Encrypted PDF + PII BBox store & pypdfium2 renderer
+│   │   ├── generation/                     # Spotlighting engine, extractive & OpenAI-compat synthesizers
+│   │   ├── memory/                         # Query PII redactor & Lua-guarded Redis session memory
 │   │   ├── retrieval/                      # ONNX embedders/reranker, Qdrant store, RLS parent expansion
 │   │   ├── security/{auth.py,context.py}   # Pure-ASGI JWT middleware & immutable ContextVar
-│   │   └── main.py                         # FastAPI application factory & lifespan teardown
-│   └── tests/                              # JWT, PgBouncer RLS, OpenFGA, Qdrant, reranker & cache suites
+│   │   └── main.py                         # FastAPI application factory, outermost CORS & lifespan teardown
+│   └── tests/                              # JWT, RLS, OpenFGA, Qdrant, Spotlighting, memory & PDF suites
 ├── deploy/
 │   ├── openfga/model.fga                   # Tenant-scoped OpenFGA schema 1.1 authorization model
 │   └── postgres/
 │       ├── bootstrap/10-hatchet-db.sh      # Idempotent isolated hatchet_user / hatchet DB bootstrap
 │       └── init/01-init-roles-and-dbs.sh   # Cluster role & isolated database init script
-├── docs/decisions/                         # MADR v4 ADRs (ADR-001 through ADR-008)
+├── docs/decisions/                         # MADR v4 ADRs (ADR-001 through ADR-009)
 ├── evals/
-│   └── canaries/                           # Mandatory 6-test live PROJECT-FALCON vs PROJECT-ORION canaries
+│   └── canaries/                           # Mandatory 8-test live PROJECT-FALCON vs PROJECT-ORION canaries
+├── scripts/seed_demo.py                    # Idempotent local demo PDF & OpenFGA tuple seeder
 ├── worker/
 │   ├── app/
 │   │   ├── chunking/                       # Section-bounded Parent-Child chunker & ContextEnricher
@@ -129,3 +139,4 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app w
 - [ADR-006: Local Microsoft Presidio PII Scrubbing and Per-Tenant HKDF/AES-256-GCM Pseudonymization Vault](docs/decisions/ADR-006-presidio-pii-pseudonymization-vault.md)
 - [ADR-007: Metadata-Only Qdrant Hybrid RRF Indexing, Tenant-Scoped OpenFGA `schema 1.1` `BatchCheck`, and Post-Authz `FORCE RLS` Hydration](docs/decisions/ADR-007-qdrant-hybrid-rrf-and-openfga-batchcheck.md)
 - [ADR-008: Post-Authz ONNX Cross-Encoder Reranking, `FORCE RLS` Parent-Child Visual Grounding, and Pure-Hex RediSearch `@acl_scope_hash` Semantic Caching](docs/decisions/ADR-008-onnx-reranker-parent-expansion-and-acl-semantic-cache.md)
+- [ADR-009: Microsoft-Style Spotlighting Answer Synthesis, Pure-Hex Redis Session Memory, and Encrypted PDF Page Rendering with Visual PII Redaction Overlays](docs/decisions/ADR-009-spotlighting-synthesis-session-memory-and-authorized-pdf-rendering.md)

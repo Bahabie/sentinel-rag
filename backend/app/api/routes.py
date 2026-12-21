@@ -1,23 +1,20 @@
-"""Phase 1 zero-trust health and tenant-bound verification endpoints."""
+"""Phase 1 & 4A zero-trust health, context, and tenant-bound document listing endpoints."""
 
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.db.models import Document
+from backend.app.api.query_routes import DOCUMENT_READ_ROLES, get_openfga_authorizer
+from backend.app.db.models import Document, DocumentTombstone, DocumentVersion
 from backend.app.db.session import get_tenant_db_session
 from backend.app.security.context import TenantContext, get_tenant_context
 
 router = APIRouter()
-
-DOCUMENT_READ_ROLES: frozenset[str] = frozenset(
-    {"reader", "analyst", "editor", "reviewer", "admin"}
-)
 
 TenantDbSession = Annotated[AsyncSession, Depends(get_tenant_db_session)]
 
@@ -56,7 +53,10 @@ class DocumentRead(BaseModel):
     tenant_id: UUID
     title: str
     source_uri: str
+    mime_type: str
     status: str
+    active_version_num: int | None = None
+    page_count: int | None = None
     created_at: datetime
 
 
@@ -80,19 +80,58 @@ async def read_active_context() -> ContextResponse:
 @router.get(
     "/api/v1/documents",
     response_model=list[DocumentRead],
-    dependencies=[Depends(require_document_read_role)],
 )
 async def list_documents(
+    request: Request,
+    actor: Annotated[TenantContext, Depends(require_document_read_role)],
     session: TenantDbSession,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    authorized_only: Annotated[bool, Query()] = False,
 ) -> list[DocumentRead]:
-    """List paginated documents visible under active PostgreSQL RLS transaction scope."""
-    stmt = (
-        select(Document)
-        .order_by(Document.created_at.desc(), Document.id.asc())
-        .limit(limit)
-        .offset(offset)
+    """List paginated documents under FORCE RLS (and live OpenFGA viewer scope when requested)."""
+    stmt = select(Document, DocumentVersion.page_count).outerjoin(
+        DocumentVersion,
+        (DocumentVersion.tenant_id == Document.tenant_id)
+        & (DocumentVersion.document_id == Document.id)
+        & (DocumentVersion.id == Document.active_version_id),
     )
-    result = await session.scalars(stmt)
-    return [DocumentRead.model_validate(doc) for doc in result.all()]
+
+    if authorized_only:
+        authorizer = await get_openfga_authorizer(request)
+        accessible = await authorizer.list_accessible_documents(
+            tenant_id=actor.tenant_id,
+            user_id=actor.user_id,
+            relation="viewer",
+        )
+        if not accessible.ok or not accessible.document_ids:
+            return []
+        tombstone_exists = exists(
+            select(1).where(
+                DocumentTombstone.tenant_id == Document.tenant_id,
+                DocumentTombstone.document_id == Document.id,
+            )
+        )
+        stmt = stmt.where(
+            Document.id.in_(accessible.document_ids),
+            Document.status == "ready",
+            Document.active_version_id.is_not(None),
+            ~tombstone_exists,
+        )
+
+    stmt = stmt.order_by(Document.created_at.desc(), Document.id.asc()).limit(limit).offset(offset)
+    rows = (await session.execute(stmt)).all()
+    return [
+        DocumentRead(
+            id=doc.id,
+            tenant_id=doc.tenant_id,
+            title=doc.title,
+            source_uri=doc.source_uri,
+            mime_type=doc.mime_type,
+            status=doc.status,
+            active_version_num=doc.active_version_num,
+            page_count=page_count,
+            created_at=doc.created_at,
+        )
+        for doc, page_count in rows
+    ]

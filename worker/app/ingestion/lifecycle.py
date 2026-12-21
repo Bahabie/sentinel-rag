@@ -26,7 +26,12 @@ from backend.app.db.models import (
 from backend.app.db.session import tenant_scoped_session
 from backend.app.retrieval.qdrant_store import EphemeralQdrantVectorIndexer, VectorIndexer
 from backend.app.security.context import NIL_UUID
-from worker.app.config import WorkerSettings, get_worker_settings, purge_staging_document_dir
+from worker.app.config import (
+    WorkerSettings,
+    get_worker_settings,
+    purge_document_artifact_dir,
+    purge_staging_document_dir,
+)
 
 DocumentTupleDeleter = Callable[[UUID, UUID], Awaitable[int]]
 
@@ -336,6 +341,7 @@ class DocumentLifecycleService:
         *,
         purge_after_days: int | None = None,
         staging_dir: Path | None = None,
+        document_artifact_dir: Path | None = None,
         vector_indexer: VectorIndexer | None = None,
         document_tuple_deleter: DocumentTupleDeleter | None = None,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
@@ -349,6 +355,7 @@ class DocumentLifecycleService:
         if self._purge_after_days < 1:
             raise ValueError("purge_after_days must be >= 1.")
         self._staging_dir = staging_dir
+        self._document_artifact_dir = document_artifact_dir
         self._vector_indexer = vector_indexer
         self._document_tuple_deleter = document_tuple_deleter
         self._session_factory = session_factory
@@ -362,6 +369,11 @@ class DocumentLifecycleService:
     def staging_dir(self) -> Path | None:
         """Configured staging root override for artifact purge on deletion."""
         return self._staging_dir
+
+    @property
+    def document_artifact_dir(self) -> Path | None:
+        """Configured encrypted PDF artifact root override for purge on deletion."""
+        return self._document_artifact_dir
 
     async def purge_external_stores_for_document(
         self,
@@ -538,8 +550,9 @@ class DocumentLifecycleService:
         reason: TombstoneReason = "user_request",
         purge_after_days: int | None = None,
         staging_dir: Path | None = None,
+        document_artifact_dir: Path | None = None,
     ) -> TombstoneResult:
-        """Emit DOCUMENT_DELETED tombstone, clear active_version, and purge vault & staging."""
+        """Emit DOCUMENT_DELETED tombstone, clear active_version, and purge vault & artifacts."""
         checked_tenant = _require_valid_uuid(tenant_id, field_name="tenant_id")
         checked_doc = _require_valid_uuid(document_id, field_name="document_id")
         checked_actor = _validate_actor_str(deleted_by, field_name="deleted_by")
@@ -571,6 +584,15 @@ class DocumentLifecycleService:
             tenant_id=checked_tenant,
             document_id=checked_doc,
             root_dir=staging_dir if staging_dir is not None else self._staging_dir,
+        )
+        purge_document_artifact_dir(
+            tenant_id=checked_tenant,
+            document_id=checked_doc,
+            root_dir=(
+                document_artifact_dir
+                if document_artifact_dir is not None
+                else self._document_artifact_dir
+            ),
         )
         await self.purge_external_stores_for_document(
             tenant_id=checked_tenant,
@@ -764,6 +786,11 @@ class ReconciliationService:
                 document_id=doc_id,
                 root_dir=self._lifecycle.staging_dir,
             )
+            purge_document_artifact_dir(
+                tenant_id=checked_tenant,
+                document_id=doc_id,
+                root_dir=self._lifecycle.document_artifact_dir,
+            )
 
         purge_errors: list[Exception] = []
         for doc_id in sweep_targets:
@@ -815,6 +842,7 @@ def build_default_lifecycle_service(
     return DocumentLifecycleService(
         purge_after_days=active.tombstone_purge_after_days,
         staging_dir=active.staging_dir,
+        document_artifact_dir=active.document_artifact_dir,
         vector_indexer=indexer,
         document_tuple_deleter=tuple_deleter,
         session_factory=session_factory,

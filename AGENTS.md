@@ -22,7 +22,7 @@
 Run only the checks relevant to modified areas before reporting completion:
 - Alembic migrations (when DB schema changes): `uv run alembic -c backend/alembic.ini upgrade head`
 - Python lint & format: `uv run ruff check . && uv run ruff format --check .`
-- Python types: `uv run mypy backend/app worker/app evals/canaries evals/ablation`
+- Python types: `uv run mypy backend/app worker/app evals/canaries evals/ablation loadtests`
 - Dependency bloat guard: `! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'`
 - Unit & RLS integration tests: `RUN_LIVE_HATCHET_TESTS=1 uv run pytest backend/tests worker/tests`
 - RLS catalog audit (when DB schema changes): `uv run python .agents/skills/rls-audit/check_rls.py`
@@ -52,6 +52,7 @@ Run only the checks relevant to modified areas before reporting completion:
 - `deploy/postgres/` — `init/` cluster bootstrap + `bootstrap/10-hatchet-db.sh` idempotent isolated DB/role provisioning (`migration_owner`, `app_user`, `openfga`, `hatchet`)
 - `evals/canaries/` — Mandatory 8-test cross-tenant isolation suite (`PROJECT-FALCON` vs `PROJECT-ORION`) with fault-isolated per-store teardown
 - `evals/ablation/` — 4-way RAG retrieval ablation runner (`Dense`, `BM25`, `Hybrid RRF`, `Hybrid RRF + ONNX Cross-Encoder`), IR metrics, and `BENCHMARK_RESULTS.md`
+- `loadtests/` — Lightweight `httpx.AsyncClient` cold/warm semantic-cache latency and backpressure burst benchmark (`bench_query_and_answer.py`)
 - `scripts/seed_demo.py` & `scripts/antigravity/` — Idempotent local demo PDF/OpenFGA seeder and deterministic `PreToolUse` safety hooks
 - `web/` — Next.js 15 / React 19 / Tailwind CSS v4 Visual Demo UI for `[0, 1]` PDF `CitationBBox` grounding, authenticated PII-redacted page rendering, and live 0-ms OpenFGA revocation
 

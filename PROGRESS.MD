@@ -178,6 +178,8 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
 - **GitHub Actions CI Workflow (`.github/workflows/ci.yml`) & Demo Title Polish (`scripts/seed_demo.py`)**:
   - Configured minimal-permission (`contents: read`), concurrency-cancelling two-job workflow: `python-quality-and-offline-tests` (`uv sync --frozen --package sentinel-backend --group dev` + lightweight `hatchet-sdk` avoiding multi-GB Linux `docling`/`torch`/`nvidia-*` wheels, `sentinel-backend` zero-bloat tree guard, `ruff check` + `ruff format --check`, `mypy --strict` across `backend/app worker/app evals/canaries evals/ablation`, and 90+ zero-Docker offline unit tests + `--mode offline` ablation run) and `web-quality-and-build` (Node 22 + `pnpm` v10 `--frozen-lockfile`, `typecheck`, `lint`, and `build`).
   - Updated `scripts/seed_demo.py` untrusted vendor document title to `"Falcon External Vendor Technical Note"` while keeping body PII redactions and the indirect prompt-injection footnote intact.
+- **Async Latency & Backpressure Benchmark (`loadtests/`)**:
+  - Added dependency-free `loadtests/bench_query_and_answer.py` (`httpx.AsyncClient` + `evals.ablation.metrics.percentile_ms`) and `loadtests/README.md` measuring cold `POST /api/v1/query` (`use_cache=False`) `p50`/`p95`, warm `@acl_scope_hash` semantic cache `p50`/`p95` + hit ratio + speedup factor, and single-tenant concurrency burst `200`/`429`/`503` backpressure (`Retry-After` verification, zero `500`s) with optional Markdown/JSON `--output` and graceful offline diagnostics.
 
 ## Next Concrete Step — Read-Only Optimization Audit & Release Readiness
 - **In-Scope Deliverables**:
@@ -208,6 +210,6 @@ uv run pytest backend/tests worker/tests -v
 uv run pytest evals/canaries/ evals/ablation/test_ablation_metrics.py -v
 uv run python -m evals.ablation.run_ablation --mode live
 RUN_LIVE_HATCHET_TESTS=1 uv run pytest worker/tests/test_ingestion_workflow.py -v
-uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries evals/ablation
+uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries evals/ablation loadtests
 pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build
 ```

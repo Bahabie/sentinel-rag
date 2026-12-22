@@ -8,6 +8,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from backend.app.security.context import NIL_UUID
+
 MAX_QUERY_LENGTH = 4096
 MAX_TOP_K = 50
 MAX_RERANK_TOP_N = 20
@@ -107,3 +109,48 @@ class QueryResponse(BaseModel):
     acl_scope_hash_prefix: str | None
     confidence_refused: bool
     reranker_model: str
+
+
+class AnswerRequest(QueryRequest):
+    """Validated grounded answer synthesis payload with optional tenant/user session_id."""
+
+    session_id: UUID | None = None
+
+    @field_validator("session_id")
+    @classmethod
+    def reject_nil_session_id(cls, value: UUID | None) -> UUID | None:
+        if value is not None and value == NIL_UUID:
+            raise ValueError("Nil session_id is forbidden.")
+        return value
+
+
+class CitationMapEntry(BaseModel):
+    """1-based inline [k] citation mapping linking synthesized answer spans to PDF BBoxes."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    citation_index: int = Field(..., ge=1)
+    document_id: UUID
+    document_title: str
+    version_num: int = Field(..., ge=1)
+    child_chunk_id: UUID
+    parent_chunk_id: UUID
+    page_no: int | None
+    bboxes: list[CitationBBox]
+    rerank_score: float = Field(..., ge=0.0, le=1.0)
+
+
+class AnswerResponse(BaseModel):
+    """Spotlighting-guarded grounded answer response with inline [k] citation mapping."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    answer: str
+    citations: list[GroundedCitation]
+    citation_map: dict[str, CitationMapEntry]
+    cache_hit: bool
+    acl_scope_hash_prefix: str | None
+    confidence_refused: bool
+    spotlighting_applied: bool
+    synthesizer_model: str
+    session_id: UUID | None = None

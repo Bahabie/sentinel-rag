@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from backend.app.security.context import NIL_UUID
@@ -65,6 +65,10 @@ class WorkerSettings(BaseSettings):
     delete_breaker_min_corpus: int = Field(default=10, ge=1)
     tombstone_purge_after_days: int = Field(default=30, ge=1, le=3650)
     staging_dir: Path = Field(default=Path(".data/staging"))
+    document_artifact_dir: Path = Field(
+        default=Path(".data/documents"),
+        validation_alias=AliasChoices("WORKER_DOCUMENT_ARTIFACT_DIR", "DOCUMENT_ARTIFACT_DIR"),
+    )
     staging_max_age_seconds: int = Field(default=86400, ge=60)
     hatchet_max_runs_per_tenant: int = Field(default=2, ge=1, le=64)
     hatchet_worker_slots: int = Field(default=4, ge=1, le=128)
@@ -145,6 +149,34 @@ def purge_staging_document_dir(
     doc_dir = (resolved_root / tenant_id.hex / document_id.hex).resolve()
     if not doc_dir.is_relative_to(resolved_root):
         raise ValueError("Staging document directory escaped staging root.")
+    if doc_dir.exists():
+        shutil.rmtree(doc_dir, ignore_errors=True)
+    tenant_dir = doc_dir.parent
+    if tenant_dir.exists() and tenant_dir.is_relative_to(resolved_root):
+        try:
+            tenant_dir.rmdir()
+        except OSError:
+            pass
+
+
+def purge_document_artifact_dir(
+    *,
+    tenant_id: UUID,
+    document_id: UUID,
+    root_dir: Path | None = None,
+) -> None:
+    """Purge all encrypted PDF artifacts for (tenant_id, document_id) and prune empty tenant dir."""
+    if not isinstance(tenant_id, UUID) or not isinstance(document_id, UUID):
+        return
+    if tenant_id == NIL_UUID or document_id == NIL_UUID:
+        return
+    base_dir = root_dir if root_dir is not None else get_worker_settings().document_artifact_dir
+    resolved_root = base_dir.expanduser().resolve()
+    if not resolved_root.exists():
+        return
+    doc_dir = (resolved_root / tenant_id.hex / document_id.hex).resolve()
+    if not doc_dir.is_relative_to(resolved_root):
+        raise ValueError("Document artifact directory escaped artifact root.")
     if doc_dir.exists():
         shutil.rmtree(doc_dir, ignore_errors=True)
     tenant_dir = doc_dir.parent

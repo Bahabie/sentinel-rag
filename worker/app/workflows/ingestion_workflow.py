@@ -177,6 +177,11 @@ def build_ingestion_workflow(
             document_id=wf_input.document_id,
             run_id=wf_input.run_id,
         )
+        active_deps.pipeline.artifact_store.delete_pending_run_pdf(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            run_id=wf_input.run_id,
+        )
 
     @wf.task(
         name=parse_spec.name,

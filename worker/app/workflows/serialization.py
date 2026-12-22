@@ -182,6 +182,7 @@ def encode_scrubbed_envelope(meta: IngestionMetadata, scrubbed: ScrubbedChunkSet
         ],
         "metadata": _encode_metadata(meta),
         "pii_policy_version": scrubbed.pii_policy_version,
+        "redaction_bboxes": [_encode_bbox(b) for b in scrubbed.redaction_bboxes],
         "redaction_counts": scrubbed.redaction_counts,
         "scrubbed_document": _encode_parsed_document(scrubbed.scrubbed_document),
         "scrubbed_title": scrubbed.scrubbed_title,
@@ -240,6 +241,7 @@ def decode_scrubbed_envelope(raw: bytes) -> tuple[IngestionMetadata, ScrubbedChu
     )
     prefixes = tuple(str(p) if p is not None else None for p in data["contextual_prefixes"])
     counts = {str(k): int(val) for k, val in dict(data["redaction_counts"]).items()}
+    redaction_bboxes = tuple(_decode_bbox(b) for b in data.get("redaction_bboxes", []))
 
     return meta, ScrubbedChunkSet(
         scrubbed_title=str(data["scrubbed_title"]),
@@ -250,4 +252,5 @@ def decode_scrubbed_envelope(raw: bytes) -> tuple[IngestionMetadata, ScrubbedChu
         vault_entries=vault_entries,
         redaction_counts=counts,
         pii_policy_version=str(data["pii_policy_version"]),
+        redaction_bboxes=redaction_bboxes,
     )

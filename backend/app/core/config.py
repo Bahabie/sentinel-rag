@@ -1,13 +1,21 @@
 """Typed application settings loaded strictly from environment boundaries."""
 
+import ipaddress
+import json
 import re
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from backend.app.crypto.hkdf_aead import (
+    FORBIDDEN_DECODED_PII_KEYS,
+    FORBIDDEN_PLACEHOLDER_PII_KEYS,
+    decode_and_validate_master_key,
+)
 
 PG_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 COLLECTION_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,128}$")
@@ -174,6 +182,98 @@ def _validate_and_enforce_redis_url(
     )
 
 
+def _validate_cors_origin_item(raw_origin: str) -> str:
+    cleaned = raw_origin.strip()
+    if not cleaned:
+        raise ValueError("CORS origin entries must be non-empty strings.")
+    if cleaned == "*" or "*" in cleaned:
+        raise ValueError("Wildcard '*' is forbidden in CORS_ALLOWED_ORIGINS.")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        msg = f"CORS origin must start with http:// or https://, got {raw_origin!r}."
+        raise ValueError(msg)
+    if not parsed.hostname or not parsed.netloc:
+        msg = f"CORS origin must include a valid hostname, got {raw_origin!r}."
+        raise ValueError(msg)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("CORS origin must not embed username or password credentials.")
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        msg = f"CORS origin must not contain a path, query string, or fragment: {raw_origin!r}."
+        raise ValueError(msg)
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _parse_cors_origins_input(value: object) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    raw_items: list[str]
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return ()
+        if stripped.startswith("["):
+            try:
+                decoded = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError("Malformed JSON array in CORS_ALLOWED_ORIGINS.") from exc
+            if not isinstance(decoded, list) or not all(isinstance(x, str) for x in decoded):
+                raise ValueError("CORS_ALLOWED_ORIGINS JSON array must contain strings.")
+            raw_items = [x.strip() for x in decoded if x.strip()]
+        else:
+            raw_items = [part.strip() for part in stripped.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        if not all(isinstance(x, str) for x in value):
+            raise ValueError("CORS_ALLOWED_ORIGINS sequence items must be strings.")
+        raw_items = [x.strip() for x in value if x.strip()]
+    else:
+        raise ValueError("CORS_ALLOWED_ORIGINS must be a comma-separated string or sequence.")
+
+    return tuple(dict.fromkeys(_validate_cors_origin_item(item) for item in raw_items))
+
+
+def _validate_and_enforce_llm_base_url(*, raw_url: str, environment: str) -> str:
+    cleaned = _validate_http_url(raw_url, field_name="LLM_API_BASE_URL")
+    parsed = urlsplit(cleaned)
+    if not parsed.hostname:
+        raise ValueError("LLM_API_BASE_URL must include a valid hostname.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("LLM_API_BASE_URL must not embed username or password credentials.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("LLM_API_BASE_URL must not contain query parameters or URL fragments.")
+
+    if environment in {"staging", "production"}:
+        _enforce_tls_in_deployed_envs(
+            url=cleaned,
+            environment=environment,
+            field_name="LLM_API_BASE_URL",
+        )
+        host_lower = parsed.hostname.strip().lower()
+        if host_lower in {"localhost", "metadata.google.internal"} or host_lower.endswith(
+            ".localhost"
+        ):
+            msg = f"LLM_API_BASE_URL host {parsed.hostname!r} is forbidden in {environment!r}."
+            raise ValueError(msg)
+        try:
+            ip_obj = ipaddress.ip_address(host_lower)
+        except ValueError:
+            ip_obj = None
+        if ip_obj is not None and (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_unspecified
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+        ):
+            msg = (
+                f"LLM_API_BASE_URL non-public IP literal {parsed.hostname!r} is forbidden "
+                f"when ENVIRONMENT={environment!r}."
+            )
+            raise ValueError(msg)
+
+    return cleaned
+
+
 class Settings(BaseSettings):
     """Runtime and migration configuration validated at startup."""
 
@@ -231,6 +331,51 @@ class Settings(BaseSettings):
     query_tenant_max_concurrency: int = Field(default=2, ge=1, le=64)
     query_acquire_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
 
+    # Phase 4A: Spotlighting answer synthesis, Redis session memory, PDF rendering & CORS
+    cors_allowed_origins: Annotated[tuple[str, ...] | None, NoDecode] = None
+    synthesizer_backend: Literal["extractive", "openai_compatible"] = "extractive"
+    llm_api_base_url: str | None = None
+    llm_api_key: SecretStr | None = None
+    llm_model: str = "gpt-4o-mini"
+    llm_timeout_seconds: float = Field(default=15.0, gt=0.0, le=60.0)
+    llm_max_tokens: int = Field(default=512, ge=32, le=4096)
+
+    redis_session_key_prefix: str = "sentinel:sessmem:v1:"
+    redis_session_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
+    redis_session_max_turns: int = Field(default=6, ge=1, le=20)
+
+    document_artifact_dir: Path = Path(".data/documents")
+    pii_vault_encryption_key: SecretStr | None = None
+    pii_vault_key_version: int = Field(default=1, ge=1, le=32767)
+    pdf_max_envelope_bytes: int = Field(
+        default=64 * 1024 * 1024,
+        ge=1024,
+        le=256 * 1024 * 1024,
+    )
+    pdf_render_default_dpi: int = Field(default=144, ge=72, le=216)
+    pdf_render_max_dpi: int = Field(default=216, ge=72, le=300)
+    pdf_render_max_concurrency: int = Field(default=4, ge=1, le=64)
+    pdf_render_tenant_max_concurrency: int = Field(default=2, ge=1, le=32)
+    pdf_render_timeout_seconds: float = Field(default=15.0, gt=0.0, le=60.0)
+
+    enable_local_demo_routes: bool = False
+
+    @property
+    def resolved_cors_origins(self) -> tuple[str, ...]:
+        """Return explicit validated CORS origins, defaulting to localhost:3000 in local only."""
+        if self.cors_allowed_origins is not None:
+            return self.cors_allowed_origins
+        if self.environment == "local":
+            return ("http://localhost:3000",)
+        return ()
+
+    @property
+    def effective_public_paths(self) -> frozenset[str]:
+        """Public GET paths permitted by ZeroTrustJWTMiddleware."""
+        if self.environment == "local" and self.enable_local_demo_routes:
+            return self.public_paths | frozenset({"/api/v1/demo/bootstrap"})
+        return self.public_paths
+
     def to_qdrant_settings(self) -> "QdrantSettings":
         """Derive QdrantSettings from this explicit Settings instance (no global getters)."""
         if self.qdrant_api_key is None:
@@ -276,7 +421,49 @@ class Settings(BaseSettings):
             redis_cache_timeout_seconds=self.redis_cache_timeout_seconds,
             redis_cache_max_acl_docs=self.redis_cache_max_acl_docs,
             cache_prompt_version=self.cache_prompt_version,
+            redis_session_key_prefix=self.redis_session_key_prefix,
+            redis_session_ttl_seconds=self.redis_session_ttl_seconds,
+            redis_session_max_turns=self.redis_session_max_turns,
         )
+
+    @field_validator("cors_allowed_origins", mode="before")
+    @classmethod
+    def validate_cors_origins_before(cls, value: object) -> tuple[str, ...] | None:
+        return _parse_cors_origins_input(value)
+
+    @field_validator("llm_api_base_url", mode="before")
+    @classmethod
+    def normalize_optional_llm_base_url(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("LLM_API_BASE_URL must be a string when provided.")
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+
+    @field_validator("llm_api_key", mode="before")
+    @classmethod
+    def normalize_optional_llm_api_key(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("llm_model")
+    @classmethod
+    def validate_llm_model(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized or "\x00" in normalized or len(normalized) > 128:
+            raise ValueError("LLM_MODEL must be a non-empty string (<= 128 chars) without nulls.")
+        return normalized
+
+    @field_validator("redis_session_key_prefix")
+    @classmethod
+    def validate_redis_session_key_prefix(cls, value: str) -> str:
+        normalized = value.strip()
+        if REDIS_KEY_PREFIX_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid REDIS_SESSION_KEY_PREFIX: {value!r}"
+            raise ValueError(msg)
+        return normalized
 
     @field_validator("expected_app_db_user")
     @classmethod
@@ -438,6 +625,74 @@ class Settings(BaseSettings):
                 environment=self.environment,
                 field_name="REDIS_URL",
             )
+
+        if self.enable_local_demo_routes and self.environment != "local":
+            msg = (
+                "ENABLE_LOCAL_DEMO_ROUTES=true is strictly forbidden when "
+                f"ENVIRONMENT={self.environment!r}."
+            )
+            raise ValueError(msg)
+
+        if self.pdf_render_default_dpi > self.pdf_render_max_dpi:
+            raise ValueError("PDF_RENDER_DEFAULT_DPI cannot exceed PDF_RENDER_MAX_DPI.")
+
+        if self.cors_allowed_origins is not None and self.environment in {
+            "staging",
+            "production",
+        }:
+            for origin in self.cors_allowed_origins:
+                _enforce_tls_in_deployed_envs(
+                    url=origin,
+                    environment=self.environment,
+                    field_name="CORS_ALLOWED_ORIGINS",
+                )
+
+        if self.llm_api_base_url is not None:
+            _validate_and_enforce_llm_base_url(
+                raw_url=self.llm_api_base_url,
+                environment=self.environment,
+            )
+
+        if self.synthesizer_backend == "openai_compatible":
+            if self.llm_api_base_url is None:
+                raise ValueError(
+                    "LLM_API_BASE_URL is required when SYNTHESIZER_BACKEND='openai_compatible'."
+                )
+            if self.environment in {"staging", "production"}:
+                if self.llm_api_key is None:
+                    msg = (
+                        "LLM_API_KEY is mandatory for openai_compatible synthesizer when "
+                        f"ENVIRONMENT={self.environment!r}."
+                    )
+                    raise ValueError(msg)
+                _validate_secret_strength(
+                    self.llm_api_key.get_secret_value(),
+                    field_name="LLM_API_KEY",
+                    environment=self.environment,
+                    min_bytes=20,
+                )
+        elif self.llm_api_key is not None and self.environment in {"staging", "production"}:
+            _validate_secret_strength(
+                self.llm_api_key.get_secret_value(),
+                field_name="LLM_API_KEY",
+                environment=self.environment,
+                min_bytes=20,
+            )
+
+        if self.pii_vault_encryption_key is not None:
+            raw_vault_key = self.pii_vault_encryption_key.get_secret_value().strip()
+            if raw_vault_key:
+                decoded_vault_key = decode_and_validate_master_key(raw_vault_key)
+                if self.environment not in {"local", "test"} and (
+                    decoded_vault_key in FORBIDDEN_DECODED_PII_KEYS
+                    or raw_vault_key in FORBIDDEN_PLACEHOLDER_PII_KEYS
+                ):
+                    msg = (
+                        "Committed placeholder PII_VAULT_ENCRYPTION_KEY is forbidden when "
+                        f"ENVIRONMENT={self.environment!r}."
+                    )
+                    raise ValueError(msg)
+
         return self
 
 
@@ -586,6 +841,18 @@ class RedisSettings(BaseSettings):
     redis_cache_timeout_seconds: float = Field(default=0.75, gt=0.0, le=10.0)
     redis_cache_max_acl_docs: int = Field(default=500, ge=1, le=950)
     cache_prompt_version: str = "phase3b-grounded-retrieval-v1"
+    redis_session_key_prefix: str = "sentinel:sessmem:v1:"
+    redis_session_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
+    redis_session_max_turns: int = Field(default=6, ge=1, le=20)
+
+    @field_validator("redis_session_key_prefix")
+    @classmethod
+    def validate_session_key_prefix(cls, value: str) -> str:
+        normalized = value.strip()
+        if REDIS_KEY_PREFIX_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid REDIS_SESSION_KEY_PREFIX: {value!r}"
+            raise ValueError(msg)
+        return normalized
 
     @field_validator("redis_cache_index_name")
     @classmethod

@@ -155,7 +155,7 @@ class ZeroTrustJWTMiddleware:
         settings = self._settings_provider()
         method = scope.get("method", "")
         path = scope.get("path", "")
-        if method == "GET" and path in settings.public_paths:
+        if method == "GET" and path in settings.effective_public_paths:
             await self._app(scope, receive, send)
             return
 

@@ -14,10 +14,16 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.app.authz.service import build_ephemeral_openfga_document_authorizer
+from backend.app.crypto.hkdf_aead import (
+    PII_DETOKENIZE_ROLES as PII_DETOKENIZE_ROLES,
+)
+from backend.app.crypto.hkdf_aead import (
+    PII_ERASURE_ROLES as PII_ERASURE_ROLES,
+)
 from backend.app.db.models import AuditLog, Document, DocumentTombstone, PiiVaultEntry
 from backend.app.db.session import tenant_scoped_session
 from backend.app.security.context import NIL_UUID, TenantContext
-from worker.app.config import purge_staging_document_dir
+from worker.app.config import purge_document_artifact_dir, purge_staging_document_dir
 from worker.app.pii.config import PiiVaultSettings, get_pii_vault_settings
 from worker.app.pii.crypto import (
     PLACEHOLDER_TOKEN_RE,
@@ -30,11 +36,6 @@ from worker.app.pii.crypto import (
 from worker.app.pii.scrubber import PendingVaultEntry
 
 SENTINEL_VAULT_NAMESPACE = UUID("3e91a5d2-74c0-4a1e-8c53-91b0f47e6218")
-
-PII_DETOKENIZE_ROLES: frozenset[str] = frozenset(
-    {"pii_reader", "pii_officer", "compliance_admin", "admin"}
-)
-PII_ERASURE_ROLES: frozenset[str] = frozenset({"compliance_admin", "admin"})
 
 MAX_DETOKENIZE_TOKENS = 256
 _PURPOSE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{2,63}$")
@@ -377,9 +378,10 @@ async def erase_pii_for_document(
     document_id: UUID,
     reason: str = "gdpr_erasure",
     staging_dir: Path | None = None,
+    document_artifact_dir: Path | None = None,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> int:
-    """Purge all PII vault entries and staged artifacts for a document via audited erasure."""
+    """Purge all PII vault entries and staged/PDF artifacts for a document via audited erasure."""
     if not isinstance(actor, TenantContext):
         raise TypeError("actor must be a verified TenantContext instance.")
     if not isinstance(document_id, UUID) or document_id == NIL_UUID:
@@ -434,6 +436,11 @@ async def erase_pii_for_document(
         tenant_id=actor.tenant_id,
         document_id=document_id,
         root_dir=staging_dir,
+    )
+    purge_document_artifact_dir(
+        tenant_id=actor.tenant_id,
+        document_id=document_id,
+        root_dir=document_artifact_dir,
     )
     return deleted_count
 

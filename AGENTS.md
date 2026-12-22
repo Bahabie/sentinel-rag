@@ -11,7 +11,8 @@
   - Retrieval order: Qdrant RRF → OpenFGA `BatchCheck` → `FORCE RLS` Postgres hydration → ONNX rerank (dedicated bounded executors + global/per-tenant gates) → parent expansion.
   - Cache: RediSearch `FLAT` index with 4 pure-hex `CASESENSITIVE` TAGs (`@tenant_id`, `@acl_scope_hash`, `@model_version`, `@prompt_version`). Skip caching when `ListObjects` returns `>= max_acl_docs` (default 500, ceiling 950), when mid-flight state drifted, or when the live index schema drifted.
 - **Pinned security baselines**: Require `qdrant >= 1.20.0`, `pgvector >= 0.8.7` (if enabled), and pinned Docker image tags. Never use `:latest`.
-- **Secrets & PII**: Never hardcode credentials or log raw PII/prompt contents in production traces. Scrub PII locally through Microsoft Presidio **before chunking** (`worker/app/pii/`), pass only IDs/hashes/`StagedArtifactRef`s through Hatchet (`EncryptedStagingStore`), and execute vault erasure exclusively through `public.erase_pii_vault_entries`.
+- **Secrets & PII**: Never hardcode credentials or log raw PII/prompt contents in production traces. Scrub PII locally through Microsoft Presidio **before chunking** (`worker/app/pii/`), pass only IDs/hashes/`StagedArtifactRef`s through Hatchet (`EncryptedStagingStore`), mask PII `[0, 1]` `redaction_bboxes` with solid black overlays on rendered PDF pages by default (`?unredacted=true` gated by `PII_DETOKENIZE_ROLES` + pre-committed `AuditLog`), scrub structured query PII before writing Redis session memory, and execute vault erasure exclusively through `public.erase_pii_vault_entries`.
+- **Spotlighting & session memory**: Wrap untrusted retrieved citations in Microsoft-style Spotlighting (`\u02c6` token datamarking + per-request 128-bit hex XML fences + $O(N)$ injection quarantine) before synthesis. Namespace Redis session memory via pure-hex `tenant_id` + `sha256(user_id)` + `session_id` with atomic Lua owner checks, bypass shared `@acl_scope_hash` semantic cache on multi-turn follow-ups (`prior_turns` non-empty), and re-verify historical `cited_document_ids` via live OpenFGA `BatchCheck` + `FORCE RLS`.
 
 ## Validation before finishing
 Run only the checks relevant to modified areas before reporting completion:
@@ -37,12 +38,15 @@ Run only the checks relevant to modified areas before reporting completion:
 - `backend/app/authz/` — OpenFGA client (ULID-validated paths), bootstrap, `BatchCheck`/`ListObjects` authorizer
 - `backend/app/retrieval/` — Qdrant hybrid store, ONNX embedder/reranker, parent expansion, `GroundedQueryService`
 - `backend/app/cache/` — `@acl_scope_hash` resolver and RediSearch semantic cache
+- `backend/app/generation/` — Spotlighting engine (`\u02c6` datamarking + nonce fences), `GroundedExtractiveSynthesizer`, `OpenAICompatibleSynthesizer`, `AnswerService`
+- `backend/app/memory/` — `redact_query_pii` and Lua-guarded pure-hex Redis `SessionMemoryStore`
+- `backend/app/crypto/` & `backend/app/documents/` — Shared HKDF/AES-256-GCM primitives, `EncryptedDocumentArtifactStore` (`source.pdf.enc` sealing PDF + PII `redaction_bboxes`), bounded `pypdfium2` PNG renderer
 - `deploy/openfga/model.fga` — Tenant-scoped OpenFGA `schema 1.1` model
 - `backend/app/db/` & `backend/alembic/` — RLS session helpers, 7 composite-key tenant models, Alembic migrations (`0001`–`0003`)
 - `worker/app/` — Layout parsing (`parsers/`), offline Presidio PII vault (`pii/`), Parent-Child chunking (`chunking/`), intra-tenant SHA-256 dedup (`dedup/`), atomic lifecycle & Delete Circuit Breaker (`ingestion/`), and Hatchet v1 DAG + encrypted staging (`workflows/`)
 - `deploy/postgres/` — `init/` cluster bootstrap + `bootstrap/10-hatchet-db.sh` idempotent isolated DB/role provisioning (`migration_owner`, `app_user`, `openfga`, `hatchet`)
-- `evals/canaries/` — Mandatory 6-test cross-tenant isolation suite (`PROJECT-FALCON` vs `PROJECT-ORION`) with fault-isolated per-store teardown
-- `scripts/antigravity/` — Deterministic `PreToolUse` safety hooks
+- `evals/canaries/` — Mandatory 8-test cross-tenant isolation suite (`PROJECT-FALCON` vs `PROJECT-ORION`) with fault-isolated per-store teardown
+- `scripts/seed_demo.py` & `scripts/antigravity/` — Idempotent local demo PDF/OpenFGA seeder and deterministic `PreToolUse` safety hooks
 
 ## Change safety rules
 - Proceed freely with local, reversible actions (reading files, editing code, running tests/linters).
@@ -68,8 +72,9 @@ Run only the checks relevant to modified areas before reporting completion:
 - Reject non-finite scores/vectors at the edge: float32 overflow, zero-norm, or underflow vectors bypass the cache instead of being stored.
 - `QueryServiceRuntime` derives Qdrant/OpenFGA/Redis configs from its explicit `Settings` via `to_*_settings()`; never mix with the global `@lru_cache` getters. Close every client in an independent guard so one failure cannot leak another pool.
 - Init and query failures log only `type(exc).__name__` and return a sanitized `503`; never echo ULIDs, URLs, or credentials in logs or bodies (`InactiveTenantError` still propagates as `403`).
-- Canary teardown guards Redis, Qdrant, OpenFGA, `.data/staging/`, and Postgres independently, then raises, so one failing store never orphans the others.
-- Remaining Spotlighting and Agent Memory canaries (`.agents/rules/eval-and-testing.md`) land in Phase 4.
+- Canary teardown guards Redis (semantic cache + session memory), Qdrant, OpenFGA, `.data/staging/`, `.data/documents/`, and Postgres independently, then raises, so one failing store never orphans the others.
+- Local demo routes (`/api/v1/demo/*`) default to `ENABLE_LOCAL_DEMO_ROUTES=false`, forbid activation outside `ENVIRONMENT=local`, enforce loopback client hosts, and mint short-lived tokens strictly for hardcoded seeded demo personas.
+- `CORSMiddleware` must wrap outside `ZeroTrustJWTMiddleware` (`allow_credentials=False`, never `*`, `https://`-only in `staging`/`production`) so preflight `OPTIONS` and `401`/`403`/`429` error responses include CORS headers without weakening JWT checks.
 
 ## Agent operating directives
 <investigate_before_answering>

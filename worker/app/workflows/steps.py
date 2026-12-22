@@ -204,11 +204,32 @@ async def scrub_pii_and_chunk_step(
             raw_bytes_sha256=wf_input.raw_bytes_sha256,
             kind="request",
         )
+        if scrubbed.scrubbed_document.mime_type == "application/pdf":
+            try:
+                raw_req = decode_request_envelope(deps.staging.load_bytes(req_ref))
+            except FileNotFoundError:
+                raw_req = None
+            if raw_req is not None:
+                deps.pipeline.artifact_store.stage_pending_run_pdf(
+                    tenant_id=wf_input.tenant_id,
+                    document_id=wf_input.document_id,
+                    run_id=wf_input.run_id,
+                    raw_bytes_sha256=wf_input.raw_bytes_sha256,
+                    pdf_bytes=raw_req.content,
+                    redaction_bboxes=scrubbed.redaction_bboxes,
+                )
+                del raw_req
+
         deps.staging.delete_artifact(req_ref)
         deps.staging.delete_artifact(parsed_ref)
         return StepOutcome(skipped=False, artifact_ref=scrubbed_ref)
     except _PERMANENT_STEP_CLEANUP_ERRORS:
         deps.staging.delete_run_artifacts(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            run_id=wf_input.run_id,
+        )
+        deps.pipeline.artifact_store.delete_pending_run_pdf(
             tenant_id=wf_input.tenant_id,
             document_id=wf_input.document_id,
             run_id=wf_input.run_id,
@@ -268,6 +289,7 @@ async def persist_and_swap_version_step(
             meta,
             raw_bytes_sha256=wf_input.raw_bytes_sha256,
             scrubbed=scrubbed,
+            run_id=wf_input.run_id,
         )
     except _PERMANENT_STEP_CLEANUP_ERRORS:
         if cleanup_staging:
@@ -276,10 +298,20 @@ async def persist_and_swap_version_step(
                 document_id=wf_input.document_id,
                 run_id=wf_input.run_id,
             )
+            deps.pipeline.artifact_store.delete_pending_run_pdf(
+                tenant_id=wf_input.tenant_id,
+                document_id=wf_input.document_id,
+                run_id=wf_input.run_id,
+            )
         raise
 
     if cleanup_staging:
         deps.staging.delete_run_artifacts(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            run_id=wf_input.run_id,
+        )
+        deps.pipeline.artifact_store.delete_pending_run_pdf(
             tenant_id=wf_input.tenant_id,
             document_id=wf_input.document_id,
             run_id=wf_input.run_id,

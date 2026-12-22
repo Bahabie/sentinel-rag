@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.app.db.models import Document, DocumentChunk, DocumentVersion
 from backend.app.db.session import tenant_scoped_session
+from backend.app.documents.artifact_store import EncryptedDocumentArtifactStore
 from backend.app.retrieval.qdrant_store import ChildChunkForIndexing, VectorIndexer
 from backend.app.security.context import NIL_UUID
 from worker.app.chunking.chunker import (
@@ -91,7 +92,7 @@ class IngestionRequest:
 
 @dataclass(frozen=True, slots=True)
 class ScrubbedChunkSet:
-    """PII-scrubbed document, chunk drafts, contextual prefixes, and encrypted vault entries."""
+    """PII-scrubbed document, chunk drafts, contextual prefixes, vault entries, and PII BBoxes."""
 
     scrubbed_title: str
     scrubbed_document: ParsedDocument
@@ -101,6 +102,7 @@ class ScrubbedChunkSet:
     vault_entries: tuple[PendingVaultEntry, ...]
     redaction_counts: dict[str, int]
     pii_policy_version: str
+    redaction_bboxes: tuple[NormalizedBBox, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,6 +356,7 @@ class TenantIngestionPipeline:
         context_enricher: ContextEnricher | None = None,
         pii_scrubber: PiiScrubber | None = None,
         vector_indexer: VectorIndexer | None = None,
+        artifact_store: EncryptedDocumentArtifactStore | None = None,
         qdrant_cutover_timeout_seconds: float | None = None,
         qdrant_upsert_batch_size: int | None = None,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
@@ -384,6 +387,11 @@ class TenantIngestionPipeline:
             score_threshold=settings.pii_score_threshold,
         )
         self._vector_indexer = vector_indexer
+        self._artifact_store = artifact_store or EncryptedDocumentArtifactStore(
+            root_dir=settings.document_artifact_dir,
+            master_key=pii_settings.master_key_bytes(),
+            key_version=pii_settings.pii_vault_key_version,
+        )
         self._qdrant_cutover_timeout_seconds = cutover_timeout
         self._qdrant_upsert_batch_size = upsert_batch
         self._session_factory = session_factory
@@ -399,6 +407,11 @@ class TenantIngestionPipeline:
     def max_file_size_bytes(self) -> int:
         """Maximum accepted raw document byte size."""
         return self._max_file_size_bytes
+
+    @property
+    def artifact_store(self) -> EncryptedDocumentArtifactStore:
+        """Encrypted local document artifact store for PDF page rendering."""
+        return self._artifact_store
 
     async def precheck(
         self,
@@ -430,6 +443,14 @@ class TenantIngestionPipeline:
                 and pre_version.parse_metadata_json.get("raw_bytes_sha256") == raw_bytes_sha256
                 and pre_version.parse_metadata_json.get("pii_policy_version")
                 == self._pii_scrubber.policy_version
+                and (
+                    doc_row.mime_type != "application/pdf"
+                    or self._artifact_store.has_pdf_artifact(
+                        tenant_id=meta.tenant_id,
+                        document_id=meta.document_id,
+                        version_id=pre_version.id,
+                    )
+                )
             ):
                 existing_records = tuple(
                     _row_to_chunk_record(row, version_num=pre_version.version_num)
@@ -510,6 +531,7 @@ class TenantIngestionPipeline:
             vault_entries=scrub_outcome.vault_entries,
             redaction_counts=scrub_outcome.redaction_counts,
             pii_policy_version=scrub_outcome.policy_version,
+            redaction_bboxes=scrub_outcome.redaction_bboxes,
         )
 
     async def _can_safely_delete_rollback_points(
@@ -557,9 +579,27 @@ class TenantIngestionPipeline:
         *,
         raw_bytes_sha256: str,
         scrubbed: ScrubbedChunkSet,
+        raw_pdf_bytes: bytes | None = None,
+        run_id: UUID | None = None,
     ) -> IngestionResult:
         """Out-of-tx dark stage vectors, then persist under RLS and atomically swap version."""
         validate_ingestion_metadata(meta)
+
+        resolved_pdf_bytes: bytes | None = raw_pdf_bytes
+        if (
+            resolved_pdf_bytes is None
+            and run_id is not None
+            and scrubbed.scrubbed_document.mime_type == "application/pdf"
+        ):
+            pending_pdf = await asyncio.to_thread(
+                self._artifact_store.load_pending_run_pdf,
+                tenant_id=meta.tenant_id,
+                document_id=meta.document_id,
+                run_id=run_id,
+                raw_bytes_sha256=raw_bytes_sha256,
+            )
+            if pending_pdf is not None:
+                resolved_pdf_bytes = pending_pdf.pdf_bytes
 
         # Map version_id -> (staging_token, staged_point_ids) strictly owned by this run
         staged_by_version: dict[UUID, tuple[str, tuple[str, ...]]] = {}
@@ -1002,6 +1042,26 @@ class TenantIngestionPipeline:
                     meta.document_id,
                 )
 
+        if (
+            resolved_pdf_bytes is not None
+            and scrubbed.scrubbed_document.mime_type == "application/pdf"
+        ):
+            await asyncio.to_thread(
+                self._artifact_store.save_pdf_artifact,
+                tenant_id=meta.tenant_id,
+                document_id=meta.document_id,
+                version_id=result.version_id,
+                raw_bytes_sha256=raw_bytes_sha256,
+                pdf_bytes=resolved_pdf_bytes,
+                redaction_bboxes=scrubbed.redaction_bboxes,
+            )
+            await asyncio.to_thread(
+                self._artifact_store.prune_superseded_versions,
+                tenant_id=meta.tenant_id,
+                document_id=meta.document_id,
+                keep_version_id=result.version_id,
+            )
+
         return result
 
     async def verify_short_circuit_still_live(
@@ -1067,8 +1127,12 @@ class TenantIngestionPipeline:
         )
         scrubbed = await self.scrub_and_chunk(meta, raw_parsed)
         del raw_parsed
+        raw_pdf = (
+            request.content if scrubbed.scrubbed_document.mime_type == "application/pdf" else None
+        )
         return await self.persist_and_publish(
             meta,
             raw_bytes_sha256=raw_bytes_sha256,
             scrubbed=scrubbed,
+            raw_pdf_bytes=raw_pdf,
         )

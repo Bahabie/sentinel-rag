@@ -30,7 +30,7 @@ from presidio_analyzer.predefined_recognizers import (
     UsSsnRecognizer,
 )
 
-from worker.app.parsers.types import ParsedDocument, ParsedElement
+from worker.app.parsers.types import NormalizedBBox, ParsedDocument, ParsedElement
 from worker.app.pii.config import PiiVaultSettings, get_pii_vault_settings
 from worker.app.pii.crypto import (
     MAX_PII_PLAINTEXT_BYTES,
@@ -126,13 +126,14 @@ class PendingVaultEntry:
 
 @dataclass(frozen=True, slots=True)
 class ScrubOutcome:
-    """Scrubbed ParsedDocument + title paired with encrypted vault mappings and entity counts."""
+    """Scrubbed ParsedDocument + title paired with encrypted vault mappings and PII BBoxes."""
 
     title: str
     document: ParsedDocument
     vault_entries: tuple[PendingVaultEntry, ...]
     redaction_counts: dict[str, int]
     policy_version: str
+    redaction_bboxes: tuple[NormalizedBBox, ...] = ()
 
     @property
     def total_redactions(self) -> int:
@@ -546,6 +547,7 @@ class PresidioPiiScrubber:
         counts.update(source_counts)
 
         scrubbed_elements: list[ParsedElement] = []
+        element_had_body_redaction: list[bool] = []
         for el in parsed.elements:
             scrubbed_section_parts: list[str] = []
             for part in el.section_path:
@@ -561,6 +563,7 @@ class PresidioPiiScrubber:
                 is_table=(el.kind == "table"),
             )
             counts.update(el_counts)
+            element_had_body_redaction.append(bool(el_counts))
 
             scrubbed_elements.append(
                 ParsedElement(
@@ -648,16 +651,19 @@ class PresidioPiiScrubber:
             )
             swept_sections: dict[str, str] = {}
             final_elements: list[ParsedElement] = []
-            for el in scrubbed_elements:
+            for idx, el in enumerate(scrubbed_elements):
                 new_sec: list[str] = []
                 for sec_part in el.section_path:
                     if sec_part not in swept_sections:
                         swept_sections[sec_part] = _sweep_residual(sec_part, record_count=True)
                     new_sec.append(swept_sections[sec_part])
+                swept_text = _sweep_residual(el.text, record_count=True)
+                if swept_text != el.text:
+                    element_had_body_redaction[idx] = True
                 final_elements.append(
                     ParsedElement(
                         kind=el.kind,
-                        text=_sweep_residual(el.text, record_count=True),
+                        text=swept_text,
                         section_path=tuple(new_sec),
                         heading_level=el.heading_level,
                         reading_order=el.reading_order,
@@ -666,6 +672,17 @@ class PresidioPiiScrubber:
                     )
                 )
             scrubbed_elements = final_elements
+
+        redacted_boxes: list[NormalizedBBox] = []
+        seen_boxes: set[NormalizedBBox] = set()
+        for idx, el in enumerate(scrubbed_elements):
+            if not element_had_body_redaction[idx]:
+                continue
+            for box in el.bboxes:
+                if box not in seen_boxes:
+                    seen_boxes.add(box)
+                    redacted_boxes.append(box)
+        redacted_boxes.sort(key=lambda b: (b.page_no, b.t, b.l, b.b, b.r))
 
         # Drop rasterized page_images so unscrubbed rendered PDF pixels never propagate downstream
         scrubbed_doc = ParsedDocument(
@@ -685,4 +702,5 @@ class PresidioPiiScrubber:
             vault_entries=ordered_entries,
             redaction_counts=dict(sorted(counts.items())),
             policy_version=self._policy_version,
+            redaction_bboxes=tuple(redacted_boxes),
         )

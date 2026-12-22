@@ -20,3 +20,7 @@ web/out/
 .data/
 .DS_Store
 *.log
+
+# Next.js / TypeScript generated artifacts
+*.tsbuildinfo
+web/next-env.d.ts

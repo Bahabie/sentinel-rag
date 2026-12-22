@@ -594,13 +594,35 @@ async def test_fastapi_documents_route_enforces_end_to_end_jwt_rls(
     tenant_a = seeded_tenants["tenant_a"]
     tenant_b = seeded_tenants["tenant_b"]
 
-    token_a = _mint_jwt(settings, tenant_id=str(tenant_a), user_id="alice")
-    token_b = _mint_jwt(settings, tenant_id=str(tenant_b), user_id="bob")
+    token_a = _mint_jwt(
+        settings,
+        tenant_id=str(tenant_a),
+        user_id="alice",
+        roles=("admin", "analyst"),
+    )
+    token_b = _mint_jwt(
+        settings,
+        tenant_id=str(tenant_b),
+        user_id="bob",
+        roles=("admin", "analyst"),
+    )
+    non_admin_token_a = _mint_jwt(
+        settings,
+        tenant_id=str(tenant_a),
+        user_id="alice-analyst",
+        roles=("reader", "analyst"),
+    )
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        deny_bypass = await client.get(
+            "/api/v1/documents?authorized_only=false",
+            headers={"Authorization": f"Bearer {non_admin_token_a}"},
+        )
+        assert deny_bypass.status_code == 403
+
         resp_a = await client.get(
-            f"/api/v1/documents?tenant_id={tenant_b}",
+            f"/api/v1/documents?authorized_only=false&tenant_id={tenant_b}",
             headers={"Authorization": f"Bearer {token_a}"},
         )
         assert resp_a.status_code == 200
@@ -610,7 +632,7 @@ async def test_fastapi_documents_route_enforces_end_to_end_jwt_rls(
         assert docs_a[0]["title"] == "PROJECT-FALCON Architecture Spec"
 
         resp_b = await client.get(
-            f"/api/v1/documents?tenant_id={tenant_a}",
+            f"/api/v1/documents?authorized_only=false&tenant_id={tenant_a}",
             headers={"Authorization": f"Bearer {token_b}"},
         )
         assert resp_b.status_code == 200
@@ -907,6 +929,12 @@ async def test_documents_route_enforces_rbac_pagination_and_prod_disables_openap
         user_id="alice",
         roles=("reader",),
     )
+    admin_token = _mint_jwt(
+        settings,
+        tenant_id=str(tenant_a),
+        user_id="alice-admin",
+        roles=("admin", "reader"),
+    )
 
     app = create_app()
     transport = ASGITransport(app=app)
@@ -917,6 +945,12 @@ async def test_documents_route_enforces_rbac_pagination_and_prod_disables_openap
         )
         assert forbidden_resp.status_code == 403
 
+        non_admin_bypass_resp = await client.get(
+            "/api/v1/documents?authorized_only=false",
+            headers={"Authorization": f"Bearer {reader_token}"},
+        )
+        assert non_admin_bypass_resp.status_code == 403
+
         for invalid_query in ("limit=0", "limit=101", "offset=-1"):
             bad_page_resp = await client.get(
                 f"/api/v1/documents?{invalid_query}",
@@ -925,12 +959,12 @@ async def test_documents_route_enforces_rbac_pagination_and_prod_disables_openap
             assert bad_page_resp.status_code == 422
 
         page_1 = await client.get(
-            "/api/v1/documents?limit=2&offset=0",
-            headers={"Authorization": f"Bearer {reader_token}"},
+            "/api/v1/documents?limit=2&offset=0&authorized_only=false",
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
         page_2 = await client.get(
-            "/api/v1/documents?limit=2&offset=2",
-            headers={"Authorization": f"Bearer {reader_token}"},
+            "/api/v1/documents?limit=2&offset=2&authorized_only=false",
+            headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert page_1.status_code == 200
         assert page_2.status_code == 200

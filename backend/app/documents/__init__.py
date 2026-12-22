@@ -1,6 +1,7 @@
 """Tenant-isolated encrypted PDF artifact storage and bounded page rasterization."""
 
 from backend.app.documents.artifact_store import (
+    DEFAULT_MAX_ENVELOPE_BYTES,
     DecryptedPdfArtifact,
     DocumentArtifactIntegrityError,
     EncryptedDocumentArtifactStore,
@@ -13,11 +14,13 @@ from backend.app.documents.pdf_renderer import (
     PdfRenderError,
     PdfRenderLimitExceededError,
     PdfRenderSaturatedError,
+    PdfRenderTimeoutError,
     render_pdf_page_png_sync,
 )
 
 __all__ = [
     "BoundedPdfPageRenderer",
+    "DEFAULT_MAX_ENVELOPE_BYTES",
     "DecryptedPdfArtifact",
     "DocumentArtifactIntegrityError",
     "EncryptedDocumentArtifactStore",
@@ -27,5 +30,6 @@ __all__ = [
     "PdfRenderError",
     "PdfRenderLimitExceededError",
     "PdfRenderSaturatedError",
+    "PdfRenderTimeoutError",
     "render_pdf_page_png_sync",
 ]

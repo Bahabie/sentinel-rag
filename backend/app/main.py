@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 
 from backend.app.api.demo_routes import demo_router
@@ -74,23 +75,35 @@ def create_app(
     provider = (lambda: active_settings) if settings is not None else get_settings
     application.add_middleware(ZeroTrustJWTMiddleware, settings_provider=provider)
 
+    is_local_demo = (
+        active_settings.environment == "local" and active_settings.enable_local_demo_routes
+    )
+    if is_local_demo:
+        application.add_middleware(
+            TrustedHostMiddleware,
+            allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"],
+        )
+
     # Added after ZeroTrustJWTMiddleware so CORSMiddleware is outermost in Starlette's ASGI stack:
     # handles preflight OPTIONS without JWT bypass and attaches CORS headers on 401/403/429/503.
     cors_origins = active_settings.resolved_cors_origins
     if cors_origins:
+        allow_headers = ["Authorization", "Content-Type", "Accept"]
+        if is_local_demo:
+            allow_headers.append("X-Sentinel-Demo")
         application.add_middleware(
             CORSMiddleware,
             allow_origins=list(cors_origins),
             allow_credentials=False,
             allow_methods=["GET", "POST", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "Accept"],
+            allow_headers=allow_headers,
             expose_headers=["Retry-After"],
         )
 
     application.include_router(router)
     application.include_router(query_router)
     application.include_router(document_router)
-    if active_settings.environment == "local" and active_settings.enable_local_demo_routes:
+    if is_local_demo:
         application.include_router(demo_router)
     return application
 

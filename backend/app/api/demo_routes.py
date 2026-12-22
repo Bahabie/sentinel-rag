@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
@@ -72,6 +73,9 @@ DEMO_PERSONAS: tuple[DemoPersonaSpec, ...] = (
 )
 
 _ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_REQUIRED_DEMO_HEADER = "X-Sentinel-Demo"
+
+logger = logging.getLogger(__name__)
 
 demo_router = APIRouter()
 
@@ -146,6 +150,12 @@ async def bootstrap_local_demo(
     authorizer: Annotated[OpenFgaAuthorizer, Depends(get_openfga_authorizer)],
 ) -> DemoBootstrapResponse:
     """Mint 15-minute JWTs strictly for the 3 hardcoded demo personas (local opt-in only)."""
+    if (request.headers.get(_REQUIRED_DEMO_HEADER) or "").strip() != "1":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing or invalid X-Sentinel-Demo header.",
+        )
+
     settings = get_query_runtime(request).settings
     now = datetime.now(tz=UTC)
     ttl_seconds = 900
@@ -225,52 +235,88 @@ async def toggle_local_demo_acl(
             detail="Target user is not an allowlisted demo persona in the active tenant.",
         )
 
-    async with tenant_scoped_session(tenant_id=actor.tenant_id) as session:
-        doc_exists = await session.scalar(
-            select(Document.id).where(
-                Document.tenant_id == actor.tenant_id,
-                Document.id == payload.document_id,
-                Document.status == "ready",
-            )
-        )
-        if doc_exists is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Target document does not exist in active tenant.",
-            )
+    action = "demo.acl.grant" if payload.grant else "demo.acl.revoke"
+    fga_mutated = False
+    was_granted = False
 
-        if payload.grant:
-            await authorizer.grant_document_user_relation(
+    try:
+        async with tenant_scoped_session(tenant_id=actor.tenant_id) as session:
+            doc_exists = await session.scalar(
+                select(Document.id).where(
+                    Document.tenant_id == actor.tenant_id,
+                    Document.id == payload.document_id,
+                    Document.status == "ready",
+                )
+            )
+            if doc_exists is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Target document does not exist in active tenant.",
+                )
+
+            # Flush AuditLog before mutating OpenFGA; revert OpenFGA if commit fails.
+            session.add(
+                AuditLog(
+                    tenant_id=actor.tenant_id,
+                    id=uuid4(),
+                    actor_id=actor.user_id,
+                    action=action,
+                    document_id=doc_exists,
+                    details_json={
+                        "decision": "allow",
+                        "granted": payload.grant,
+                        "relation": "viewer",
+                        "target_user_id": payload.target_user_id,
+                    },
+                )
+            )
+            await session.flush()
+
+            was_granted = await authorizer.check_document_access(
                 tenant_id=actor.tenant_id,
                 document_id=payload.document_id,
                 user_id=payload.target_user_id,
                 relation="viewer",
             )
-            action = "demo.acl.grant"
-        else:
-            await authorizer.revoke_document_user_relation(
-                tenant_id=actor.tenant_id,
-                document_id=payload.document_id,
-                user_id=payload.target_user_id,
-                relation="viewer",
-            )
-            action = "demo.acl.revoke"
-
-        session.add(
-            AuditLog(
-                tenant_id=actor.tenant_id,
-                id=uuid4(),
-                actor_id=actor.user_id,
-                action=action,
-                document_id=doc_exists,
-                details_json={
-                    "decision": "allow",
-                    "granted": payload.grant,
-                    "relation": "viewer",
-                    "target_user_id": payload.target_user_id,
-                },
-            )
-        )
+            if payload.grant:
+                await authorizer.grant_document_user_relation(
+                    tenant_id=actor.tenant_id,
+                    document_id=payload.document_id,
+                    user_id=payload.target_user_id,
+                    relation="viewer",
+                )
+                fga_mutated = not was_granted
+            else:
+                await authorizer.revoke_document_user_relation(
+                    tenant_id=actor.tenant_id,
+                    document_id=payload.document_id,
+                    user_id=payload.target_user_id,
+                    relation="viewer",
+                )
+                fga_mutated = was_granted
+    except BaseException:
+        if fga_mutated:
+            try:
+                if was_granted:
+                    await authorizer.grant_document_user_relation(
+                        tenant_id=actor.tenant_id,
+                        document_id=payload.document_id,
+                        user_id=payload.target_user_id,
+                        relation="viewer",
+                    )
+                else:
+                    await authorizer.revoke_document_user_relation(
+                        tenant_id=actor.tenant_id,
+                        document_id=payload.document_id,
+                        user_id=payload.target_user_id,
+                        relation="viewer",
+                    )
+            except Exception as revert_exc:
+                logger.error(
+                    "Failed to revert demo OpenFGA tuple after audit commit error (%s).",
+                    type(revert_exc).__name__,
+                )
+        raise
 
     return DemoAclToggleResponse(
         tenant_id=actor.tenant_id,

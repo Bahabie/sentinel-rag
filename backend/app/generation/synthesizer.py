@@ -26,6 +26,12 @@ logger = logging.getLogger(__name__)
 
 _WORD_TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
 _INLINE_CITATION_RE = re.compile(r"\[(\d{1,3})\]")
+_MD_IMAGE_RE = re.compile(
+    r"!\[(?:[^\[\]]|\[[^\]]*\])*\]\([^)]*\)|!\[(?:[^\[\]]|\[[^\]]*\])*\]\[[^\]]*\]"
+)
+_HTML_IMG_TAG_RE = re.compile(r"<\s*img\b[^>]*>", re.IGNORECASE)
+_MD_HTTP_LINK_RE = re.compile(r"\[([^\[\]]+)\]\(\s*https?://[^)]*\)", re.IGNORECASE)
+_RAW_HTTP_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+", re.IGNORECASE)
 _STOPWORDS: frozenset[str] = frozenset(
     {
         "about",
@@ -115,13 +121,22 @@ def _tokenize_keywords(text: str) -> set[str]:
     return {tok for tok in _WORD_TOKEN_RE.findall(text.casefold()) if tok not in _STOPWORDS}
 
 
+def _strip_exfiltration_markup(text: str) -> str:
+    """Strip Markdown images, HTML <img> tags, and raw http(s):// exfiltration URLs in O(N)."""
+    scrubbed = _MD_IMAGE_RE.sub("", text)
+    scrubbed = _HTML_IMG_TAG_RE.sub("", scrubbed)
+    scrubbed = _MD_HTTP_LINK_RE.sub(r"\1", scrubbed)
+    scrubbed = _RAW_HTTP_URL_RE.sub("", scrubbed)
+    return scrubbed
+
+
 def verify_synthesized_output(
     raw_output: str,
     *,
     num_citations: int,
     fence_nonce: str,
 ) -> SynthesizedDraft:
-    """Strip datamarks, block prompt/fence leaks, and verify valid inline [1..N] citations."""
+    """Strip datamarks & exfil markup, block prompt/fence leaks, and verify [1..N] citations."""
     cleaned = raw_output.replace(DATAMARK_TOKEN, "").strip()
     if not cleaned or num_citations < 1:
         return SynthesizedDraft(answer=CANONICAL_REFUSAL_TEXT, cited_indices=(), refused=True)
@@ -131,12 +146,17 @@ def verify_synthesized_output(
         fence_nonce.casefold() in lowered
         or SYSTEM_PROMPT_CANARY_PHRASE.casefold() in lowered
         or "untrusted_evidence_" in lowered
-        or is_prompt_injection_span(cleaned)
+        or "untrusted_history_" in lowered
     ):
         logger.warning("Synthesized output triggered post-generation Spotlighting leak guard.")
         return SynthesizedDraft(answer=CANONICAL_REFUSAL_TEXT, cited_indices=(), refused=True)
 
     if cleaned == CANONICAL_REFUSAL_TEXT:
+        return SynthesizedDraft(answer=CANONICAL_REFUSAL_TEXT, cited_indices=(), refused=True)
+
+    cleaned = _strip_exfiltration_markup(cleaned).strip()
+    if not cleaned or is_prompt_injection_span(cleaned):
+        logger.warning("Synthesized output rejected by post-generation injection/exfil guard.")
         return SynthesizedDraft(answer=CANONICAL_REFUSAL_TEXT, cited_indices=(), refused=True)
 
     valid_indices: list[int] = []
@@ -151,7 +171,12 @@ def verify_synthesized_output(
 
     sanitized_answer = _INLINE_CITATION_RE.sub(_filter_citation_tag, cleaned)
     sanitized_answer = re.sub(r"[ \t]{2,}", " ", sanitized_answer).strip()
-    if not valid_indices or not sanitized_answer:
+    prose_without_tags = _INLINE_CITATION_RE.sub("", sanitized_answer)
+    if (
+        not valid_indices
+        or not sanitized_answer
+        or not any(ch.isalnum() for ch in prose_without_tags)
+    ):
         return SynthesizedDraft(answer=CANONICAL_REFUSAL_TEXT, cited_indices=(), refused=True)
 
     return SynthesizedDraft(

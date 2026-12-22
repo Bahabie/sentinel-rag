@@ -87,9 +87,15 @@ async def list_documents(
     session: TenantDbSession,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
-    authorized_only: Annotated[bool, Query()] = False,
+    authorized_only: Annotated[bool, Query()] = True,
 ) -> list[DocumentRead]:
-    """List paginated documents under FORCE RLS (and live OpenFGA viewer scope when requested)."""
+    """List paginated documents under OpenFGA viewer scope by default (admin-only RLS bypass)."""
+    if not authorized_only and "admin" not in actor.roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin role is required when authorized_only=false.",
+        )
+
     stmt = select(Document, DocumentVersion.page_count).outerjoin(
         DocumentVersion,
         (DocumentVersion.tenant_id == Document.tenant_id)

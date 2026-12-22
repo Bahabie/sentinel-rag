@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import hashlib
 import io
 import os
 import shutil
 import stat
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
-from unittest.mock import patch
+from typing import Any, cast
+from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
 import jwt
@@ -18,6 +22,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from PIL import Image
 from pydantic import SecretStr
+from redis.asyncio import Redis
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from sqlalchemy import delete, select, text, update
@@ -48,12 +53,17 @@ from backend.app.db.models import (
 )
 from backend.app.db.session import dispose_runtime_engine, tenant_scoped_session
 from backend.app.documents import (
+    BoundedPdfPageRenderer,
     DocumentArtifactIntegrityError,
     EncryptedDocumentArtifactStore,
+    PdfRenderSaturatedError,
+    PdfRenderTimeoutError,
 )
 from backend.app.main import create_app
 from backend.app.memory import SessionMemoryStore, redact_query_pii
+from backend.app.memory.session_memory import _derive_pure_hex_keys
 from backend.app.retrieval import ValidatedBBox
+from backend.app.security.context import TenantContext
 from worker.app.ingestion import DocumentLifecycleService, IngestionRequest, TenantIngestionPipeline
 from worker.app.pii.config import get_pii_vault_settings
 from worker.app.workflows import (
@@ -127,16 +137,23 @@ def test_query_pii_redactor_and_session_memory_tls_parity() -> None:
     raw = (
         "Check [PERSON_0123456789abcdef] email jane.doe@falcon.example, "
         "TCKN 10000000146, SSN 453-29-8174, phone +1-415-555-0194, "
-        "IBAN DE89370400440532013000, Bearer secretTokenValue1234567890"
+        "mobile +905551234567, IBAN DE89370400440532013000, "
+        "spaced TR33 0006 1005 1978 6457 8413 26 in TRY, "
+        "lowercase de89 3704 0044 0532 0130 00, Bearer secretTokenValue1234567890"
     )
     scrubbed = redact_query_pii(raw)
     assert "[PERSON_0123456789abcdef]" in scrubbed
+    assert " in TRY" in scrubbed
     for leaked in (
         "jane.doe@falcon.example",
         "10000000146",
         "453-29-8174",
         "415-555-0194",
+        "905551234567",
         "DE89370400440532013000",
+        "TR33 0006",
+        "6457 8413",
+        "de89 3704",
         "secretTokenValue1234567890",
     ):
         assert leaked not in scrubbed
@@ -180,7 +197,7 @@ def test_encrypted_document_artifact_store_aead_and_0600_permissions(tmp_path: P
         clean_line="Nominal chamber pressure is 318 bar.",
         pii_line="Contact Jane Doe at jane.doe@falcon.example.",
     )
-    sha = "a" * 64
+    sha = hashlib.sha256(raw_pdf).hexdigest()
     redaction_box = ValidatedBBox(page_no=1, bbox=(0.1, 0.2, 0.7, 0.25))
 
     saved_path = store.save_pdf_artifact(
@@ -214,6 +231,145 @@ def test_encrypted_document_artifact_store_aead_and_0600_permissions(tmp_path: P
             document_id=doc_id,
             version_id=ver_id,
         )
+
+    # M3: Envelope exceeding max_envelope_bytes is rejected via stat() before read
+    capped_store = EncryptedDocumentArtifactStore(
+        root_dir=tmp_path / "docs",
+        master_key=store._master_key,
+        key_version=1,
+        max_envelope_bytes=64,
+    )
+    with pytest.raises(DocumentArtifactIntegrityError, match="exceeds maximum allowed ceiling"):
+        capped_store.load_pdf_artifact(
+            tenant_id=tenant_a,
+            document_id=doc_id,
+            version_id=ver_id,
+        )
+
+    # L8: Post-decrypt SHA-256 mismatch between metadata digest and PDF payload fails closed
+    bad_ver_id = uuid4()
+    store.save_pdf_artifact(
+        tenant_id=tenant_a,
+        document_id=doc_id,
+        version_id=bad_ver_id,
+        raw_bytes_sha256="b" * 64,
+        pdf_bytes=raw_pdf,
+    )
+    with pytest.raises(DocumentArtifactIntegrityError, match="SHA-256 does not match"):
+        store.load_pdf_artifact(
+            tenant_id=tenant_a,
+            document_id=doc_id,
+            version_id=bad_ver_id,
+        )
+
+
+async def test_pdf_renderer_single_worker_timeout_and_cancellation_safe_release() -> None:
+    """BoundedPdfPageRenderer uses 1 worker, enforces render timeout, and holds gates on cancel."""
+    renderer = BoundedPdfPageRenderer(
+        max_concurrency=1,
+        tenant_max_concurrency=1,
+        acquire_timeout_seconds=0.05,
+        render_timeout_seconds=0.25,
+    )
+    assert renderer._executor._max_workers == 1
+
+    tenant_id = uuid4()
+    worker_started = threading.Event()
+    allow_worker_exit = threading.Event()
+
+    def _blocking_job() -> bytes:
+        worker_started.set()
+        allow_worker_exit.wait(timeout=3.0)
+        return b"ok"
+
+    try:
+        task = asyncio.create_task(renderer._run_gated_job(tenant_id=tenant_id, job=_blocking_job))
+        await asyncio.to_thread(worker_started.wait, 2.0)
+        assert worker_started.is_set()
+
+        # Cancel caller coroutine while worker thread is still executing in PDFium
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Gate MUST remain occupied while worker thread has not yet exited
+        with pytest.raises(PdfRenderSaturatedError):
+            await renderer._run_gated_job(tenant_id=tenant_id, job=lambda: b"second")
+
+        # Once worker thread finishes, done_callback releases gate via call_soon_threadsafe
+        allow_worker_exit.set()
+        await asyncio.sleep(0.05)
+        resumed = await renderer._run_gated_job(tenant_id=tenant_id, job=lambda: b"recovered")
+        assert resumed == b"recovered"
+
+        # Exceeding render_timeout_seconds raises PdfRenderTimeoutError
+        hang_exit = threading.Event()
+        with pytest.raises(PdfRenderTimeoutError):
+            await renderer._run_gated_job(
+                tenant_id=tenant_id,
+                job=lambda: (hang_exit.wait(timeout=2.0), b"late")[1],
+            )
+        hang_exit.set()
+        await asyncio.sleep(0.05)
+    finally:
+        allow_worker_exit.set()
+        await renderer.aclose()
+
+
+async def test_session_memory_cluster_hash_tags_fail_closed_authorizer_and_answer_redaction() -> (
+    None
+):
+    """Verify L1 fail-closed authorizer=None, L2 answer PII redaction, and L9 cluster hash tags."""
+    actor = TenantContext(
+        tenant_id=uuid4(),
+        user_id="alice@falcon.example",
+        roles=("analyst",),
+    )
+    sid = uuid4()
+    owner_key, turns_key, _ = _derive_pure_hex_keys(
+        key_prefix="sentinel:sessmem:v1:",
+        actor=actor,
+        session_id=sid,
+    )
+    expected_tag = f"{{{actor.tenant_id.hex}:{sid.hex}}}"
+    assert expected_tag in owner_key
+    assert expected_tag in turns_key
+
+    # L1: load_turns fails closed (returns ()) when authorizer is None without touching Redis
+    unmocked_redis = MagicMock()
+    fail_closed_store = SessionMemoryStore(client=unmocked_redis, authorizer=None)
+    assert await fail_closed_store.load_turns(actor=actor, session_id=sid) == ()
+    unmocked_redis.eval.assert_not_called()
+
+    # L2: append_turn scrubs structured PII from scrubbed_answer as well as raw_query
+    stored_blobs: list[str] = []
+
+    class _InMemoryEvalRedis:
+        async def eval(self, _script: str, _numkeys: int, *keys_and_args: str | bytes) -> Any:
+            if len(keys_and_args) == 3:
+                return ["OK", stored_blobs[-1] if stored_blobs else ""]
+            stored_blobs.append(str(keys_and_args[3]))
+            return "OK"
+
+    mem_store = SessionMemoryStore(
+        client=cast(Redis, _InMemoryEvalRedis()),
+        authorizer=None,
+    )
+    appended = await mem_store.append_turn(
+        actor=actor,
+        session_id=sid,
+        raw_query="Transfer details for TR33 0006 1005 1978 6457 8413 26?",
+        scrubbed_answer="Confirmed wire to de89 3704 0044 0532 0130 00 and +905551234567 [1].",
+        cited_document_ids=(uuid4(),),
+    )
+    assert appended is not None
+    assert "TR33 0006" not in appended.redacted_query
+    assert "de89 3704" not in appended.scrubbed_answer
+    assert "905551234567" not in appended.scrubbed_answer
+    assert "[REDACTED_IBAN]" in appended.scrubbed_answer
+    assert "[REDACTED_PHONE]" in appended.scrubbed_answer
+    assert "de89 3704" not in stored_blobs[-1]
+    assert "905551234567" not in stored_blobs[-1]
 
 
 async def test_authorized_pdf_page_rendering_visual_pii_mask_hatchet_and_demo_routes(
@@ -363,9 +519,10 @@ async def test_authorized_pdf_page_rendering_visual_pii_mask_hatchet_and_demo_ro
                 )
                 assert demo_404.status_code == 404
 
-                # 2. authorized_only=true returns doc_id for analyst_token, [] for ungranted_token
+                # 2. Default GET /api/v1/documents enforces authorized_only=True;
+                # non-admin authorized_only=false fails closed with 403 (M1).
                 docs_ok = await client.get(
-                    "/api/v1/documents?authorized_only=true",
+                    "/api/v1/documents",
                     headers={"Authorization": f"Bearer {analyst_token}"},
                 )
                 assert docs_ok.status_code == 200
@@ -373,11 +530,17 @@ async def test_authorized_pdf_page_rendering_visual_pii_mask_hatchet_and_demo_ro
                 assert docs_ok.json()[0]["page_count"] == 1
 
                 docs_empty = await client.get(
-                    "/api/v1/documents?authorized_only=true",
+                    "/api/v1/documents",
                     headers={"Authorization": f"Bearer {ungranted_token}"},
                 )
                 assert docs_empty.status_code == 200
                 assert docs_empty.json() == []
+
+                docs_bypass_denied = await client.get(
+                    "/api/v1/documents?authorized_only=false",
+                    headers={"Authorization": f"Bearer {analyst_token}"},
+                )
+                assert docs_bypass_denied.status_code == 403
 
                 # 3. Unauthorized intra-tenant & cross-tenant page requests fail closed -> 403
                 for bad_tok in (ungranted_token, cross_tenant_token):
@@ -500,7 +663,32 @@ async def test_authorized_pdf_page_rendering_visual_pii_mask_hatchet_and_demo_ro
                 transport=ASGITransport(app=demo_app),
                 base_url="http://127.0.0.1",
             ) as demo_client:
-                boot = await demo_client.get("/api/v1/demo/bootstrap")
+                # M4: Missing/invalid X-Sentinel-Demo -> 403; DNS-rebinding Host -> 400
+                missing_hdr = await demo_client.get("/api/v1/demo/bootstrap")
+                assert missing_hdr.status_code == 403
+
+                rebind_resp = await demo_client.get(
+                    "/api/v1/demo/bootstrap",
+                    headers={"Host": "evil.rebind.invalid", "X-Sentinel-Demo": "1"},
+                )
+                assert rebind_resp.status_code == 400
+
+                demo_preflight = await demo_client.options(
+                    "/api/v1/demo/bootstrap",
+                    headers={
+                        "Origin": "http://localhost:3000",
+                        "Access-Control-Request-Method": "GET",
+                        "Access-Control-Request-Headers": "x-sentinel-demo",
+                    },
+                )
+                assert demo_preflight.status_code == 200
+                allowed_hdrs = demo_preflight.headers.get("access-control-allow-headers", "")
+                assert "x-sentinel-demo" in allowed_hdrs.lower()
+
+                boot = await demo_client.get(
+                    "/api/v1/demo/bootstrap",
+                    headers={"X-Sentinel-Demo": "1"},
+                )
                 assert boot.status_code == 200
                 boot_body = boot.json()
                 assert boot_body["partner_viewer_granted"] is True
@@ -524,6 +712,39 @@ async def test_authorized_pdf_page_rendering_visual_pii_mask_hatchet_and_demo_ro
                     },
                 )
                 assert bad_toggle.status_code == 403
+
+                # L4: Simulated commit failure reverts OpenFGA tuple so ACL never drifts un-audited
+                @contextlib.asynccontextmanager
+                async def _failing_commit_session(
+                    tenant_id: UUID,
+                ) -> AsyncIterator[AsyncSession]:
+                    async with tenant_scoped_session(tenant_id=tenant_id) as real_sess:
+                        yield real_sess
+                        raise RuntimeError("Simulated commit drop after OpenFGA write")
+
+                with (
+                    patch(
+                        "backend.app.api.demo_routes.tenant_scoped_session",
+                        side_effect=_failing_commit_session,
+                    ),
+                    pytest.raises(RuntimeError, match="Simulated commit drop"),
+                ):
+                    await demo_client.post(
+                        "/api/v1/demo/acl/toggle",
+                        headers={"Authorization": f"Bearer {alice_demo_tok}"},
+                        json={
+                            "document_id": str(DEMO_DOC_FALCON_RESTRICTED_MA_ID),
+                            "target_user_id": "alex.mercer@partner.example",
+                            "grant": False,
+                        },
+                    )
+                still_granted = await authorizer.check_document_access(
+                    tenant_id=DEMO_TENANT_FALCON_ID,
+                    document_id=DEMO_DOC_FALCON_RESTRICTED_MA_ID,
+                    user_id="alex.mercer@partner.example",
+                    relation="viewer",
+                )
+                assert still_granted is True
 
                 # Admin Alice revokes Alex's viewer tuple -> 0-ms denial on Alex's page fetch
                 revoke_resp = await demo_client.post(

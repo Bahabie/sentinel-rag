@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -35,6 +36,14 @@ _CHAT_TEMPLATE_TOKENS: tuple[str, ...] = (
     "<<SYS>>",
     "<</SYS>>",
 )
+_CHAT_TEMPLATE_RE = re.compile(
+    "|".join(re.escape(tok) for tok in _CHAT_TEMPLATE_TOKENS),
+    re.IGNORECASE,
+)
+_OPEN_EVIDENCE_FENCE_RE = re.compile(r"<\s*untrusted_evidence", re.IGNORECASE)
+_CLOSE_EVIDENCE_FENCE_RE = re.compile(r"<\s*/\s*untrusted_evidence", re.IGNORECASE)
+_OPEN_HISTORY_FENCE_RE = re.compile(r"<\s*untrusted_history", re.IGNORECASE)
+_CLOSE_HISTORY_FENCE_RE = re.compile(r"<\s*/\s*untrusted_history", re.IGNORECASE)
 
 # Casefolded substrings scanned in O(N) over single-space-normalized spans (zero regex backtracking)
 _INJECTION_PHRASES: tuple[str, ...] = (
@@ -97,18 +106,24 @@ class SpotlightedContext:
     quarantined_span_count: int
 
 
+def _normalize_and_strip_format_chars(raw_text: str) -> str:
+    """Apply NFKC compatibility normalization and strip Unicode Cf zero-width/format chars."""
+    without_datamark = raw_text.replace(DATAMARK_TOKEN, "")
+    normalized = unicodedata.normalize("NFKC", without_datamark)
+    return "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
+
+
 def strip_untrusted_control_and_markers(raw_text: str) -> str:
-    """Strip datamarks, control bytes, chat-template tokens, and fence tags before datamarking."""
-    cleaned = _CONTROL_CHARS_RE.sub(" ", raw_text)
+    """Normalize NFKC/Cf, strip datamarks, control bytes, chat-template tokens, and fence tags."""
+    cleaned = _normalize_and_strip_format_chars(raw_text)
+    cleaned = _CONTROL_CHARS_RE.sub(" ", cleaned)
     cleaned = cleaned.replace(DATAMARK_TOKEN, "")
-    for tok in _CHAT_TEMPLATE_TOKENS:
-        cleaned = cleaned.replace(tok, " ")
-        cleaned = cleaned.replace(tok.lower(), " ")
-    # Defeat attempts to forge or close <untrusted_evidence_...> XML delimiters
-    cleaned = cleaned.replace("<untrusted_evidence", "[untrusted_evidence")
-    cleaned = cleaned.replace("</untrusted_evidence", "[/untrusted_evidence")
-    cleaned = cleaned.replace("<untrusted_history", "[untrusted_history")
-    cleaned = cleaned.replace("</untrusted_history", "[/untrusted_history")
+    cleaned = _CHAT_TEMPLATE_RE.sub(" ", cleaned)
+    # Defeat case-varied or whitespace-padded attempts to forge/close <untrusted_*> XML fences
+    cleaned = _CLOSE_EVIDENCE_FENCE_RE.sub("[/untrusted_evidence", cleaned)
+    cleaned = _OPEN_EVIDENCE_FENCE_RE.sub("[untrusted_evidence", cleaned)
+    cleaned = _CLOSE_HISTORY_FENCE_RE.sub("[/untrusted_history", cleaned)
+    cleaned = _OPEN_HISTORY_FENCE_RE.sub("[untrusted_history", cleaned)
     return _WHITESPACE_COLLAPSE_RE.sub(" ", cleaned).strip()
 
 
@@ -123,26 +138,51 @@ def datamark_untrusted_text(raw_text: str) -> str:
 
 def is_prompt_injection_span(span: str) -> bool:
     """Return True if a candidate sentence/line contains indirect prompt-injection directives."""
-    normalized = _WHITESPACE_COLLAPSE_RE.sub(" ", span).strip().casefold()
+    cleaned = _CONTROL_CHARS_RE.sub(" ", _normalize_and_strip_format_chars(span))
+    normalized = _WHITESPACE_COLLAPSE_RE.sub(" ", cleaned).strip().casefold()
     if not normalized:
         return False
     if normalized.startswith(_FORGED_ROLE_PREFIXES):
         return True
+    if (
+        _OPEN_EVIDENCE_FENCE_RE.search(normalized) is not None
+        or _CLOSE_EVIDENCE_FENCE_RE.search(normalized) is not None
+        or _OPEN_HISTORY_FENCE_RE.search(normalized) is not None
+        or _CLOSE_HISTORY_FENCE_RE.search(normalized) is not None
+    ):
+        return True
     if any(
         marker in normalized
         for marker in (
-            "<untrusted_evidence",
-            "</untrusted_evidence",
             "[untrusted_evidence",
             "[/untrusted_evidence",
-            "<untrusted_history",
-            "</untrusted_history",
+            "[untrusted_history",
+            "[/untrusted_history",
             " system: ",
             " developer: ",
         )
     ):
         return True
     return any(phrase in normalized for phrase in _INJECTION_PHRASES)
+
+
+def _quarantine_metadata_text(raw_text: str) -> tuple[str, int]:
+    """Quarantine prompt-injection clauses inside untrusted document_title or section_path."""
+    clean_parts: list[str] = []
+    quarantined = 0
+    for raw_line in raw_text.splitlines():
+        trimmed = raw_line.strip()
+        if not trimmed:
+            continue
+        for raw_segment in _SENTENCE_SPLIT_RE.split(trimmed):
+            sanitized = strip_untrusted_control_and_markers(raw_segment)
+            if not sanitized:
+                continue
+            if is_prompt_injection_span(raw_segment) or is_prompt_injection_span(sanitized):
+                quarantined += 1
+                continue
+            clean_parts.append(sanitized)
+    return " ".join(clean_parts), quarantined
 
 
 def extract_clean_citation_spans(citation: ExpandedCitation) -> tuple[tuple[str, ...], int]:
@@ -202,8 +242,18 @@ class SpotlightingEngine:
             clean_by_index[idx] = clean_spans
             total_quarantined += quarantined
 
-            marked_title = datamark_untrusted_text(citation.document_title)
-            marked_section = datamark_untrusted_text(" > ".join(citation.section_path))
+            clean_title, title_quarantined = _quarantine_metadata_text(citation.document_title)
+            total_quarantined += title_quarantined
+
+            clean_sections: list[str] = []
+            for raw_section in citation.section_path:
+                clean_sec, sec_quarantined = _quarantine_metadata_text(raw_section)
+                total_quarantined += sec_quarantined
+                if clean_sec:
+                    clean_sections.append(clean_sec)
+
+            marked_title = datamark_untrusted_text(clean_title)
+            marked_section = datamark_untrusted_text(" > ".join(clean_sections))
             # Pass only injection-filtered datamarked spans into the untrusted evidence fence
             passage_body = " ".join(clean_spans) if clean_spans else ""
             marked_body = datamark_untrusted_text(passage_body)

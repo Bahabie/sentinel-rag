@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -235,11 +234,14 @@ async def render_authorized_document_page(
         ) from None
 
     try:
-        decrypted = await asyncio.to_thread(
-            artifact_store.load_pdf_artifact,
+        png_bytes = await renderer.render_artifact_page(
             tenant_id=actor.tenant_id,
+            artifact_store=artifact_store,
             document_id=active_doc_id,
             version_id=active_ver_id,
+            page_no=page_no,
+            dpi=effective_dpi,
+            unredacted=unredacted,
         )
     except FileNotFoundError:
         raise HTTPException(
@@ -252,16 +254,6 @@ async def render_authorized_document_page(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Document artifact failed integrity verification.",
         ) from None
-
-    effective_redactions = () if unredacted else decrypted.redaction_bboxes
-    try:
-        png_bytes = await renderer.render_page(
-            tenant_id=actor.tenant_id,
-            pdf_bytes=decrypted.pdf_bytes,
-            page_no=page_no,
-            dpi=effective_dpi,
-            redaction_bboxes=effective_redactions,
-        )
     except PdfPageNotFoundError:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

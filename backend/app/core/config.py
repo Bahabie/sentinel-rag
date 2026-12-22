@@ -347,10 +347,16 @@ class Settings(BaseSettings):
     document_artifact_dir: Path = Path(".data/documents")
     pii_vault_encryption_key: SecretStr | None = None
     pii_vault_key_version: int = Field(default=1, ge=1, le=32767)
+    pdf_max_envelope_bytes: int = Field(
+        default=64 * 1024 * 1024,
+        ge=1024,
+        le=256 * 1024 * 1024,
+    )
     pdf_render_default_dpi: int = Field(default=144, ge=72, le=216)
     pdf_render_max_dpi: int = Field(default=216, ge=72, le=300)
     pdf_render_max_concurrency: int = Field(default=4, ge=1, le=64)
     pdf_render_tenant_max_concurrency: int = Field(default=2, ge=1, le=32)
+    pdf_render_timeout_seconds: float = Field(default=15.0, gt=0.0, le=60.0)
 
     enable_local_demo_routes: bool = False
 

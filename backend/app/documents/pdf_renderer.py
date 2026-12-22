@@ -7,15 +7,18 @@ import contextlib
 import functools
 import io
 import math
-from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import pypdfium2 as pdfium
 from PIL import ImageDraw
 
 from backend.app.retrieval.expansion import ValidatedBBox
+
+if TYPE_CHECKING:
+    from backend.app.documents.artifact_store import EncryptedDocumentArtifactStore
 
 MAX_RENDER_PIXELS = 16_000_000  # 16 MP raster ceiling protecting 16 GB macOS host RAM
 MAX_PNG_BYTES = 16 * 1024 * 1024  # 16 MiB output PNG byte cap
@@ -41,6 +44,10 @@ class PdfRenderSaturatedError(PdfRenderError):
     def __init__(self, *, tenant_scoped: bool) -> None:
         super().__init__("PDF rendering concurrency gate saturated.")
         self.tenant_scoped = tenant_scoped
+
+
+class PdfRenderTimeoutError(PdfRenderError):
+    """Raised when queued/active PDF decryption and rasterization exceeds render_timeout_seconds."""
 
 
 class _TenantRenderGates:
@@ -150,7 +157,7 @@ def render_pdf_page_png_sync(
 
 
 class BoundedPdfPageRenderer:
-    """Dedicated executor and per-tenant/global backpressure gates for PDF page rasterization."""
+    """Single-worker PDFium executor with per-tenant/global gates and cancellation-safe release."""
 
     def __init__(
         self,
@@ -158,6 +165,7 @@ class BoundedPdfPageRenderer:
         max_concurrency: int = 4,
         tenant_max_concurrency: int = 2,
         acquire_timeout_seconds: float = 2.0,
+        render_timeout_seconds: float = 15.0,
     ) -> None:
         if (
             isinstance(max_concurrency, bool)
@@ -168,19 +176,84 @@ class BoundedPdfPageRenderer:
             raise ValueError("PDF render concurrency limits must be integers >= 1.")
         if not math.isfinite(acquire_timeout_seconds) or acquire_timeout_seconds <= 0.0:
             raise ValueError("acquire_timeout_seconds must be a finite float > 0.")
+        if not math.isfinite(render_timeout_seconds) or render_timeout_seconds <= 0.0:
+            raise ValueError("render_timeout_seconds must be a finite float > 0.")
 
+        # Native PDFium (pypdfium2) is not thread-safe across concurrent native renders;
+        # serialize all decrypt + PDFium operations on a dedicated single-worker pool while
+        # bounding queued in-flight demand via per-tenant and global semaphores.
         self._executor = ThreadPoolExecutor(
-            max_workers=max_concurrency,
+            max_workers=1,
             thread_name_prefix="sentinel-pdf-render",
         )
         self._global_gate = asyncio.Semaphore(max_concurrency)
         self._tenant_gates = _TenantRenderGates(tenant_max_concurrency)
         self._acquire_timeout = float(acquire_timeout_seconds)
+        self._render_timeout = float(render_timeout_seconds)
 
     async def aclose(self) -> None:
         """Shut down dedicated PDF rendering thread pool cleanly."""
         with contextlib.suppress(Exception):
             await asyncio.to_thread(self._executor.shutdown, wait=True, cancel_futures=True)
+
+    async def _run_gated_job(
+        self,
+        *,
+        tenant_id: UUID,
+        job: Callable[[], bytes],
+    ) -> bytes:
+        tenant_sem = self._tenant_gates.checkout(tenant_id)
+        try:
+            await asyncio.wait_for(tenant_sem.acquire(), timeout=self._acquire_timeout)
+        except TimeoutError:
+            self._tenant_gates.release(tenant_id)
+            raise PdfRenderSaturatedError(tenant_scoped=True) from None
+        except BaseException:
+            self._tenant_gates.release(tenant_id)
+            raise
+
+        try:
+            await asyncio.wait_for(
+                self._global_gate.acquire(),
+                timeout=self._acquire_timeout,
+            )
+        except TimeoutError:
+            tenant_sem.release()
+            self._tenant_gates.release(tenant_id)
+            raise PdfRenderSaturatedError(tenant_scoped=False) from None
+        except BaseException:
+            tenant_sem.release()
+            self._tenant_gates.release(tenant_id)
+            raise
+
+        loop = asyncio.get_running_loop()
+        released = False
+
+        def _release_gates_on_loop() -> None:
+            nonlocal released
+            if released:
+                return
+            released = True
+            self._global_gate.release()
+            tenant_sem.release()
+            self._tenant_gates.release(tenant_id)
+
+        def _on_worker_done(_done_future: Future[bytes]) -> None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_release_gates_on_loop)
+
+        try:
+            worker_future = self._executor.submit(job)
+        except BaseException:
+            _release_gates_on_loop()
+            raise
+
+        worker_future.add_done_callback(_on_worker_done)
+        wrapped_future = asyncio.wrap_future(worker_future, loop=loop)
+        try:
+            return await asyncio.wait_for(wrapped_future, timeout=self._render_timeout)
+        except TimeoutError:
+            raise PdfRenderTimeoutError("PDF page rendering timed out.") from None
 
     async def render_page(
         self,
@@ -192,35 +265,42 @@ class BoundedPdfPageRenderer:
         redaction_bboxes: Sequence[ValidatedBBox] = (),
     ) -> bytes:
         """Rasterize PDF page off the event loop behind per-tenant and global gates."""
-        tenant_sem = self._tenant_gates.checkout(tenant_id)
-        try:
-            try:
-                await asyncio.wait_for(tenant_sem.acquire(), timeout=self._acquire_timeout)
-            except TimeoutError:
-                raise PdfRenderSaturatedError(tenant_scoped=True) from None
-            try:
-                try:
-                    await asyncio.wait_for(
-                        self._global_gate.acquire(),
-                        timeout=self._acquire_timeout,
-                    )
-                except TimeoutError:
-                    raise PdfRenderSaturatedError(tenant_scoped=False) from None
-                try:
-                    loop = asyncio.get_running_loop()
-                    return await loop.run_in_executor(
-                        self._executor,
-                        functools.partial(
-                            render_pdf_page_png_sync,
-                            pdf_bytes=pdf_bytes,
-                            page_no=page_no,
-                            dpi=dpi,
-                            redaction_bboxes=tuple(redaction_bboxes),
-                        ),
-                    )
-                finally:
-                    self._global_gate.release()
-            finally:
-                tenant_sem.release()
-        finally:
-            self._tenant_gates.release(tenant_id)
+        return await self._run_gated_job(
+            tenant_id=tenant_id,
+            job=functools.partial(
+                render_pdf_page_png_sync,
+                pdf_bytes=pdf_bytes,
+                page_no=page_no,
+                dpi=dpi,
+                redaction_bboxes=tuple(redaction_bboxes),
+            ),
+        )
+
+    async def render_artifact_page(
+        self,
+        *,
+        tenant_id: UUID,
+        artifact_store: EncryptedDocumentArtifactStore,
+        document_id: UUID,
+        version_id: UUID,
+        page_no: int,
+        dpi: int = 144,
+        unredacted: bool = False,
+    ) -> bytes:
+        """Acquire render gates first, then decrypt source.pdf.enc and rasterize on one worker."""
+
+        def _decrypt_and_render() -> bytes:
+            decrypted = artifact_store.load_pdf_artifact(
+                tenant_id=tenant_id,
+                document_id=document_id,
+                version_id=version_id,
+            )
+            effective_redactions = () if unredacted else decrypted.redaction_bboxes
+            return render_pdf_page_png_sync(
+                pdf_bytes=decrypted.pdf_bytes,
+                page_no=page_no,
+                dpi=dpi,
+                redaction_bboxes=effective_redactions,
+            )
+
+        return await self._run_gated_job(tenant_id=tenant_id, job=_decrypt_and_render)

@@ -247,6 +247,7 @@ class QueryServiceRuntime:
                 max_concurrency=active.pdf_render_max_concurrency,
                 tenant_max_concurrency=active.pdf_render_tenant_max_concurrency,
                 acquire_timeout_seconds=active.query_acquire_timeout_seconds,
+                render_timeout_seconds=active.pdf_render_timeout_seconds,
             )
         return self._pdf_renderer
 

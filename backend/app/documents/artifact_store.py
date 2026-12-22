@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -39,6 +41,7 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ENVELOPE_HEADER_BYTES = 2 + AES_GCM_NONCE_BYTES
 _PAYLOAD_MAGIC = b"SPDF"
 _PAYLOAD_FRAME_HEADER_BYTES = 8  # 4-byte magic + 4-byte big-endian metadata JSON byte length
+DEFAULT_MAX_ENVELOPE_BYTES = 64 * 1024 * 1024  # 64 MiB strict encrypted envelope ceiling
 
 
 class DocumentArtifactIntegrityError(VaultIntegrityError):
@@ -173,6 +176,10 @@ def _unpack_pdf_bundle(plaintext: bytes) -> DecryptedPdfArtifact:
     pdf_bytes = plaintext[meta_end:]
     if b"%PDF-" not in pdf_bytes[:1024]:
         raise DocumentArtifactIntegrityError("Decrypted PDF payload missing %PDF- header.")
+    if hashlib.sha256(pdf_bytes).hexdigest() != raw_sha:
+        raise DocumentArtifactIntegrityError(
+            "Decrypted PDF payload SHA-256 does not match authenticated metadata digest."
+        )
     return DecryptedPdfArtifact(
         pdf_bytes=pdf_bytes,
         raw_bytes_sha256=raw_sha,
@@ -189,13 +196,21 @@ class EncryptedDocumentArtifactStore:
         root_dir: Path,
         master_key: bytes,
         key_version: int = 1,
+        max_envelope_bytes: int = DEFAULT_MAX_ENVELOPE_BYTES,
     ) -> None:
         if not isinstance(master_key, bytes) or len(master_key) != 32:
             raise ValueError("master_key must be exactly 32 bytes.")
+        if (
+            isinstance(max_envelope_bytes, bool)
+            or not isinstance(max_envelope_bytes, int)
+            or max_envelope_bytes <= _ENVELOPE_HEADER_BYTES + AES_GCM_TAG_BYTES
+        ):
+            raise ValueError("max_envelope_bytes must be a positive integer above header size.")
         validate_crypto_key_version(key_version)
         self._root = root_dir.expanduser().resolve()
         self._master_key = master_key
         self._key_version = key_version
+        self._max_envelope_bytes = max_envelope_bytes
 
     @classmethod
     def from_settings(cls, settings: Settings) -> EncryptedDocumentArtifactStore:
@@ -211,6 +226,7 @@ class EncryptedDocumentArtifactStore:
             root_dir=settings.document_artifact_dir,
             master_key=master_key,
             key_version=settings.pii_vault_key_version,
+            max_envelope_bytes=settings.pdf_max_envelope_bytes,
         )
 
     @property
@@ -309,9 +325,33 @@ class EncryptedDocumentArtifactStore:
         tenant_id: UUID,
         aad_builder: Any,
     ) -> bytes:
-        if not target_path.is_file():
+        try:
+            st = target_path.stat()
+        except FileNotFoundError:
+            raise FileNotFoundError("Encrypted PDF artifact not found.") from None
+        if not stat.S_ISREG(st.st_mode):
             raise FileNotFoundError("Encrypted PDF artifact not found.")
-        envelope = target_path.read_bytes()
+        if st.st_size > self._max_envelope_bytes:
+            msg = (
+                f"Encrypted PDF artifact envelope ({st.st_size} bytes) exceeds maximum "
+                f"allowed ceiling ({self._max_envelope_bytes} bytes)."
+            )
+            raise DocumentArtifactIntegrityError(msg)
+
+        with target_path.open("rb") as handle:
+            fd_stat = os.fstat(handle.fileno())
+            if fd_stat.st_size > self._max_envelope_bytes:
+                msg = (
+                    f"Encrypted PDF artifact envelope ({fd_stat.st_size} bytes) exceeds maximum "
+                    f"allowed ceiling ({self._max_envelope_bytes} bytes)."
+                )
+                raise DocumentArtifactIntegrityError(msg)
+            envelope = handle.read(self._max_envelope_bytes + 1)
+
+        if len(envelope) > self._max_envelope_bytes:
+            raise DocumentArtifactIntegrityError(
+                "Encrypted PDF artifact envelope grew beyond maximum allowed ceiling during read."
+            )
         if len(envelope) <= _ENVELOPE_HEADER_BYTES + AES_GCM_TAG_BYTES:
             raise DocumentArtifactIntegrityError("Encrypted PDF artifact envelope is truncated.")
         stored_version = int.from_bytes(envelope[:2], byteorder="big")

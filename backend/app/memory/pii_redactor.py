@@ -11,9 +11,13 @@ _JWT_TOKEN_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za
 _BEARER_SECRET_RE = re.compile(r"(?i)\b(bearer)\s+([A-Za-z0-9._~+/-]{16,}=*)")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,128}\.[A-Za-z]{2,24}\b")
 _US_SSN_RE = re.compile(r"\b(?!000|666|9\d\d)\d{3}[- ](?!00)\d{2}[- ](?!0000)\d{4}\b")
-_IBAN_CANDIDATE_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
+_IBAN_CANDIDATE_RE = re.compile(
+    r"\b[A-Za-z]{2}\d{2}(?:[A-Za-z0-9]{11,30}|(?: [A-Za-z0-9]{1,4}){3,8})\b"
+)
 _TCKN_CANDIDATE_RE = re.compile(r"\b[1-9]\d{10}\b")
 _CC_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]?){13,18}\d\b")
+_E164_COMPACT_PHONE_RE = re.compile(r"(?<![\w+])\+[1-9]\d{6,14}\b")
+_INTL_GROUPED_PHONE_RE = re.compile(r"(?<![\w+])\+[1-9]\d{0,2}(?:[-\s]\d{2,4}){2,4}\b")
 _PHONE_CANDIDATE_RE = re.compile(
     r"(?<!\w)(?:\+\d{1,3}[-.\s]?)?(?:\(\d{2,4}\)|\d{2,4})[-.\s]\d{3,4}[-.\s]\d{3,4}(?!\w)"
 )
@@ -58,6 +62,19 @@ def _is_valid_iban(raw_iban: str) -> bool:
         else:
             return False
     return int("".join(numeric_parts)) % 97 == 1
+
+
+def _redact_iban_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    if " " not in raw:
+        return "[REDACTED_IBAN]" if _is_valid_iban(raw) else raw
+    groups = raw.split(" ")
+    for end_idx in range(len(groups), 1, -1):
+        prefix = "".join(groups[:end_idx])
+        if 15 <= len(prefix) <= 34 and _is_valid_iban(prefix):
+            tail = " ".join(groups[end_idx:])
+            return f"[REDACTED_IBAN] {tail}" if tail else "[REDACTED_IBAN]"
+    return raw
 
 
 def _apply_outside_placeholders(
@@ -108,7 +125,7 @@ def redact_query_pii(text: str) -> str:
     current = _apply_outside_placeholders(
         current,
         _IBAN_CANDIDATE_RE,
-        lambda m: "[REDACTED_IBAN]" if _is_valid_iban(m.group(0)) else m.group(0),
+        _redact_iban_match,
     )
     current = _apply_outside_placeholders(
         current,
@@ -121,6 +138,12 @@ def redact_query_pii(text: str) -> str:
         lambda m: "[REDACTED_TR_TCKN]" if _is_valid_tckn(m.group(0)) else m.group(0),
     )
     current = _apply_outside_placeholders(current, _US_SSN_RE, "[REDACTED_US_SSN]")
+    current = _apply_outside_placeholders(current, _E164_COMPACT_PHONE_RE, "[REDACTED_PHONE]")
+    current = _apply_outside_placeholders(
+        current,
+        _INTL_GROUPED_PHONE_RE,
+        lambda m: "[REDACTED_PHONE]" if sum(ch.isdigit() for ch in m.group(0)) >= 7 else m.group(0),
+    )
     current = _apply_outside_placeholders(
         current,
         _PHONE_CANDIDATE_RE,

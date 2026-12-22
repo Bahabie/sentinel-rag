@@ -110,8 +110,9 @@ def _derive_pure_hex_keys(
         or _HEX_64_RE.fullmatch(user_hex) is None
     ):
         raise ValueError("Failed to derive pure-hex Redis session memory keys.")
-    owner_key = f"{key_prefix}owner:{tenant_hex}:{session_hex}"
-    turns_key = f"{key_prefix}turns:{tenant_hex}:{user_hex}:{session_hex}"
+    cluster_tag = f"{{{tenant_hex}:{session_hex}}}"
+    owner_key = f"{key_prefix}owner:{cluster_tag}"
+    turns_key = f"{key_prefix}turns:{cluster_tag}:{user_hex}"
     return owner_key, turns_key, user_hex
 
 
@@ -134,6 +135,7 @@ class SessionMemoryStore:
         max_turns: int = 6,
         owns_client: bool = False,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
+        allow_missing_authorizer_for_tests: bool = False,
     ) -> None:
         cleaned_prefix = key_prefix.strip()
         if REDIS_KEY_PREFIX_PATTERN.fullmatch(cleaned_prefix) is None:
@@ -151,6 +153,7 @@ class SessionMemoryStore:
         self._max_turns = max_turns
         self._owns_client = owns_client
         self._session_factory = session_factory
+        self._allow_missing_authorizer_for_tests = bool(allow_missing_authorizer_for_tests)
 
     @classmethod
     def from_settings(
@@ -277,8 +280,13 @@ class SessionMemoryStore:
                 relation="viewer",
             )
             allowed_ids = set(authz_outcome.allowed_document_ids)
-        else:
+        elif self._allow_missing_authorizer_for_tests:
             allowed_ids = set(referenced_ids)
+        else:
+            logger.warning(
+                "SessionMemoryStore authorizer is unconfigured; failing closed on turn load."
+            )
+            return ()
 
         if not allowed_ids:
             return ()
@@ -396,6 +404,11 @@ class SessionMemoryStore:
             actor=actor,
             session_id=session_id,
         )
+        if self._authorizer is None and not self._allow_missing_authorizer_for_tests:
+            logger.warning(
+                "SessionMemoryStore.load_turns called with authorizer=None; failing closed."
+            )
+            return ()
         eval_client = cast(_RedisEvalClient, self._client)
         try:
             raw_res = await eval_client.eval(_LUA_LOAD_SESSION, 2, owner_key, turns_key, user_hex)
@@ -446,8 +459,8 @@ class SessionMemoryStore:
             return None
 
         redacted_query = redact_query_pii(raw_query.strip())[:_MAX_TURN_CHARS]
-        bounded_answer = scrubbed_answer.strip()[:_MAX_TURN_CHARS]
-        if not redacted_query:
+        bounded_answer = redact_query_pii(scrubbed_answer.strip())[:_MAX_TURN_CHARS]
+        if not redacted_query or not bounded_answer:
             return None
 
         eval_client = cast(_RedisEvalClient, self._client)

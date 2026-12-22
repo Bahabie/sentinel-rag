@@ -43,6 +43,7 @@ select = ["E", "F", "I", "B", "UP", "S", "ASYNC"]
 "backend/tests/**/*.py" = ["S101", "S105", "S106"]
 "worker/tests/**/*.py" = ["S101", "S105", "S106"]
 "evals/canaries/**/*.py" = ["S101", "S105", "S106"]
+"evals/ablation/test_*.py" = ["S101"]
 ".agents/skills/**/*.py" = ["S105", "S106"]
 
 [tool.mypy]

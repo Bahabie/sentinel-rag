@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-quality-and-offline-tests:
+    name: Python Lint, Types, Zero-Bloat & Offline Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Provision offline test .env from template
+        run: cp .env.example .env
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync lightweight backend & dev dependencies
+        run: |
+          uv sync --frozen --package sentinel-backend --group dev
+          uv pip install "hatchet-sdk>=1.12.0,<2.0.0"
+
+      - name: Enforce sentinel-backend zero-bloat dependency guard
+        run: |
+          ! uv tree --frozen --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'
+
+      - name: Run Ruff lint & format checks
+        run: |
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+
+      - name: Run strict Mypy static type checks
+        run: |
+          uv run --no-sync mypy backend/app worker/app evals/canaries evals/ablation
+
+      - name: Run zero-Docker offline unit tests & ablation harness
+        run: |
+          uv run --no-sync pytest \
+            backend/tests/test_authz_identifiers_and_model.py \
+            backend/tests/test_embeddings_and_qdrant_contract.py \
+            backend/tests/test_phase3b1_hardening.py \
+            backend/tests/test_reranker_and_expansion.py \
+            backend/tests/test_spotlighting_and_answer_api.py \
+            worker/tests/test_chunking_and_dedup.py \
+            worker/tests/test_normalization_and_hashing.py \
+            worker/tests/test_pii_crypto.py \
+            evals/ablation/test_ablation_metrics.py \
+            -k "not test_live_ and not live_scoring" \
+            -v
+          uv run --no-sync python -m evals.ablation.run_ablation --mode offline
+
+  web-quality-and-build:
+    name: Next.js 15 Typecheck, Lint & Production Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install web dependencies
+        run: pnpm --dir web install --frozen-lockfile
+
+      - name: Typecheck, lint, and build web workbench
+        run: |
+          pnpm --dir web typecheck
+          pnpm --dir web lint
+          pnpm --dir web build

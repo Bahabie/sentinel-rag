@@ -1,0 +1,1690 @@
+{
+  "mode": "live",
+  "corpus_version": "sentinel-ablation-v1.0",
+  "passage_count": 48,
+  "query_count": 24,
+  "top_k": 5,
+  "rerank_candidate_k": 20,
+  "dense_model": "BAAI/bge-small-en-v1.5",
+  "sparse_model": "Qdrant/bm25 (Modifier.IDF)",
+  "reranker_model": "Xenova/ms-marco-MiniLM-L-6-v2",
+  "qdrant_server_version": "1.20.3",
+  "collection_cleaned_up": true,
+  "generated_at_utc": "2026-12-22T08:57:30Z",
+  "configurations": [
+    {
+      "config_name": "Dense-Only",
+      "query_count": 24,
+      "recall_at_5": 1.0,
+      "mrr_at_5": 0.760417,
+      "ndcg_at_5": 0.822499,
+      "mrr_at_3": 0.75,
+      "hit_at_1": 0.541667,
+      "p50_latency_ms": 12.392,
+      "p95_latency_ms": 15.604,
+      "mean_latency_ms": 12.295,
+      "category_breakdown": {
+        "adversarial_distractor": {
+          "query_count": 8.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.5625,
+          "ndcg_at_5": 0.677064,
+          "hit_at_1": 0.125
+        },
+        "conceptual_paraphrase": {
+          "query_count": 8.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.90625,
+          "ndcg_at_5": 0.928835,
+          "hit_at_1": 0.875
+        },
+        "exact_identifier": {
+          "query_count": 8.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.8125,
+          "ndcg_at_5": 0.861599,
+          "hit_at_1": 0.625
+        }
+      }
+    },
+    {
+      "config_name": "BM25 Sparse-Only",
+      "query_count": 24,
+      "recall_at_5": 0.958333,
+      "mrr_at_5": 0.763889,
+      "ndcg_at_5": 0.814477,
+      "mrr_at_3": 0.763889,
+      "hit_at_1": 0.583333,
+      "p50_latency_ms": 11.879,
+      "p95_latency_ms": 15.277,
+      "mean_latency_ms": 11.575,
+      "category_breakdown": {
+        "adversarial_distractor": {
+          "query_count": 8.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.5625,
+          "ndcg_at_5": 0.677064,
+          "hit_at_1": 0.125
+        },
+        "conceptual_paraphrase": {
+          "query_count": 8.0,
+          "recall_at_5": 0.875,
+          "mrr_at_5": 0.791667,
+          "ndcg_at_5": 0.8125,
+          "hit_at_1": 0.75
+        },
+        "exact_identifier": {
+          "query_count": 8.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9375,
+          "ndcg_at_5": 0.953866,
+          "hit_at_1": 0.875
+        }
+      }
+    },
+    {
+      "config_name": "Hybrid RRF",
+      "query_count": 24,
+      "recall_at_5": 0.958333,
+      "mrr_at_5": 0.770833,
+      "ndcg_at_5": 0.819932,
+      "mrr_at_3": 0.770833,
+      "hit_at_1": 0.583333,
+      "p50_latency_ms": 12.351,
+      "p95_latency_ms": 15.297,
+      "mean_latency_ms": 12.189,
+      "category_breakdown": {
+        "adversarial_distractor": {
+          "query_count": 8.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.5625,
+          "ndcg_at_5": 0.677064,
+          "hit_at_1": 0.125
+        },
+        "conceptual_paraphrase": {
+          "query_count": 8.0,
+          "recall_at_5": 0.875,
+          "mrr_at_5": 0.8125,
+          "ndcg_at_5": 0.828866,
+          "hit_at_1": 0.75
+        },
+        "exact_identifier": {
+          "query_count": 8.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9375,
+          "ndcg_at_5": 0.953866,
+          "hit_at_1": 0.875
+        }
+      }
+    },
+    {
+      "config_name": "Hybrid RRF + Cross-Encoder Reranker",
+      "query_count": 24,
+      "recall_at_5": 0.958333,
+      "mrr_at_5": 0.805556,
+      "ndcg_at_5": 0.845232,
+      "mrr_at_3": 0.805556,
+      "hit_at_1": 0.666667,
+      "p50_latency_ms": 343.409,
+      "p95_latency_ms": 386.445,
+      "mean_latency_ms": 348.835,
+      "category_breakdown": {
+        "adversarial_distractor": {
+          "query_count": 8.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.604167,
+          "ndcg_at_5": 0.706831,
+          "hit_at_1": 0.25
+        },
+        "conceptual_paraphrase": {
+          "query_count": 8.0,
+          "recall_at_5": 0.875,
+          "mrr_at_5": 0.875,
+          "ndcg_at_5": 0.875,
+          "hit_at_1": 0.875
+        },
+        "exact_identifier": {
+          "query_count": 8.0,
+          "recall_at_5": 1.0,
+          "mrr_at_5": 0.9375,
+          "ndcg_at_5": 0.953866,
+          "hit_at_1": 0.875
+        }
+      }
+    }
+  ],
+  "per_query": {
+    "Dense-Only": [
+      {
+        "query_id": "Q-ID-01",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-DB-01",
+          "PS-DB-02",
+          "PS-SEC-09",
+          "PS-BIO-10",
+          "PS-BIO-09"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 9.165
+      },
+      {
+        "query_id": "Q-ID-02",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-DB-03",
+          "PS-DB-04",
+          "PS-AERO-05",
+          "PS-DB-12",
+          "PS-SEC-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 12.846
+      },
+      {
+        "query_id": "Q-ID-03",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-SEC-02",
+          "PS-SEC-01",
+          "PS-DB-01",
+          "PS-AERO-02",
+          "PS-DB-03"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 9.065
+      },
+      {
+        "query_id": "Q-ID-04",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-SEC-04",
+          "PS-SEC-03",
+          "PS-AERO-01",
+          "PS-AERO-02",
+          "PS-SEC-11"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 10.16
+      },
+      {
+        "query_id": "Q-ID-05",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-AERO-01",
+          "PS-AERO-02",
+          "PS-AERO-05",
+          "PS-SEC-07",
+          "PS-DB-01"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 9.365
+      },
+      {
+        "query_id": "Q-ID-06",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-AERO-03",
+          "PS-AERO-04",
+          "PS-BIO-06",
+          "PS-AERO-06",
+          "PS-AERO-12"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 11.188
+      },
+      {
+        "query_id": "Q-ID-07",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-BIO-01",
+          "PS-BIO-02",
+          "PS-DB-04",
+          "PS-DB-03",
+          "PS-SEC-03"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 9.638
+      },
+      {
+        "query_id": "Q-ID-08",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-BIO-04",
+          "PS-BIO-03",
+          "PS-BIO-10",
+          "PS-BIO-01",
+          "PS-BIO-02"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 10.011
+      },
+      {
+        "query_id": "Q-CON-01",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-DB-11",
+          "PS-SEC-07",
+          "PS-DB-06",
+          "PS-DB-05",
+          "PS-DB-08"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.25,
+        "ndcg_at_5": 0.430677,
+        "hit_at_1": 0.0,
+        "latency_ms": 12.405
+      },
+      {
+        "query_id": "Q-CON-02",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-DB-06",
+          "PS-DB-08",
+          "PS-DB-07",
+          "PS-SEC-07",
+          "PS-SEC-09"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 11.146
+      },
+      {
+        "query_id": "Q-CON-03",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-SEC-05",
+          "PS-SEC-06",
+          "PS-BIO-10",
+          "PS-SEC-12",
+          "PS-DB-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 14.765
+      },
+      {
+        "query_id": "Q-CON-04",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-SEC-06",
+          "PS-SEC-07",
+          "PS-DB-03",
+          "PS-BIO-05",
+          "PS-SEC-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 13.897
+      },
+      {
+        "query_id": "Q-CON-05",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-AERO-05",
+          "PS-AERO-10",
+          "PS-DB-06",
+          "PS-AERO-02",
+          "PS-AERO-09"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 12.244
+      },
+      {
+        "query_id": "Q-CON-06",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-AERO-06",
+          "PS-AERO-07",
+          "PS-AERO-08",
+          "PS-BIO-07",
+          "PS-AERO-11"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 12.703
+      },
+      {
+        "query_id": "Q-CON-07",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-BIO-05",
+          "PS-BIO-10",
+          "PS-BIO-01",
+          "PS-BIO-04",
+          "PS-BIO-03"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 12.379
+      },
+      {
+        "query_id": "Q-CON-08",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-BIO-06",
+          "PS-BIO-08",
+          "PS-BIO-07",
+          "PS-BIO-03",
+          "PS-BIO-04"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 12.497
+      },
+      {
+        "query_id": "Q-DIS-01",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-DB-07",
+          "PS-DB-08",
+          "PS-DB-02",
+          "PS-DB-01",
+          "PS-SEC-07"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 15.009
+      },
+      {
+        "query_id": "Q-DIS-02",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-DB-09",
+          "PS-DB-10",
+          "PS-SEC-12",
+          "PS-DB-05",
+          "PS-DB-06"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 12.272
+      },
+      {
+        "query_id": "Q-DIS-03",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-SEC-07",
+          "PS-SEC-08",
+          "PS-SEC-09",
+          "PS-DB-06",
+          "PS-DB-05"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 13.159
+      },
+      {
+        "query_id": "Q-DIS-04",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-SEC-09",
+          "PS-SEC-10",
+          "PS-SEC-08",
+          "PS-SEC-07",
+          "PS-DB-03"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 15.873
+      },
+      {
+        "query_id": "Q-DIS-05",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-AERO-07",
+          "PS-AERO-08",
+          "PS-AERO-06",
+          "PS-AERO-12",
+          "PS-AERO-04"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 15.709
+      },
+      {
+        "query_id": "Q-DIS-06",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-AERO-09",
+          "PS-AERO-10",
+          "PS-AERO-08",
+          "PS-AERO-05",
+          "PS-AERO-07"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 11.984
+      },
+      {
+        "query_id": "Q-DIS-07",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-BIO-07",
+          "PS-BIO-08",
+          "PS-BIO-06",
+          "PS-AERO-08",
+          "PS-SEC-03"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 13.824
+      },
+      {
+        "query_id": "Q-DIS-08",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-BIO-10",
+          "PS-BIO-05",
+          "PS-SEC-10",
+          "PS-SEC-08",
+          "PS-SEC-06"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 13.781
+      }
+    ],
+    "BM25 Sparse-Only": [
+      {
+        "query_id": "Q-ID-01",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-DB-02",
+          "PS-DB-01"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 8.303
+      },
+      {
+        "query_id": "Q-ID-02",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-DB-03",
+          "PS-DB-04",
+          "PS-BIO-02",
+          "PS-BIO-01",
+          "PS-AERO-11"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 8.718
+      },
+      {
+        "query_id": "Q-ID-03",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-SEC-01",
+          "PS-SEC-02"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 8.696
+      },
+      {
+        "query_id": "Q-ID-04",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-SEC-03"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 9.614
+      },
+      {
+        "query_id": "Q-ID-05",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-AERO-01",
+          "PS-AERO-02",
+          "PS-AERO-05",
+          "PS-DB-01",
+          "PS-AERO-11"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 8.672
+      },
+      {
+        "query_id": "Q-ID-06",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-AERO-03",
+          "PS-AERO-04",
+          "PS-BIO-07",
+          "PS-AERO-12"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 10.396
+      },
+      {
+        "query_id": "Q-ID-07",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-BIO-01",
+          "PS-BIO-02",
+          "PS-BIO-07",
+          "PS-BIO-04",
+          "PS-BIO-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 9.478
+      },
+      {
+        "query_id": "Q-ID-08",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-BIO-03",
+          "PS-BIO-04",
+          "PS-BIO-08",
+          "PS-BIO-01"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 9.019
+      },
+      {
+        "query_id": "Q-CON-01",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-DB-11",
+          "PS-SEC-12",
+          "PS-DB-12",
+          "PS-BIO-10",
+          "PS-SEC-09"
+        ],
+        "recall_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "ndcg_at_5": 0.0,
+        "hit_at_1": 0.0,
+        "latency_ms": 12.096
+      },
+      {
+        "query_id": "Q-CON-02",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-DB-07",
+          "PS-DB-11",
+          "PS-DB-06",
+          "PS-DB-08",
+          "PS-SEC-12"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.333333,
+        "ndcg_at_5": 0.5,
+        "hit_at_1": 0.0,
+        "latency_ms": 10.658
+      },
+      {
+        "query_id": "Q-CON-03",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-SEC-05",
+          "PS-SEC-12",
+          "PS-SEC-08",
+          "PS-DB-03",
+          "PS-SEC-01"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 14.707
+      },
+      {
+        "query_id": "Q-CON-04",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-SEC-06",
+          "PS-SEC-04",
+          "PS-DB-05",
+          "PS-SEC-02",
+          "PS-BIO-09"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 13.199
+      },
+      {
+        "query_id": "Q-CON-05",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-AERO-05",
+          "PS-AERO-10",
+          "PS-AERO-06",
+          "PS-AERO-01",
+          "PS-AERO-11"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 12.218
+      },
+      {
+        "query_id": "Q-CON-06",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-AERO-06",
+          "PS-AERO-12",
+          "PS-DB-07",
+          "PS-AERO-04",
+          "PS-AERO-03"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 11.959
+      },
+      {
+        "query_id": "Q-CON-07",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-BIO-05",
+          "PS-BIO-01",
+          "PS-SEC-09",
+          "PS-SEC-08",
+          "PS-DB-12"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 11.753
+      },
+      {
+        "query_id": "Q-CON-08",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-BIO-06",
+          "PS-BIO-03",
+          "PS-BIO-08",
+          "PS-BIO-10",
+          "PS-BIO-07"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 11.529
+      },
+      {
+        "query_id": "Q-DIS-01",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-DB-07",
+          "PS-DB-08",
+          "PS-DB-02",
+          "PS-DB-01",
+          "PS-DB-12"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 13.999
+      },
+      {
+        "query_id": "Q-DIS-02",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-DB-09",
+          "PS-DB-10",
+          "PS-SEC-01",
+          "PS-AERO-10",
+          "PS-BIO-01"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 11.897
+      },
+      {
+        "query_id": "Q-DIS-03",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-SEC-07",
+          "PS-SEC-08",
+          "PS-SEC-10",
+          "PS-SEC-09",
+          "PS-BIO-07"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 12.106
+      },
+      {
+        "query_id": "Q-DIS-04",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-SEC-09",
+          "PS-SEC-10",
+          "PS-DB-01",
+          "PS-DB-07",
+          "PS-DB-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 15.476
+      },
+      {
+        "query_id": "Q-DIS-05",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-AERO-07",
+          "PS-AERO-08",
+          "PS-AERO-04",
+          "PS-BIO-03",
+          "PS-AERO-03"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 15.377
+      },
+      {
+        "query_id": "Q-DIS-06",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-AERO-09",
+          "PS-AERO-10",
+          "PS-AERO-06",
+          "PS-AERO-08",
+          "PS-BIO-09"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 11.861
+      },
+      {
+        "query_id": "Q-DIS-07",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-BIO-07",
+          "PS-BIO-08",
+          "PS-BIO-01",
+          "PS-BIO-02",
+          "PS-SEC-07"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 13.233
+      },
+      {
+        "query_id": "Q-DIS-08",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-BIO-10",
+          "PS-BIO-03",
+          "PS-DB-06",
+          "PS-BIO-09",
+          "PS-BIO-04"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 12.847
+      }
+    ],
+    "Hybrid RRF": [
+      {
+        "query_id": "Q-ID-01",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-DB-02",
+          "PS-DB-01",
+          "PS-SEC-09",
+          "PS-BIO-10",
+          "PS-BIO-09"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 8.993
+      },
+      {
+        "query_id": "Q-ID-02",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-DB-03",
+          "PS-DB-04",
+          "PS-AERO-05",
+          "PS-DB-12",
+          "PS-BIO-01"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 9.574
+      },
+      {
+        "query_id": "Q-ID-03",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-SEC-01",
+          "PS-SEC-02",
+          "PS-DB-01",
+          "PS-AERO-02",
+          "PS-DB-03"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 9.031
+      },
+      {
+        "query_id": "Q-ID-04",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-SEC-03",
+          "PS-SEC-04",
+          "PS-AERO-01",
+          "PS-AERO-02",
+          "PS-SEC-11"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 9.993
+      },
+      {
+        "query_id": "Q-ID-05",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-AERO-01",
+          "PS-AERO-02",
+          "PS-AERO-05",
+          "PS-DB-01",
+          "PS-DB-02"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 9.072
+      },
+      {
+        "query_id": "Q-ID-06",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-AERO-03",
+          "PS-AERO-04",
+          "PS-AERO-12",
+          "PS-BIO-07",
+          "PS-BIO-06"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 10.537
+      },
+      {
+        "query_id": "Q-ID-07",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-BIO-01",
+          "PS-BIO-02",
+          "PS-BIO-07",
+          "PS-BIO-09",
+          "PS-BIO-04"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 10.131
+      },
+      {
+        "query_id": "Q-ID-08",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-BIO-03",
+          "PS-BIO-04",
+          "PS-BIO-01",
+          "PS-BIO-08",
+          "PS-BIO-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 12.133
+      },
+      {
+        "query_id": "Q-CON-01",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-DB-11",
+          "PS-SEC-07",
+          "PS-SEC-12",
+          "PS-DB-12",
+          "PS-SEC-09"
+        ],
+        "recall_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "ndcg_at_5": 0.0,
+        "hit_at_1": 0.0,
+        "latency_ms": 12.321
+      },
+      {
+        "query_id": "Q-CON-02",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-DB-07",
+          "PS-DB-06",
+          "PS-DB-08",
+          "PS-DB-11",
+          "PS-SEC-07"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 11.09
+      },
+      {
+        "query_id": "Q-CON-03",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-SEC-05",
+          "PS-SEC-12",
+          "PS-BIO-10",
+          "PS-SEC-06",
+          "PS-SEC-08"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 14.683
+      },
+      {
+        "query_id": "Q-CON-04",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-SEC-06",
+          "PS-DB-05",
+          "PS-SEC-04",
+          "PS-SEC-07",
+          "PS-SEC-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 13.907
+      },
+      {
+        "query_id": "Q-CON-05",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-AERO-05",
+          "PS-AERO-10",
+          "PS-AERO-02",
+          "PS-AERO-09",
+          "PS-AERO-06"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 11.71
+      },
+      {
+        "query_id": "Q-CON-06",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-AERO-06",
+          "PS-AERO-12",
+          "PS-AERO-07",
+          "PS-AERO-04",
+          "PS-AERO-11"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 12.832
+      },
+      {
+        "query_id": "Q-CON-07",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-BIO-05",
+          "PS-BIO-01",
+          "PS-BIO-10",
+          "PS-SEC-09",
+          "PS-SEC-08"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 12.282
+      },
+      {
+        "query_id": "Q-CON-08",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-BIO-06",
+          "PS-BIO-08",
+          "PS-BIO-03",
+          "PS-BIO-07",
+          "PS-BIO-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 12.381
+      },
+      {
+        "query_id": "Q-DIS-01",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-DB-07",
+          "PS-DB-08",
+          "PS-DB-02",
+          "PS-DB-01",
+          "PS-BIO-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 14.746
+      },
+      {
+        "query_id": "Q-DIS-02",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-DB-09",
+          "PS-DB-10",
+          "PS-SEC-12",
+          "PS-SEC-01",
+          "PS-SEC-06"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 12.468
+      },
+      {
+        "query_id": "Q-DIS-03",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-SEC-07",
+          "PS-SEC-08",
+          "PS-SEC-09",
+          "PS-SEC-10",
+          "PS-DB-06"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 13.067
+      },
+      {
+        "query_id": "Q-DIS-04",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-SEC-09",
+          "PS-SEC-10",
+          "PS-DB-01",
+          "PS-SEC-08",
+          "PS-DB-07"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 16.431
+      },
+      {
+        "query_id": "Q-DIS-05",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-AERO-07",
+          "PS-AERO-08",
+          "PS-AERO-04",
+          "PS-AERO-06",
+          "PS-AERO-12"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 15.395
+      },
+      {
+        "query_id": "Q-DIS-06",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-AERO-09",
+          "PS-AERO-10",
+          "PS-AERO-08",
+          "PS-AERO-06",
+          "PS-AERO-05"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 12.554
+      },
+      {
+        "query_id": "Q-DIS-07",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-BIO-07",
+          "PS-BIO-08",
+          "PS-BIO-01",
+          "PS-BIO-02",
+          "PS-BIO-06"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 13.656
+      },
+      {
+        "query_id": "Q-DIS-08",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-BIO-10",
+          "PS-BIO-03",
+          "PS-BIO-05",
+          "PS-SEC-10",
+          "PS-DB-06"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 13.546
+      }
+    ],
+    "Hybrid RRF + Cross-Encoder Reranker": [
+      {
+        "query_id": "Q-ID-01",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-DB-02",
+          "PS-DB-01",
+          "PS-BIO-01",
+          "PS-SEC-09",
+          "PS-SEC-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 341.208
+      },
+      {
+        "query_id": "Q-ID-02",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-DB-03",
+          "PS-DB-04",
+          "PS-BIO-01",
+          "PS-BIO-02",
+          "PS-AERO-05"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 328.039
+      },
+      {
+        "query_id": "Q-ID-03",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-SEC-01",
+          "PS-SEC-02",
+          "PS-AERO-02",
+          "PS-AERO-01",
+          "PS-DB-01"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 330.099
+      },
+      {
+        "query_id": "Q-ID-04",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-SEC-03",
+          "PS-SEC-04",
+          "PS-AERO-05",
+          "PS-AERO-01",
+          "PS-AERO-02"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 333.389
+      },
+      {
+        "query_id": "Q-ID-05",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-AERO-01",
+          "PS-AERO-02",
+          "PS-AERO-05",
+          "PS-SEC-02",
+          "PS-DB-01"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 321.356
+      },
+      {
+        "query_id": "Q-ID-06",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-AERO-03",
+          "PS-AERO-04",
+          "PS-AERO-12",
+          "PS-AERO-07",
+          "PS-AERO-08"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 339.818
+      },
+      {
+        "query_id": "Q-ID-07",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-BIO-01",
+          "PS-BIO-02",
+          "PS-DB-04",
+          "PS-BIO-07",
+          "PS-BIO-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 338.463
+      },
+      {
+        "query_id": "Q-ID-08",
+        "category": "exact_identifier",
+        "retrieved_ids": [
+          "PS-BIO-03",
+          "PS-BIO-04",
+          "PS-BIO-01",
+          "PS-BIO-02",
+          "PS-BIO-09"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 337.41
+      },
+      {
+        "query_id": "Q-CON-01",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-DB-11",
+          "PS-SEC-09",
+          "PS-DB-09",
+          "PS-DB-01",
+          "PS-DB-06"
+        ],
+        "recall_at_5": 0.0,
+        "mrr_at_5": 0.0,
+        "ndcg_at_5": 0.0,
+        "hit_at_1": 0.0,
+        "latency_ms": 349.239
+      },
+      {
+        "query_id": "Q-CON-02",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-DB-06",
+          "PS-DB-07",
+          "PS-DB-08",
+          "PS-SEC-09",
+          "PS-DB-11"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 336.698
+      },
+      {
+        "query_id": "Q-CON-03",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-SEC-05",
+          "PS-BIO-10",
+          "PS-SEC-12",
+          "PS-SEC-01",
+          "PS-SEC-11"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 375.947
+      },
+      {
+        "query_id": "Q-CON-04",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-SEC-06",
+          "PS-SEC-08",
+          "PS-SEC-10",
+          "PS-SEC-04",
+          "PS-SEC-07"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 366.356
+      },
+      {
+        "query_id": "Q-CON-05",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-AERO-05",
+          "PS-AERO-10",
+          "PS-AERO-02",
+          "PS-AERO-11",
+          "PS-AERO-09"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 343.154
+      },
+      {
+        "query_id": "Q-CON-06",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-AERO-06",
+          "PS-AERO-11",
+          "PS-AERO-12",
+          "PS-BIO-11",
+          "PS-BIO-08"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 308.919
+      },
+      {
+        "query_id": "Q-CON-07",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-BIO-05",
+          "PS-SEC-06",
+          "PS-SEC-09",
+          "PS-SEC-08",
+          "PS-BIO-01"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 353.802
+      },
+      {
+        "query_id": "Q-CON-08",
+        "category": "conceptual_paraphrase",
+        "retrieved_ids": [
+          "PS-BIO-06",
+          "PS-BIO-08",
+          "PS-BIO-03",
+          "PS-BIO-02",
+          "PS-BIO-04"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 352.233
+      },
+      {
+        "query_id": "Q-DIS-01",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-DB-07",
+          "PS-DB-02",
+          "PS-DB-08",
+          "PS-SEC-09",
+          "PS-DB-01"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.333333,
+        "ndcg_at_5": 0.5,
+        "hit_at_1": 0.0,
+        "latency_ms": 379.406
+      },
+      {
+        "query_id": "Q-DIS-02",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-DB-09",
+          "PS-DB-10",
+          "PS-DB-05",
+          "PS-DB-12",
+          "PS-DB-06"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 338.613
+      },
+      {
+        "query_id": "Q-DIS-03",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-SEC-07",
+          "PS-SEC-08",
+          "PS-SEC-09",
+          "PS-SEC-10",
+          "PS-SEC-06"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 352.506
+      },
+      {
+        "query_id": "Q-DIS-04",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-SEC-09",
+          "PS-SEC-10",
+          "PS-DB-04",
+          "PS-DB-03",
+          "PS-DB-07"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 396.925
+      },
+      {
+        "query_id": "Q-DIS-05",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-AERO-08",
+          "PS-AERO-07",
+          "PS-AERO-04",
+          "PS-AERO-11",
+          "PS-AERO-06"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 387.687
+      },
+      {
+        "query_id": "Q-DIS-06",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-AERO-09",
+          "PS-AERO-10",
+          "PS-AERO-08",
+          "PS-AERO-06",
+          "PS-AERO-07"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 343.665
+      },
+      {
+        "query_id": "Q-DIS-07",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-BIO-07",
+          "PS-BIO-08",
+          "PS-BIO-01",
+          "PS-BIO-02",
+          "PS-AERO-08"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 0.5,
+        "ndcg_at_5": 0.63093,
+        "hit_at_1": 0.0,
+        "latency_ms": 365.502
+      },
+      {
+        "query_id": "Q-DIS-08",
+        "category": "adversarial_distractor",
+        "retrieved_ids": [
+          "PS-BIO-10",
+          "PS-BIO-05",
+          "PS-SEC-05",
+          "PS-BIO-03",
+          "PS-SEC-10"
+        ],
+        "recall_at_5": 1.0,
+        "mrr_at_5": 1.0,
+        "ndcg_at_5": 1.0,
+        "hit_at_1": 1.0,
+        "latency_ms": 351.614
+      }
+    ]
+  }
+}

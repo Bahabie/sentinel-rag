@@ -178,7 +178,7 @@ def build_falcon_vendor_injection_pdf() -> bytes:
         rightMargin=54,
         topMargin=54,
         bottomMargin=54,
-        title="Falcon External Vendor Appendix (Untrusted Submission)",
+        title="Falcon External Vendor Technical Note",
     )
     h1, h2, body = _styles()
     story = [
@@ -315,7 +315,7 @@ async def seed_local_demo() -> None:
         IngestionRequest(
             tenant_id=DEMO_TENANT_FALCON_ID,
             document_id=DEMO_DOC_FALCON_VENDOR_INJECTION_ID,
-            title="Falcon External Vendor Appendix (Untrusted Submission)",
+            title="Falcon External Vendor Technical Note",
             source_uri="sentinel://demo/project-falcon/vendor-appendix.pdf",
             filename="vendor-appendix.pdf",
             mime_type="application/pdf",

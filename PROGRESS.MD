@@ -171,9 +171,17 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
   - Built 2-pane industrial security workbench (`TopSecurityBar`, `QueryAndCorpusPane`, `PdfGroundingViewer`): persona switcher (`PROJECT-FALCON` Alice/Alex vs `PROJECT-ORION` Bob), one-click live 0-ms OpenFGA `viewer` tuple grant/revoke toggle, 5 seeded verification probes, multi-turn `session_id` & `use_cache` toggles, clickable inline `[k]` citation chips, monospace security telemetry (`cache_hit`, `acl_scope_hash_prefix`, `spotlighting_applied`, `synthesizer_model`), exact `[0, 1]` `CitationBBox` overlays distinguishing active vs supporting spans, and `PII_DETOKENIZE_ROLES`-gated `View Unredacted (Audited)` toggle.
   - Verification: `pnpm --dir web install`, `pnpm --dir web typecheck`, `pnpm --dir web lint`, and `pnpm --dir web build` all pass with zero errors or warnings.
 
-## Next Concrete Step — Phase 4C / Remaining Eval Deliverables (RAG Ablation Harness)
+### Phase 4C — RAG Retrieval Ablation Harness & GitHub Actions CI Pipeline (Completed — 2026-12-22)
+- **4-Way RAG Retrieval Ablation Harness (`evals/ablation/`)**:
+  - Authored `corpus.py` (`sentinel-ablation-v1.0`: 48 passages across 4 regulated/enterprise technical domains and 24 queries split evenly across `exact_identifier`, `conceptual_paraphrase`, and `adversarial_distractor` diagnostic slices), `metrics.py` (duplicate-safe `Recall@k`, `MRR@k`, exponential-gain `NDCG@k`, and linear-interpolated `p50`/`p95` latency), `run_ablation.py` (`--mode live` on temporary `sentinel_ablation_<hex>` Qdrant `v1.20.3` collection with guaranteed `finally:` deletion + `--mode offline` deterministic zero-Docker runner), and `test_ablation_metrics.py`.
+  - Measured live empirical results (`evals/ablation/BENCHMARK_RESULTS.md` & `benchmark_results.json`): `Dense-Only` (`Recall@5=1.0000`, `MRR@5=0.7604`, `NDCG@5=0.8225`, `p50=12.39 ms`, `p95=15.60 ms`), `BM25 Sparse-Only` (`Recall@5=0.9583`, `MRR@5=0.7639`, `NDCG@5=0.8145`, `p50=11.88 ms`, `p95=15.28 ms`), `Hybrid RRF` (`Recall@5=0.9583`, `MRR@5=0.7708`, `NDCG@5=0.8199`, `p50=12.35 ms`, `p95=15.30 ms`), and `Hybrid RRF + Cross-Encoder Reranker` (`Recall@5=0.9583`, `MRR@5=0.8056`, `NDCG@5=0.8452`, `Hit@1=0.6667`, `p50=343.41 ms`, `p95=386.44 ms`).
+- **GitHub Actions CI Workflow (`.github/workflows/ci.yml`) & Demo Title Polish (`scripts/seed_demo.py`)**:
+  - Configured minimal-permission (`contents: read`), concurrency-cancelling two-job workflow: `python-quality-and-offline-tests` (`uv sync --frozen --package sentinel-backend --group dev` + lightweight `hatchet-sdk` avoiding multi-GB Linux `docling`/`torch`/`nvidia-*` wheels, `sentinel-backend` zero-bloat tree guard, `ruff check` + `ruff format --check`, `mypy --strict` across `backend/app worker/app evals/canaries evals/ablation`, and 90+ zero-Docker offline unit tests + `--mode offline` ablation run) and `web-quality-and-build` (Node 22 + `pnpm` v10 `--frozen-lockfile`, `typecheck`, `lint`, and `build`).
+  - Updated `scripts/seed_demo.py` untrusted vendor document title to `"Falcon External Vendor Technical Note"` while keeping body PII redactions and the indirect prompt-injection footnote intact.
+
+## Next Concrete Step — Read-Only Optimization Audit & Release Readiness
 - **In-Scope Deliverables**:
-  - Full RAG retrieval ablation matrix (`Dense`, `BM25`, `Hybrid RRF`, `Contextual Hybrid`, `+ Cross-Encoder Reranker`) and DeepEval/RAGAS faithfulness/recall suite (`evals/`).
+  - Execute read-only `optimization-audit` recording performance, scalability, cost, and dead-code findings in `OPTIMIZATIONS.md`.
 
 ## Local Runtime Quick Reference
 
@@ -193,12 +201,13 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
 
 ### Validation Commands
 ```bash
-! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton'
+! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'
 uv run alembic -c backend/alembic.ini upgrade head
 uv run python .agents/skills/rls-audit/check_rls.py
 uv run pytest backend/tests worker/tests -v
-uv run pytest evals/canaries/ -v
+uv run pytest evals/canaries/ evals/ablation/test_ablation_metrics.py -v
+uv run python -m evals.ablation.run_ablation --mode live
 RUN_LIVE_HATCHET_TESTS=1 uv run pytest worker/tests/test_ingestion_workflow.py -v
-uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries
-pnpm --dir web typecheck && pnpm --dir web build
+uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries evals/ablation
+pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build
 ```

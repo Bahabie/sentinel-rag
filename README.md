@@ -1,5 +1,7 @@
 # Sentinel RAG
 
+[![CI](https://github.com/Bahabie/sentinel-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/Bahabie/sentinel-rag/actions/workflows/ci.yml)
+
 Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineered around defense-in-depth tenant isolation across PostgreSQL 17 Row-Level Security (RLS), PgBouncer transaction pooling, Microsoft Presidio local PII pseudonymization, Hatchet v1 durable DAG orchestration, Qdrant tiered multitenancy, OpenFGA ReBAC, and RediSearch `@acl_scope_hash` semantic caching.
 
 ## Current Status
@@ -15,7 +17,7 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 | **Phase 3B.1** | Post-audit hardening: strict Redis TLS verification, isolated ONNX executors with bounded concurrency gates, ULID-validated OpenFGA paths, finite-float/zero-norm guards, RediSearch schema verification, mid-flight cache-write skip | **Completed** |
 | **Phase 4A** | Spotlighting Answer Synthesis (`POST /api/v1/answer`), Pure-Hex Redis Session Memory, Authorized PDF Page Rendering with Visual PII Redaction Overlays, 8 Isolation Canaries & Local Demo Seed (ADR-009) | **Completed** |
 | **Phase 4B** | Visual Demo Web UI (`web/` with Next.js 15, `[0,1]` PDF BBox Highlights, Authenticated PII-Redacted PNG Viewer & Live 0-ms OpenFGA ACL Revocation Toggle) | **Completed** |
-| **Phase 4C** | RAG Retrieval Ablation Matrix & Grounded Faithfulness Evaluation Harness (`evals/`) | Planned |
+| **Phase 4C** | 4-Way RAG Retrieval Ablation Harness (`evals/ablation/`) & GitHub Actions CI Pipeline (`.github/workflows/ci.yml`) | **Completed** |
 
 ## Phase 1–4A Architecture Highlights
 
@@ -43,7 +45,26 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
   - `SessionMemoryStore` isolates multi-turn follow-up context under pure-hex `tenant_id` + `sha256(user_id)` + `session_id` Redis keys with atomic Lua ownership enforcement, `redact_query_pii` query sanitization, and live 0-ms OpenFGA `BatchCheck` re-verification of historical turns.
   - `EncryptedDocumentArtifactStore` seals source PDFs together with Presidio `[0, 1]` PII `redaction_bboxes` inside `0600` per-tenant AES-256-GCM `.data/documents/.../source.pdf.enc` bundles (purged on tombstone/erasure); `GET /api/v1/documents/{document_id}/pages/{page_no}` renders bounded PNGs via `pypdfium2` with solid black PII redaction masks by default (`?unredacted=true` gated by `PII_DETOKENIZE_ROLES` + pre-committed `AuditLog`).
 
-## Repository Layout (Verified Phase 1–4A)
+## Retrieval Ablation Results
+
+Measured empirically against Qdrant `v1.20.3` (`m=0`, `payload_m=16`, `is_tenant=True`) and local CPU/ONNX Runtime (`FastEmbedHybridEmbedder` + `FastEmbedCrossEncoderReranker`) over `sentinel-ablation-v1.0` (`48` technical passages across 4 domains, `24` diagnostic queries spanning exact identifiers, zero-overlap conceptual paraphrases, and adversarial distractors; full report in [`evals/ablation/BENCHMARK_RESULTS.md`](evals/ablation/BENCHMARK_RESULTS.md)):
+
+| Configuration | Recall@5 | MRR@5 | NDCG@5 | Hit@1 | p50 Latency (ms) | p95 Latency (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Dense-Only** (`BAAI/bge-small-en-v1.5`) | `1.0000` | `0.7604` | `0.8225` | `0.5417` | `12.39` | `15.60` |
+| **BM25 Sparse-Only** (`Qdrant/bm25` + `Modifier.IDF`) | `0.9583` | `0.7639` | `0.8145` | `0.5833` | `11.88` | `15.28` |
+| **Hybrid RRF** (Dense + BM25 RRF fusion) | `0.9583` | `0.7708` | `0.8199` | `0.5833` | `12.35` | `15.30` |
+| **Hybrid RRF + Cross-Encoder Reranker** (`Xenova/ms-marco-MiniLM-L-6-v2` ONNX) | `0.9583` | `0.8056` | `0.8452` | `0.6667` | `343.41` | `386.44` |
+
+```bash
+# Run live Qdrant + ONNX ablation benchmark (writes evals/ablation/BENCHMARK_RESULTS.md):
+uv run python -m evals.ablation.run_ablation --mode live
+
+# Run deterministic zero-Docker in-memory ablation verification:
+uv run python -m evals.ablation.run_ablation --mode offline
+```
+
+## Repository Layout (Verified Phase 1–4C)
 
 ```text
 .
@@ -51,6 +72,7 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 │   ├── hooks.json                          # PreToolUse / PostToolUse safety & ruff hooks
 │   ├── rules/                              # Scoped engineering & security rules
 │   └── skills/rls-audit/check_rls.py       # 7-table pg_catalog RLS, grant & SECURITY DEFINER verifier
+├── .github/workflows/ci.yml                # GitHub Actions CI (Python quality/offline tests + Next.js build)
 ├── backend/
 │   ├── alembic/                            # Async migration runner & migrations 0001..0003
 │   ├── app/
@@ -74,6 +96,7 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 │       └── init/01-init-roles-and-dbs.sh   # Cluster role & isolated database init script
 ├── docs/decisions/                         # MADR v4 ADRs (ADR-001 through ADR-009)
 ├── evals/
+│   ├── ablation/                           # 4-way retrieval ablation runner, IR metrics & BENCHMARK_RESULTS.md
 │   └── canaries/                           # Mandatory 8-test live PROJECT-FALCON vs PROJECT-ORION canaries
 ├── scripts/seed_demo.py                    # Idempotent local demo PDF & OpenFGA tuple seeder
 ├── web/                                    # Next.js 15 + React 19 + Tailwind v4 zero-trust visual grounding UI
@@ -120,22 +143,23 @@ uv sync
 uv run alembic -c backend/alembic.ini upgrade head
 ```
 
-### 3. Run Phase 1–3B Verification Gates
+### 3. Run Verification Gates
 ```bash
 # 1. PostgreSQL catalog, 7-table grant matrix & SECURITY DEFINER audit (must exit 0)
 uv run python .agents/skills/rls-audit/check_rls.py
 
 # 2. Full backend + worker unit, PgBouncer FORCE RLS, Qdrant, OpenFGA, Redis & Hatchet suites
-uv run pytest backend/tests worker/tests -v
+RUN_LIVE_HATCHET_TESTS=1 uv run pytest backend/tests worker/tests -v
 
-# 3. Mandatory 6-canary cross-tenant isolation suite (PROJECT-FALCON vs PROJECT-ORION)
+# 3. Mandatory 8-canary cross-tenant isolation suite (PROJECT-FALCON vs PROJECT-ORION)
 uv run pytest evals/canaries/ -v
 
-# 4. Lint, format, and strict static type checks
-uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries
+# 4. Lint, format, zero-bloat guard, and strict static type checks
+! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'
+uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries evals/ablation
 
-# 5. Frontend strict typecheck & production build
-pnpm --dir web typecheck && pnpm --dir web build
+# 5. Frontend strict typecheck, lint & production build
+pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build
 ```
 
 ### 4. Run the Live Visual Demo

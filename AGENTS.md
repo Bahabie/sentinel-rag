@@ -22,8 +22,8 @@
 Run only the checks relevant to modified areas before reporting completion:
 - Alembic migrations (when DB schema changes): `uv run alembic -c backend/alembic.ini upgrade head`
 - Python lint & format: `uv run ruff check . && uv run ruff format --check .`
-- Python types: `uv run mypy backend/app worker/app evals/canaries`
-- Dependency bloat guard: `! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton'`
+- Python types: `uv run mypy backend/app worker/app evals/canaries evals/ablation`
+- Dependency bloat guard: `! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'`
 - Unit & RLS integration tests: `RUN_LIVE_HATCHET_TESTS=1 uv run pytest backend/tests worker/tests`
 - RLS catalog audit (when DB schema changes): `uv run python .agents/skills/rls-audit/check_rls.py`
 - Cross-tenant canary suite (when retrieval, auth, or caching changes): `uv run pytest evals/canaries/`
@@ -39,6 +39,7 @@ Run only the checks relevant to modified areas before reporting completion:
 ## Important locations
 - `.agents/rules/` — Scoped rules (`postgres-rls.md`, `eval-and-testing.md`, `release-gate.md`)
 - `.agents/skills/` — Reusable procedures (`rls-audit`, `cross-tenant-canary`, `rag-ablation`, `adr-author`, `security-audit`, `optimization-audit`)
+- `.github/workflows/ci.yml` — GitHub Actions CI (Python lint/types/zero-bloat/offline unit tests + Next.js 15 typecheck/lint/build)
 - `backend/app/authz/` — OpenFGA client (ULID-validated paths), bootstrap, `BatchCheck`/`ListObjects` authorizer
 - `backend/app/retrieval/` — Qdrant hybrid store, ONNX embedder/reranker, parent expansion, `GroundedQueryService`
 - `backend/app/cache/` — `@acl_scope_hash` resolver and RediSearch semantic cache
@@ -50,6 +51,7 @@ Run only the checks relevant to modified areas before reporting completion:
 - `worker/app/` — Layout parsing (`parsers/`), offline Presidio PII vault (`pii/`), Parent-Child chunking (`chunking/`), intra-tenant SHA-256 dedup (`dedup/`), atomic lifecycle & Delete Circuit Breaker (`ingestion/`), and Hatchet v1 DAG + encrypted staging (`workflows/`)
 - `deploy/postgres/` — `init/` cluster bootstrap + `bootstrap/10-hatchet-db.sh` idempotent isolated DB/role provisioning (`migration_owner`, `app_user`, `openfga`, `hatchet`)
 - `evals/canaries/` — Mandatory 8-test cross-tenant isolation suite (`PROJECT-FALCON` vs `PROJECT-ORION`) with fault-isolated per-store teardown
+- `evals/ablation/` — 4-way RAG retrieval ablation runner (`Dense`, `BM25`, `Hybrid RRF`, `Hybrid RRF + ONNX Cross-Encoder`), IR metrics, and `BENCHMARK_RESULTS.md`
 - `scripts/seed_demo.py` & `scripts/antigravity/` — Idempotent local demo PDF/OpenFGA seeder and deterministic `PreToolUse` safety hooks
 - `web/` — Next.js 15 / React 19 / Tailwind CSS v4 Visual Demo UI for `[0, 1]` PDF `CitationBBox` grounding, authenticated PII-redacted page rendering, and live 0-ms OpenFGA revocation
 

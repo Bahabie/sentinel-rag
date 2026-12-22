@@ -13,6 +13,10 @@
 - **Pinned security baselines**: Require `qdrant >= 1.20.0`, `pgvector >= 0.8.7` (if enabled), and pinned Docker image tags. Never use `:latest`.
 - **Secrets & PII**: Never hardcode credentials or log raw PII/prompt contents in production traces. Scrub PII locally through Microsoft Presidio **before chunking** (`worker/app/pii/`), pass only IDs/hashes/`StagedArtifactRef`s through Hatchet (`EncryptedStagingStore`), mask PII `[0, 1]` `redaction_bboxes` with solid black overlays on rendered PDF pages by default (`?unredacted=true` gated by `PII_DETOKENIZE_ROLES` + pre-committed `AuditLog`), scrub structured query PII before writing Redis session memory, and execute vault erasure exclusively through `public.erase_pii_vault_entries`.
 - **Spotlighting & session memory**: Wrap untrusted retrieved citations in Microsoft-style Spotlighting (`\u02c6` token datamarking + per-request 128-bit hex XML fences + $O(N)$ injection quarantine) before synthesis. Namespace Redis session memory via pure-hex `tenant_id` + `sha256(user_id)` + `session_id` with atomic Lua owner checks, bypass shared `@acl_scope_hash` semantic cache on multi-turn follow-ups (`prior_turns` non-empty), and re-verify historical `cited_document_ids` via live OpenFGA `BatchCheck` + `FORCE RLS`.
+- **Frontend zero-trust UI (`web/`)**:
+  - Keep demo/client JWTs strictly in React in-memory state — never `localStorage`, `sessionStorage`, or cookies.
+  - Fetch authenticated PDF page PNGs via `fetch()` with `Authorization: Bearer` into `Blob` object URLs and revoke them via `URL.revokeObjectURL` on cleanup/change (never pass tokens in `<img src>` URLs).
+  - Render all synthesized answer and citation text safely as React text nodes (zero `dangerouslySetInnerHTML`).
 
 ## Validation before finishing
 Run only the checks relevant to modified areas before reporting completion:
@@ -23,7 +27,7 @@ Run only the checks relevant to modified areas before reporting completion:
 - Unit & RLS integration tests: `RUN_LIVE_HATCHET_TESTS=1 uv run pytest backend/tests worker/tests`
 - RLS catalog audit (when DB schema changes): `uv run python .agents/skills/rls-audit/check_rls.py`
 - Cross-tenant canary suite (when retrieval, auth, or caching changes): `uv run pytest evals/canaries/`
-- Frontend build (when `web/` changes): `pnpm --dir web typecheck && pnpm --dir web build`
+- Frontend build (when `web/` changes): `pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build`
 
 ## Repo-specific conventions
 - **Commits**: Use Conventional Commits (`feat:`, `fix:`, `sec:`, `perf:`, `docs:`, `chore:`).
@@ -47,6 +51,7 @@ Run only the checks relevant to modified areas before reporting completion:
 - `deploy/postgres/` — `init/` cluster bootstrap + `bootstrap/10-hatchet-db.sh` idempotent isolated DB/role provisioning (`migration_owner`, `app_user`, `openfga`, `hatchet`)
 - `evals/canaries/` — Mandatory 8-test cross-tenant isolation suite (`PROJECT-FALCON` vs `PROJECT-ORION`) with fault-isolated per-store teardown
 - `scripts/seed_demo.py` & `scripts/antigravity/` — Idempotent local demo PDF/OpenFGA seeder and deterministic `PreToolUse` safety hooks
+- `web/` — Next.js 15 / React 19 / Tailwind CSS v4 Visual Demo UI for `[0, 1]` PDF `CitationBBox` grounding, authenticated PII-redacted page rendering, and live 0-ms OpenFGA revocation
 
 ## Change safety rules
 - Proceed freely with local, reversible actions (reading files, editing code, running tests/linters).
@@ -63,6 +68,10 @@ Run only the checks relevant to modified areas before reporting completion:
 - Never deduplicate vectors across different tenants; SHA-256 content deduplication is strictly intra-tenant.
 - Ingestion writes and `DOCUMENT_DELETED` tombstones share `acquire_document_lock` (`pg_advisory_xact_lock`); test teardowns must clear `documents.active_version_*` before deleting `document_versions` (`ON DELETE RESTRICT`).
 - `/docker-entrypoint-initdb.d/` scripts run only when a Postgres volume is first initialized; use idempotent `deploy/postgres/bootstrap/` jobs for isolated service databases on existing volumes.
+- `pypdfium2` is not thread-safe: keep AEAD decrypt + PDF page rasterization serialized on a dedicated single-worker `ThreadPoolExecutor(max_workers=1)`, acquire per-tenant and global concurrency gates **before** decrypting `source.pdf.enc`, and release semaphores via `worker_future.add_done_callback(...)` (`loop.call_soon_threadsafe`) so cancelled HTTP requests never free slots while PDFium is still executing.
+- `GET /api/v1/documents` defaults to `authorized_only=True` (filtered via live OpenFGA `ListObjects`); `authorized_only=false` is restricted strictly to callers holding `"admin"` in `actor.roles` (`403` otherwise).
+- Local `GET /api/v1/demo/bootstrap` requires `TrustedHostMiddleware` loopback host validation and header `X-Sentinel-Demo: 1` (exposed in `CORSMiddleware` `allow_headers`) alongside `ENVIRONMENT=local` and `ENABLE_LOCAL_DEMO_ROUTES=true`.
+- Next.js App Router SSR pre-renders `"use client"` components on the server: never call `crypto.randomUUID()` during initial render; initialize client UUIDs to `""` and populate inside `useEffect` (with lazy submit fallback) to prevent hydration mismatches.
 
 ## Phase 3A/3B gotchas
 - OpenFGA object IDs must use `/` (`document:<tid>/<did>`); `:` inside the ID is ambiguous. `ListObjects` is capped near 1000 results, so treat `>= max_acl_docs` as cache-ineligible rather than hashing a truncated scope.

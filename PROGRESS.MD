@@ -164,9 +164,15 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
 - **PII Redaction, Redis Session Memory & Spotlighting Hardening (M5, L1, L2, L6, L7, L9)**: Extended linear-time `redact_query_pii` to scrub spaced/lowercase IBANs and separator-free E.164 phone numbers (`+905551234567`), applied PII redaction to `scrubbed_answer` prior to Redis persistence, failed closed (`return ()`) in `SessionMemoryStore.load_turns` when `authorizer is None` outside test overrides, added shared `{<tenant_hex>:<session_hex>}` Redis Cluster hash tags to owner/turns keys, normalized NFKC + stripped Unicode `Cf` format chars + quarantined metadata (`document_title`, `section_path`) in `SpotlightingEngine`, and stripped Markdown images, HTML `<img>` tags, and raw `http(s)://` exfiltration URLs in `verify_synthesized_output`.
 - **Canaries 07–08 & Regression Coverage**: Strengthened Canary 07 (quarantined span assertions, fence/datamark neutralization checks, retrieval vs quarantine negative controls, mocked `OpenAICompatibleSynthesizer` leak/exfil checks), Canary 08 (full cursor-loop Redis `SCAN`, spaced IBAN + E.164 PII checks, Turn-2 semantic cache bypass, live post-revocation `/api/v1/answer` refusal), and unit/API regression tests (`141 passed` across `backend/tests` + `worker/tests` including live Hatchet E2E; `8 passed` across `evals/canaries/`; zero warnings).
 
-## Next Concrete Step — Phase 4B (Visual Demo Web UI & RAG Ablation Harness)
-- **Phase 4B In-Scope Deliverables**:
-  - Visual Demo Web UI (`web/`) in Next.js/React rendering authorized PDF pages (`GET /api/v1/documents/{id}/pages/{page_no}`), overlaying `[0, 1]` citation `bboxes` from `POST /api/v1/answer` (`citation_map`), supporting multi-turn `session_id` chat, persona switching (`Alice` / `Alex` / `Bob`), and live 0-ms OpenFGA `viewer` revocation toggle.
+### Phase 4B — Visual Demo Web UI (Completed — 2026-12-22)
+- **Next.js 15 / React 19 / Tailwind CSS v4 Zero-Trust Workbench (`web/`)**:
+  - Scaffolded strict TypeScript (`strict: true`, `noUncheckedIndexedAccess: true`) Next.js 15 App Router workspace managed via `pnpm` with security response headers (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`) and zero external font or asset egress.
+  - Implemented typed zero-trust API client (`web/src/lib/types.ts`, `web/src/lib/api.ts`) matching `backend/app/api/{schemas,routes,document_routes,demo_routes}.py` 100%, keeping minted demo JWTs strictly in React memory (zero `localStorage`/`sessionStorage`/cookies), fetching authenticated PDF page PNGs via `Authorization: Bearer` into revocable `Blob` object URLs (`URL.revokeObjectURL` on cleanup), and rendering all answer/citation text as React text nodes (zero `dangerouslySetInnerHTML`).
+  - Built 2-pane industrial security workbench (`TopSecurityBar`, `QueryAndCorpusPane`, `PdfGroundingViewer`): persona switcher (`PROJECT-FALCON` Alice/Alex vs `PROJECT-ORION` Bob), one-click live 0-ms OpenFGA `viewer` tuple grant/revoke toggle, 5 seeded verification probes, multi-turn `session_id` & `use_cache` toggles, clickable inline `[k]` citation chips, monospace security telemetry (`cache_hit`, `acl_scope_hash_prefix`, `spotlighting_applied`, `synthesizer_model`), exact `[0, 1]` `CitationBBox` overlays distinguishing active vs supporting spans, and `PII_DETOKENIZE_ROLES`-gated `View Unredacted (Audited)` toggle.
+  - Verification: `pnpm --dir web install`, `pnpm --dir web typecheck`, `pnpm --dir web lint`, and `pnpm --dir web build` all pass with zero errors or warnings.
+
+## Next Concrete Step — Phase 4C / Remaining Eval Deliverables (RAG Ablation Harness)
+- **In-Scope Deliverables**:
   - Full RAG retrieval ablation matrix (`Dense`, `BM25`, `Hybrid RRF`, `Contextual Hybrid`, `+ Cross-Encoder Reranker`) and DeepEval/RAGAS faithfulness/recall suite (`evals/`).
 
 ## Local Runtime Quick Reference
@@ -194,4 +200,5 @@ uv run pytest backend/tests worker/tests -v
 uv run pytest evals/canaries/ -v
 RUN_LIVE_HATCHET_TESTS=1 uv run pytest worker/tests/test_ingestion_workflow.py -v
 uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries
+pnpm --dir web typecheck && pnpm --dir web build
 ```

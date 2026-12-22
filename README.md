@@ -14,7 +14,8 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 | **Phase 3B** | Post-Authz ONNX Cross-Encoder Reranker, `FORCE RLS` Parent-Child Expansion, `POST /api/v1/query` `[0,1]` Visual Citations, RediSearch 4-TAG `@acl_scope_hash` Cache & 6 Isolation Canaries (ADR-008) | **Completed** |
 | **Phase 3B.1** | Post-audit hardening: strict Redis TLS verification, isolated ONNX executors with bounded concurrency gates, ULID-validated OpenFGA paths, finite-float/zero-norm guards, RediSearch schema verification, mid-flight cache-write skip | **Completed** |
 | **Phase 4A** | Spotlighting Answer Synthesis (`POST /api/v1/answer`), Pure-Hex Redis Session Memory, Authorized PDF Page Rendering with Visual PII Redaction Overlays, 8 Isolation Canaries & Local Demo Seed (ADR-009) | **Completed** |
-| **Phase 4B** | Visual Demo Web UI (`web/` with `[0,1]` PDF BBox Highlights & Live 0-ms ACL Revocation Toggle) & RAG Ablation Harness | Planned |
+| **Phase 4B** | Visual Demo Web UI (`web/` with Next.js 15, `[0,1]` PDF BBox Highlights, Authenticated PII-Redacted PNG Viewer & Live 0-ms OpenFGA ACL Revocation Toggle) | **Completed** |
+| **Phase 4C** | RAG Retrieval Ablation Matrix & Grounded Faithfulness Evaluation Harness (`evals/`) | Planned |
 
 ## Phase 1–4A Architecture Highlights
 
@@ -75,6 +76,11 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineere
 ├── evals/
 │   └── canaries/                           # Mandatory 8-test live PROJECT-FALCON vs PROJECT-ORION canaries
 ├── scripts/seed_demo.py                    # Idempotent local demo PDF & OpenFGA tuple seeder
+├── web/                                    # Next.js 15 + React 19 + Tailwind v4 zero-trust visual grounding UI
+│   └── src/
+│       ├── app/{layout.tsx,page.tsx,globals.css}
+│       ├── components/{TopSecurityBar.tsx,QueryAndCorpusPane.tsx,PdfGroundingViewer.tsx}
+│       └── lib/{api.ts,types.ts}
 ├── worker/
 │   ├── app/
 │   │   ├── chunking/                       # Section-bounded Parent-Child chunker & ContextEnricher
@@ -127,7 +133,28 @@ uv run pytest evals/canaries/ -v
 
 # 4. Lint, format, and strict static type checks
 uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries
+
+# 5. Frontend strict typecheck & production build
+pnpm --dir web typecheck && pnpm --dir web build
 ```
+
+### 4. Run the Live Visual Demo
+
+With the local container stack running (`docker compose up -d --wait`) and migrations applied (`uv run alembic -c backend/alembic.ini upgrade head`):
+
+```bash
+# 1. Seed deterministic PROJECT-FALCON & PROJECT-ORION demo PDFs, Presidio PII masks, and OpenFGA tuples
+uv run python scripts/seed_demo.py
+
+# 2. Start the FastAPI backend on loopback with local demo persona & ACL toggle routes enabled
+ENABLE_LOCAL_DEMO_ROUTES=true uv run uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+
+# 3. In a second terminal, install frontend dependencies (first run) and launch the workbench on http://localhost:3000
+pnpm --dir web install
+pnpm --dir web dev
+```
+
+Open `http://localhost:3000` (`http://localhost:3000` matches `CORS_ALLOWED_ORIGINS` while `NEXT_PUBLIC_API_BASE_URL` defaults to `http://127.0.0.1:8000`) to switch across `PROJECT-FALCON` (`alice@falcon.example`, `alex.mercer@partner.example`) and `PROJECT-ORION` (`bob@orion.example`), inspect `[0, 1]` PDF bounding boxes and solid black PII redaction masks, and test live 0-ms OpenFGA `viewer` revocation on the restricted M&A memorandum.
 
 ## Architecture Decision Records
 

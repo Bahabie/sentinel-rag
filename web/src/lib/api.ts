@@ -1,0 +1,453 @@
+/**
+ * Zero-trust typed API client for Sentinel RAG Phase 4B Workbench.
+ *
+ * Security invariants:
+ * - Never persists JWTs to localStorage, sessionStorage, IndexedDB, or cookies.
+ * - Never passes bearer tokens in URL query parameters or <img src> attributes.
+ * - Sanitizes all HTTP / network error surfaces so raw stack traces or internal URLs are never echoed.
+ */
+
+import type {
+  AnswerRequest,
+  AnswerResponse,
+  DemoAclToggleRequest,
+  DemoAclToggleResponse,
+  DemoBootstrapResponse,
+  DocumentRead,
+} from "./types";
+
+const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const NIL_UUID = "00000000-0000-0000-0000-000000000000";
+
+export type ApiErrorCode =
+  | "unauthorized"
+  | "forbidden"
+  | "not_found"
+  | "payload_too_large"
+  | "validation"
+  | "rate_limited"
+  | "unavailable"
+  | "network"
+  | "unknown";
+
+export class ApiClientError extends Error {
+  public readonly status: number;
+  public readonly code: ApiErrorCode;
+  public readonly retryAfterSeconds: number | null;
+
+  public constructor(params: {
+    message: string;
+    status: number;
+    code: ApiErrorCode;
+    retryAfterSeconds?: number | null;
+  }) {
+    super(params.message);
+    this.name = "ApiClientError";
+    this.status = params.status;
+    this.code = params.code;
+    this.retryAfterSeconds = params.retryAfterSeconds ?? null;
+  }
+}
+
+export function getApiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+  if (
+    configured &&
+    (configured.startsWith("http://") || configured.startsWith("https://"))
+  ) {
+    return configured.replace(/\/+$/, "");
+  }
+  return DEFAULT_API_BASE_URL;
+}
+
+function parseRetryAfterSeconds(headerValue: string | null): number | null {
+  if (!headerValue) {
+    return null;
+  }
+  const parsed = Number.parseInt(headerValue.trim(), 10);
+  if (Number.isFinite(parsed) && parsed > 0 && parsed <= 3600) {
+    return parsed;
+  }
+  return null;
+}
+
+function sanitizeServerDetail(rawDetail: unknown): string | null {
+  if (typeof rawDetail !== "string") {
+    return null;
+  }
+  const singleLine = rawDetail.replace(/\s+/g, " ").trim();
+  if (!singleLine || singleLine.length > 220) {
+    return null;
+  }
+  // Never surface anything resembling a Python traceback or internal connection URI.
+  if (
+    /traceback|file "|postgresql:\/\/|redis:\/\/|rediss:\/\/|secret|password/i.test(
+      singleLine,
+    )
+  ) {
+    return null;
+  }
+  return singleLine;
+}
+
+async function toApiClientError(response: Response): Promise<ApiClientError> {
+  const status = response.status;
+  const retryAfterSeconds = parseRetryAfterSeconds(
+    response.headers.get("Retry-After"),
+  );
+
+  let serverDetail: string | null = null;
+  const contentType = response.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    try {
+      const body: unknown = await response.json();
+      if (typeof body === "object" && body !== null && "detail" in body) {
+        serverDetail = sanitizeServerDetail(
+          (body as { detail?: unknown }).detail,
+        );
+      }
+    } catch {
+      serverDetail = null;
+    }
+  }
+
+  switch (status) {
+    case 401:
+      return new ApiClientError({
+        status,
+        code: "unauthorized",
+        message:
+          serverDetail ??
+          "Session token expired or rejected (HTTP 401). Refresh demo credentials.",
+      });
+    case 403:
+      return new ApiClientError({
+        status,
+        code: "forbidden",
+        message:
+          serverDetail ??
+          "Access denied by zero-trust RBAC or OpenFGA authorization policy (HTTP 403).",
+      });
+    case 404:
+      return new ApiClientError({
+        status,
+        code: "not_found",
+        message:
+          serverDetail ??
+          "Requested endpoint or authorized document artifact was not found (HTTP 404).",
+      });
+    case 413:
+      return new ApiClientError({
+        status,
+        code: "payload_too_large",
+        message:
+          serverDetail ??
+          "PDF page exceeds bounded rasterization limits (HTTP 413).",
+      });
+    case 422:
+      return new ApiClientError({
+        status,
+        code: "validation",
+        message:
+          serverDetail ??
+          "Request payload failed strict boundary validation (HTTP 422).",
+      });
+    case 429:
+      return new ApiClientError({
+        status,
+        code: "rate_limited",
+        retryAfterSeconds: retryAfterSeconds ?? 1,
+        message:
+          retryAfterSeconds !== null
+            ? `Tenant concurrency gate saturated (HTTP 429). Retry after ${retryAfterSeconds}s.`
+            : (serverDetail ??
+              "Tenant concurrency gate saturated (HTTP 429). Retry shortly."),
+      });
+    case 503:
+      return new ApiClientError({
+        status,
+        code: "unavailable",
+        retryAfterSeconds,
+        message:
+          serverDetail ??
+          "Backend retrieval or rendering service is temporarily unavailable (HTTP 503).",
+      });
+    default:
+      return new ApiClientError({
+        status,
+        code: "unknown",
+        message: `Request failed with HTTP ${status}.`,
+      });
+  }
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof Error && error.name === "AbortError")
+  );
+}
+
+async function performRequest(
+  path: string,
+  init: RequestInit,
+): Promise<Response> {
+  const url = `${getApiBaseUrl()}${path}`;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...init,
+      cache: "no-store",
+      credentials: "omit",
+    });
+  } catch (error: unknown) {
+    if (isAbortError(error)) {
+      throw error;
+    }
+    throw new ApiClientError({
+      status: 0,
+      code: "network",
+      message:
+        "Unable to reach Sentinel RAG API at " +
+        getApiBaseUrl() +
+        ". Verify the FastAPI server is running with ENABLE_LOCAL_DEMO_ROUTES=true.",
+    });
+  }
+
+  if (!response.ok) {
+    throw await toApiClientError(response);
+  }
+  return response;
+}
+
+export async function fetchDemoBootstrap(options?: {
+  signal?: AbortSignal;
+}): Promise<DemoBootstrapResponse> {
+  const response = await performRequest("/api/v1/demo/bootstrap", {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      "X-Sentinel-Demo": "1",
+    },
+    signal: options?.signal,
+  });
+  return (await response.json()) as DemoBootstrapResponse;
+}
+
+export async function toggleDemoAcl(
+  adminToken: string,
+  payload: DemoAclToggleRequest,
+  options?: { signal?: AbortSignal },
+): Promise<DemoAclToggleResponse> {
+  const strictBody: DemoAclToggleRequest = {
+    document_id: payload.document_id,
+    target_user_id: payload.target_user_id,
+    grant: payload.grant,
+  };
+  const response = await performRequest("/api/v1/demo/acl/toggle", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify(strictBody),
+    signal: options?.signal,
+  });
+  return (await response.json()) as DemoAclToggleResponse;
+}
+
+export async function fetchAuthorizedDocuments(
+  token: string,
+  options?: { signal?: AbortSignal },
+): Promise<DocumentRead[]> {
+  const response = await performRequest(
+    "/api/v1/documents?authorized_only=true&limit=50",
+    {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as DocumentRead[];
+}
+
+export async function submitAnswer(
+  token: string,
+  payload: AnswerRequest,
+  options?: { signal?: AbortSignal },
+): Promise<AnswerResponse> {
+  const trimmedQuery = payload.query.normalize("NFC").trim();
+  if (!trimmedQuery) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Query must be non-empty.",
+    });
+  }
+
+  // Construct strictly schema-allowed fields (backend enforces ConfigDict(extra="forbid")).
+  const strictBody: {
+    query: string;
+    top_k: number;
+    rerank_top_n: number;
+    use_cache: boolean;
+    session_id?: string | null;
+  } = {
+    query: trimmedQuery,
+    top_k: payload.top_k ?? 20,
+    rerank_top_n: payload.rerank_top_n ?? 5,
+    use_cache: payload.use_cache ?? true,
+  };
+
+  if (payload.session_id !== undefined && payload.session_id !== null) {
+    if (
+      !UUID_PATTERN.test(payload.session_id) ||
+      payload.session_id.toLowerCase() === NIL_UUID
+    ) {
+      throw new ApiClientError({
+        status: 422,
+        code: "validation",
+        message: "session_id must be a valid non-nil UUID.",
+      });
+    }
+    strictBody.session_id = payload.session_id;
+  }
+
+  const response = await performRequest("/api/v1/answer", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(strictBody),
+    signal: options?.signal,
+  });
+  return (await response.json()) as AnswerResponse;
+}
+
+export async function fetchDocumentPageBlobUrl(
+  token: string,
+  documentId: string,
+  pageNo: number,
+  options?: {
+    dpi?: number;
+    unredacted?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<string> {
+  if (
+    !UUID_PATTERN.test(documentId) ||
+    documentId.toLowerCase() === NIL_UUID
+  ) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid document identifier.",
+    });
+  }
+  if (!Number.isInteger(pageNo) || pageNo < 1 || pageNo > 500) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Page number must be an integer between 1 and 500.",
+    });
+  }
+
+  const params = new URLSearchParams();
+  if (options?.dpi !== undefined) {
+    params.set("dpi", String(options.dpi));
+  }
+  if (options?.unredacted === true) {
+    params.set("unredacted", "true");
+  }
+  const querySuffix = params.toString() ? `?${params.toString()}` : "";
+  const path = `/api/v1/documents/${encodeURIComponent(documentId)}/pages/${pageNo}${querySuffix}`;
+
+  const response = await performRequest(path, {
+    method: "GET",
+    headers: {
+      Accept: "image/png",
+      Authorization: `Bearer ${token}`,
+    },
+    signal: options?.signal,
+  });
+
+  const contentType = response.headers.get("content-type") ?? "";
+  if (!contentType.startsWith("image/png")) {
+    throw new ApiClientError({
+      status: 503,
+      code: "unavailable",
+      message: "Unexpected content type returned for rendered PDF page.",
+    });
+  }
+
+  const blob = await response.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  if (options?.signal?.aborted) {
+    URL.revokeObjectURL(objectUrl);
+    throw new DOMException("Aborted", "AbortError");
+  }
+  return objectUrl;
+}
+
+export type AnswerSegment =
+  | { readonly kind: "text"; readonly text: string }
+  | {
+      readonly kind: "citation";
+      readonly indexKey: string;
+      readonly label: string;
+    };
+
+/**
+ * Splits synthesized answer text into plain text nodes and [k] citation tokens
+ * so everything renders safely as React elements without dangerouslySetInnerHTML.
+ */
+export function parseAnswerSegments(answer: string): AnswerSegment[] {
+  const parts = answer.split(/(\[\d+\])/g);
+  const segments: AnswerSegment[] = [];
+  for (const part of parts) {
+    if (!part) {
+      continue;
+    }
+    const match = /^\[(\d+)\]$/.exec(part);
+    const indexKey = match?.[1];
+    if (indexKey !== undefined) {
+      segments.push({
+        kind: "citation",
+        indexKey,
+        label: part,
+      });
+    } else {
+      segments.push({
+        kind: "text",
+        text: part,
+      });
+    }
+  }
+  return segments;
+}
+
+export function createSessionUuid(): string {
+  if (
+    typeof globalThis.crypto !== "undefined" &&
+    typeof globalThis.crypto.randomUUID === "function"
+  ) {
+    return globalThis.crypto.randomUUID();
+  }
+  // Standards-compliant RFC 4122 v4 fallback using CSPRNG bytes.
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(
+    "",
+  );
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}

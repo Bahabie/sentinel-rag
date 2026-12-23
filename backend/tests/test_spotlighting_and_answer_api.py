@@ -356,8 +356,9 @@ def test_phase4a_settings_cors_llm_ssrf_and_demo_route_guards() -> None:
         "redis_url": SecretStr(
             "rediss://:prod-redis-password-with-strong-entropy-48b!!@redis.prod.sentinel.internal:6379/0"
         ),
+        "cors_allowed_origins": "",
     }
-    valid_prod = Settings(**prod_kwargs)
+    valid_prod = Settings(_env_file=None, **prod_kwargs)
     assert valid_prod.resolved_cors_origins == ()
 
     for bad_llm_url in (
@@ -370,6 +371,7 @@ def test_phase4a_settings_cors_llm_ssrf_and_demo_route_guards() -> None:
     ):
         with pytest.raises(ValidationError):
             Settings(
+                _env_file=None,
                 **prod_kwargs,
                 synthesizer_backend="openai_compatible",
                 llm_api_base_url=bad_llm_url,

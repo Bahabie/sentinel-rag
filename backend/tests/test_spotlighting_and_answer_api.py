@@ -357,6 +357,7 @@ def test_phase4a_settings_cors_llm_ssrf_and_demo_route_guards() -> None:
             "rediss://:prod-redis-password-with-strong-entropy-48b!!@redis.prod.sentinel.internal:6379/0"
         ),
         "cors_allowed_origins": "",
+        "pii_vault_encryption_key": SecretStr("gGNXtvr73AFJsR2ITmuu+kOrU2a20VqAAACwvTpdGSI="),
     }
     valid_prod = Settings(_env_file=None, **prod_kwargs)
     assert valid_prod.resolved_cors_origins == ()

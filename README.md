@@ -2,52 +2,62 @@
 
 [![CI](https://github.com/Bahabie/sentinel-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/Bahabie/sentinel-rag/actions/workflows/ci.yml)
 
-Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform engineered around defense-in-depth tenant isolation across PostgreSQL 17 Row-Level Security (RLS), PgBouncer transaction pooling, Microsoft Presidio local PII pseudonymization, Hatchet v1 durable DAG orchestration, Qdrant tiered multitenancy, OpenFGA ReBAC, and RediSearch `@acl_scope_hash` semantic caching.
+Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform built for defense-in-depth tenant isolation across PostgreSQL 17 Row-Level Security (RLS), PgBouncer transaction pooling, Microsoft Presidio local PII pseudonymization, Hatchet v1 durable DAG orchestration, Qdrant tiered multitenancy, OpenFGA ReBAC, and RediSearch `@acl_scope_hash` semantic caching.
 
-## Current Status
+## Key Capabilities
 
-| Phase | Scope | Status |
-| :--- | :--- | :--- |
-| **Phase 0** | Monorepo scaffold, scoped rules, verification skills, safety hooks | **Completed** |
-| **Phase 1** | Zero-Trust Multi-Tenant Core (Pinned Docker stack, PgBouncer + Postgres 17 `FORCE RLS`, JWT ASGI middleware, RLS catalog audit, ADRs 001–003) | **Completed** |
-| **Phase 2A** | Layout Parsing & Chunking (IBM Docling `[0,1]` visual grounding BBoxes, section-bounded Parent-Child chunking, two-tier intra-tenant SHA-256 dedup, ADR-004) | **Completed** |
-| **Phase 2B** | PII Vault, Hatchet Durable DAG & Lifecycle Controls (Offline Presidio + HKDF/AES-256-GCM vault, Hatchet v1 `GROUP_ROUND_ROBIN` fair queueing, atomic `active_version` publish, tombstones & Delete Circuit Breaker, ADRs 005–006) | **Completed** |
-| **Phase 3A** | Tiered Qdrant Metadata-Only Hybrid Indexing (`m=0`, `payload_m=16`, `is_tenant=True`, ONNX FastEmbed Dense + BM25 RRF), Tenant-Scoped OpenFGA `schema 1.1` Pre-Rerank `BatchCheck`, Post-Authz `FORCE RLS` Hydration & Vault Document Authz (ADR-007) | **Completed** |
-| **Phase 3B** | Post-Authz ONNX Cross-Encoder Reranker, `FORCE RLS` Parent-Child Expansion, `POST /api/v1/query` `[0,1]` Visual Citations, RediSearch 4-TAG `@acl_scope_hash` Cache & 6 Isolation Canaries (ADR-008) | **Completed** |
-| **Phase 3B.1** | Post-audit hardening: strict Redis TLS verification, isolated ONNX executors with bounded concurrency gates, ULID-validated OpenFGA paths, finite-float/zero-norm guards, RediSearch schema verification, mid-flight cache-write skip | **Completed** |
-| **Phase 4A** | Spotlighting Answer Synthesis (`POST /api/v1/answer`), Pure-Hex Redis Session Memory, Authorized PDF Page Rendering with Visual PII Redaction Overlays, 8 Isolation Canaries & Local Demo Seed (ADR-009) | **Completed** |
-| **Phase 4B** | Visual Demo Web UI (`web/` with Next.js 15, `[0,1]` PDF BBox Highlights, Authenticated PII-Redacted PNG Viewer & Live 0-ms OpenFGA ACL Revocation Toggle) | **Completed** |
-| **Phase 4C** | 4-Way RAG Retrieval Ablation Harness (`evals/ablation/`) & GitHub Actions CI Pipeline (`.github/workflows/ci.yml`) | **Completed** |
+| Capability | What It Does |
+| :--- | :--- |
+| **Hard Multi-Tenant Isolation** | Binds `tenant_id` strictly from verified JWT claims into transaction-local PostgreSQL 17 `FORCE RLS` via PgBouncer (`transaction` mode) with composite `(tenant_id, id)` keys. |
+| **Zero-Latency ReBAC Filtering** | Runs OpenFGA `schema 1.1` `BatchCheck` **before** reranking or LLM context hydration; revocations, version swaps, and tombstones invalidate cached answers in 0 ms. |
+| **Local PII Pseudonymization & Erasure** | Scrubs PII offline with Microsoft Presidio **before** chunking, seals originals in per-tenant HKDF-SHA256 / AES-256-GCM vaults, and supports GDPR/KVKK erasure via `SECURITY DEFINER`. |
+| **Visual Grounding & Redacted PDFs** | Extracts `[0, 1]` PDF bounding boxes via IBM Docling, highlights active/supporting spans in a Next.js 15 workbench, and masks PII regions on rendered PNGs by default. |
+| **Prompt-Injection Defense** | Wraps retrieved citations in Microsoft-style Spotlighting (`\u02c6` token datamarking + per-request 128-bit hex XML fences + $O(N)$ injection quarantine) prior to synthesis. |
+| **Metadata-Only Hybrid Retrieval** | Combines Qdrant Dense (`BAAI/bge-small-en-v1.5`) + BM25 (`Modifier.IDF`) RRF with CPU ONNX Cross-Encoder reranking (`Xenova/ms-marco-MiniLM-L-6-v2`) without storing corpus text in Qdrant. |
+| **ACL-Scoped Semantic Caching** | Uses a 4-TAG pure-hex RediSearch `FLAT` Cosine index (`@tenant_id`, `@acl_scope_hash`, `@model_version`, `@prompt_version`) delivering **`12.09x` p50 speedup** on warm hits. |
+| **Durable Fair-Queued Ingestion** | Orchestrates `parse -> scrub/chunk -> publish` on Hatchet v1 with `GROUP_ROUND_ROBIN` tenant fairness, encrypted disk staging, atomic version cutover, and a Delete Circuit Breaker. |
 
-## Phase 1–4A Architecture Highlights
+## Architecture & Security Design
 
 - **Zero-Trust JWT Boundary (`backend/app/security/`)**: Pure-ASGI `ZeroTrustJWTMiddleware` extracts `tenant_id` (non-nil UUID), `user_id`, and `roles` strictly from signed JWT claims into an immutable request-scoped `ContextVar` and resets it in `finally:`.
 - **Role-Separated PostgreSQL 17 `FORCE RLS` (`deploy/postgres/`, `backend/alembic/`)**:
   - `migration_owner` owns schema DDL directly on `:5432`; `app_user` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`) connects exclusively through PgBouncer (`:6432`, `POOL_MODE=transaction`, `scram-sha-256`).
-  - All 7 tenant-scoped tables (`tenants`, `documents`, `audit_logs`, `document_versions`, `document_chunks`, `pii_vault_entries`, `document_tombstones`) enforce composite `(tenant_id, id)` PKs, leading-`tenant_id` indexes/FKs, `ENABLE` + `FORCE ROW LEVEL SECURITY`, and table-specific least-privilege grants audited by `.agents/skills/rls-audit/check_rls.py`.
-- **Layout-Aware Parsing, Pre-Chunking PII Pseudonymization & Parent-Child Diffing (`worker/app/`)**:
+  - All 7 tenant-scoped tables (`tenants`, `documents`, `audit_logs`, `document_versions`, `document_chunks`, `pii_vault_entries`, `document_tombstones`) enforce composite `(tenant_id, id)` PKs, leading-`tenant_id` indexes/FKs, `ENABLE` + `FORCE ROW LEVEL SECURITY`, and least-privilege grants verified by `.agents/skills/rls-audit/check_rls.py`.
+- **Layout-Aware Parsing, Pre-Chunking PII Vault & Parent-Child Diffing (`worker/app/`)**:
   - `DoclingParser` extracts reading-order sections, Markdown tables, and top-left `[0.0, 1.0]` normalized bounding boxes outside database transactions.
   - `PresidioPiiScrubber` runs 100% locally (`en_core_web_sm` + offline email, multi-region phone, IBAN, SSN, credit card, and Turkish TCKN checksum recognizers + two-pass document entity consistency) **before** chunking or `ContextEnricher`, replacing PII with tenant-keyed HMAC placeholders (`[ENTITY_<16-hex>]`) and sealing originals into `pii_vault_entries` under per-tenant HKDF-SHA256 / AES-256-GCM keys with AAD row binding.
-  - Role-gated `detokenize_for_authorized_actor` commits an `audit_logs` entry before releasing plaintext; GDPR/KVKK erasure runs exclusively through the locked `SECURITY DEFINER` function `public.erase_pii_vault_entries`.
+  - Role-gated `detokenize_for_authorized_actor` commits an `audit_logs` entry before releasing plaintext; GDPR/KVKK erasure executes exclusively through the locked `SECURITY DEFINER` function `public.erase_pii_vault_entries` (`search_path = pg_catalog, public, pg_temp`).
 - **Hatchet v1 Durable DAG, Encrypted Staging & Lifecycle Safety (`worker/app/workflows/`, `worker/app/ingestion/lifecycle.py`)**:
-  - Pinned `hatchet-lite:v0.116.5` (`SERVER_MSGQUEUE_KIND=postgres` in isolated `hatchet` DB, ~34 MiB idle RSS) orchestrates `parse_document` -> `scrub_pii_and_chunk` -> `persist_and_swap_version` under `ConcurrencyExpression("input.tenant_id", GROUP_ROUND_ROBIN)`.
-  - `EncryptedStagingStore` keeps raw bytes and intermediate step state out of Hatchet's database (`0600` AES-256-GCM files bound to `tenant_id` via AAD).
+  - Pinned `hatchet-lite:v0.116.5` (`SERVER_MSGQUEUE_KIND=postgres` in isolated `hatchet` DB, ~34 MiB idle RSS) orchestrates `parse_document -> scrub_pii_and_chunk -> persist_and_swap_version` under `ConcurrencyExpression("input.tenant_id", GROUP_ROUND_ROBIN)`.
+  - `EncryptedStagingStore` keeps raw bytes and intermediate step state out of Hatchet's database (`0600` AES-256-GCM files bound to `tenant_id` and `run_id` via AAD).
   - `publish_active_version` validates persisted chunk counts before advancing `documents.active_version_*` atomically; `DocumentTombstone` prevents delayed resurrection; `ReconciliationService` trips a configurable Delete Circuit Breaker (`> 25%` or `0`-document drop above `min_corpus=10`) with `decision="deny"` audit alerts.
 - **Tiered Qdrant Metadata-Only Hybrid Indexing & OpenFGA `BatchCheck` (`backend/app/retrieval/`, `backend/app/authz/`, `deploy/openfga/model.fga`)**:
   - Single Qdrant (`v1.20.3`) collection per embedding model configured with `m=0`, `payload_m=16`, pre-upsert `tenant_id` (`is_tenant=True`) keyword index, local ONNX FastEmbed (`BAAI/bge-small-en-v1.5` + `Qdrant/bm25` with `Modifier.IDF`), and strictly metadata-only child payloads (zero corpus text stored in Qdrant).
   - Tenant-scoped OpenFGA `schema 1.1` model (`user:<tid>/<uid>`, `group:<tid>/<gid>`, `folder:<tid>/<fid>`, `document:<tid>/<did>`) executes post-ANN / pre-rerank `BatchCheck`, writes `decision="deny"` `AuditLog` entries on unauthorized candidates, hydrates surviving child chunks from PostgreSQL under `FORCE RLS`, and enforces document-level access in `detokenize_for_authorized_actor`.
-- **Post-Authz ONNX Cross-Encoder Reranking, Parent-Child Visual Grounding & RediSearch `@acl_scope_hash` Semantic Cache (`backend/app/retrieval/`, `backend/app/cache/`, `backend/app/api/query_routes.py`, `evals/canaries/`)**:
-  - `FastEmbedCrossEncoderReranker` (`Xenova/ms-marco-MiniLM-L-6-v2` CPU ONNX) runs strictly out-of-transaction after OpenFGA `BatchCheck` + `FORCE RLS` child hydration, followed by `ParentContextExpander` deduplicating shared `parent_chunk_id`s while preserving top child rank and validated `[0, 1]` PDF `bboxes` (`supporting_spans`) for `POST /api/v1/query`.
-  - `AclScopeResolver` + `SemanticCacheService` enforce 4 pure-hex RediSearch `TAG` predicates (`@tenant_id`, `@acl_scope_hash`, `@model_version`, `@prompt_version`) over a `FLAT` Cosine index on Redis Stack 7.4, deriving `@acl_scope_hash` live from OpenFGA `ListObjects` (`< 500` truncation-safe `>=` guard) intersected with PostgreSQL `FORCE RLS` `(document_id, active_version_id)` pairs so tuple revocations, version updates, and tombstones invalidate stale entries in 0 ms.
+- **Post-Authz ONNX Reranking, Parent-Child Grounding & `@acl_scope_hash` Semantic Cache (`backend/app/retrieval/`, `backend/app/cache/`, `backend/app/api/query_routes.py`, `evals/canaries/`)**:
+  - `FastEmbedCrossEncoderReranker` (`Xenova/ms-marco-MiniLM-L-6-v2` CPU ONNX) runs strictly out-of-transaction on isolated bounded executors behind per-tenant and global concurrency gates after OpenFGA `BatchCheck` + `FORCE RLS` child hydration, followed by `ParentContextExpander` deduplicating shared `parent_chunk_id`s while preserving top child rank and validated `[0, 1]` PDF `bboxes` (`supporting_spans`) for `POST /api/v1/query`.
+  - `AclScopeResolver` + `SemanticCacheService` enforce 4 pure-hex RediSearch `TAG` predicates (`@tenant_id`, `@acl_scope_hash`, `@model_version`, `@prompt_version`) over a `FLAT` Cosine index on Redis Stack 7.4, deriving `@acl_scope_hash` live from OpenFGA `ListObjects` (`< 500` truncation-safe guard) intersected with PostgreSQL `FORCE RLS` `(document_id, active_version_id)` pairs.
   - Uniform `confidence_refused=True` empty-result semantics prevent unauthorized document existence oracles, verified continuously across all 8 adversarial `PROJECT-FALCON` vs `PROJECT-ORION` isolation canaries in `evals/canaries/`.
-- **Microsoft-Style Spotlighting Answer Synthesis, Redis Session Memory & Visual PII-Redacted PDF Rendering (`backend/app/generation/`, `backend/app/memory/`, `backend/app/documents/`, `backend/app/api/document_routes.py`)**:
+- **Spotlighting Answer Synthesis, Session Memory & Visual PII-Redacted PDF Rendering (`backend/app/generation/`, `backend/app/memory/`, `backend/app/documents/`, `backend/app/api/document_routes.py`)**:
   - `SpotlightingEngine` wraps authorized citations in per-request 128-bit hex `<untrusted_evidence_{nonce}>` tags with spoof-proof `\u02c6` token datamarking and $O(N)$ indirect prompt-injection quarantine, powering `POST /api/v1/answer` via deterministic `GroundedExtractiveSynthesizer` (zero-API-key default) or optional TLS/SSRF-hardened `OpenAICompatibleSynthesizer`.
-  - `SessionMemoryStore` isolates multi-turn follow-up context under pure-hex `tenant_id` + `sha256(user_id)` + `session_id` Redis keys with atomic Lua ownership enforcement, `redact_query_pii` query sanitization, and live 0-ms OpenFGA `BatchCheck` re-verification of historical turns.
-  - `EncryptedDocumentArtifactStore` seals source PDFs together with Presidio `[0, 1]` PII `redaction_bboxes` inside `0600` per-tenant AES-256-GCM `.data/documents/.../source.pdf.enc` bundles (purged on tombstone/erasure); `GET /api/v1/documents/{document_id}/pages/{page_no}` renders bounded PNGs via `pypdfium2` with solid black PII redaction masks by default (`?unredacted=true` gated by `PII_DETOKENIZE_ROLES` + pre-committed `AuditLog`).
+  - `SessionMemoryStore` isolates multi-turn follow-up context under pure-hex `tenant_id` + `sha256(user_id)` + `session_id` Redis keys with atomic Lua ownership checks, `redact_query_pii` sanitization, and live 0-ms OpenFGA `BatchCheck` re-verification of historical turns.
+  - `EncryptedDocumentArtifactStore` seals source PDFs and Presidio `[0, 1]` PII `redaction_bboxes` inside `0600` per-tenant AES-256-GCM `.data/documents/.../source.pdf.enc` bundles (purged on tombstone/erasure); `GET /api/v1/documents/{document_id}/pages/{page_no}` renders bounded PNGs via `pypdfium2` on a dedicated single-worker executor with solid black PII masks by default (`?unredacted=true` gated by `PII_DETOKENIZE_ROLES` + pre-committed `AuditLog`).
 
-## Retrieval Ablation Results
+## Benchmarks & Retrieval Ablation
 
-Measured empirically against Qdrant `v1.20.3` (`m=0`, `payload_m=16`, `is_tenant=True`) and local CPU/ONNX Runtime (`FastEmbedHybridEmbedder` + `FastEmbedCrossEncoderReranker`) over `sentinel-ablation-v1.0` (`48` technical passages across 4 domains, `24` diagnostic queries spanning exact identifiers, zero-overlap conceptual paraphrases, and adversarial distractors; full report in [`evals/ablation/BENCHMARK_RESULTS.md`](evals/ablation/BENCHMARK_RESULTS.md)):
+### Live API Latency & Backpressure (`loadtests/bench_query_and_answer.py`)
+
+Measured on an Apple Silicon host with a 4 GB Colima VM (full optimization backlog in [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md)):
+
+| Scenario | Requests | p50 Latency | p95 Latency | Outcomes |
+| :--- | :---: | :---: | :---: | :--- |
+| **Cold `POST /api/v1/query`** (`use_cache=False`) | 12 | `322.40 ms` | `347.22 ms` | `200:12`, `0` 500s |
+| **Warm Semantic Cache** (`use_cache=True`) | 16 | `26.67 ms` (**`12.09x`** speedup) | `31.28 ms` | `100.0%` cache hit, `0` 500s |
+| **Single-Tenant Backpressure Burst** (`N=16` concurrent, `use_cache=False`) | 16 | — | — | `200:9`, `429:7` (`Retry-After` on all `429`s), `0` 500s |
+
+### 4-Way Retrieval Ablation (`evals/ablation/BENCHMARK_RESULTS.md`)
+
+Measured empirically against Qdrant `v1.20.3` (`m=0`, `payload_m=16`, `is_tenant=True`) and local CPU/ONNX Runtime over `sentinel-ablation-v1.0` (`48` technical passages across 4 domains, `24` diagnostic queries spanning exact identifiers, zero-overlap conceptual paraphrases, and adversarial distractors):
 
 | Configuration | Recall@5 | MRR@5 | NDCG@5 | Hit@1 | p50 Latency (ms) | p95 Latency (ms) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -64,7 +74,7 @@ uv run python -m evals.ablation.run_ablation --mode live
 uv run python -m evals.ablation.run_ablation --mode offline
 ```
 
-## Repository Layout (Verified Phase 1–4C)
+## Repository Layout
 
 ```text
 .
@@ -72,7 +82,7 @@ uv run python -m evals.ablation.run_ablation --mode offline
 │   ├── hooks.json                          # PreToolUse / PostToolUse safety & ruff hooks
 │   ├── rules/                              # Scoped engineering & security rules
 │   └── skills/rls-audit/check_rls.py       # 7-table pg_catalog RLS, grant & SECURITY DEFINER verifier
-├── .github/workflows/ci.yml                # GitHub Actions CI (Python quality/offline tests + Next.js build)
+├── .github/workflows/ci.yml                # Zero-bloat GitHub Actions CI (Python quality/offline tests + Next.js build)
 ├── backend/
 │   ├── alembic/                            # Async migration runner & migrations 0001..0003
 │   ├── app/
@@ -98,6 +108,7 @@ uv run python -m evals.ablation.run_ablation --mode offline
 ├── evals/
 │   ├── ablation/                           # 4-way retrieval ablation runner, IR metrics & BENCHMARK_RESULTS.md
 │   └── canaries/                           # Mandatory 8-test live PROJECT-FALCON vs PROJECT-ORION canaries
+├── loadtests/                              # Async httpx cold/warm cache & backpressure burst benchmark
 ├── scripts/seed_demo.py                    # Idempotent local demo PDF & OpenFGA tuple seeder
 ├── web/                                    # Next.js 15 + React 19 + Tailwind v4 zero-trust visual grounding UI
 │   └── src/
@@ -112,9 +123,10 @@ uv run python -m evals.ablation.run_ablation --mode offline
 │   │   ├── parsers/                        # Hardened IBM Docling layout parser & [0,1] BBoxes
 │   │   ├── pii/                            # Offline Presidio scrubber, HKDF/AES-GCM vault & erasure
 │   │   ├── workflows/                      # Hatchet v1 3-step DAG, encrypted staging & worker CLI
-│   │   └── config.py                       # Validated WORKER_* settings
+│   │   └── config.py                       # Validated WORKER_* settings & transport security guard
 │   └── tests/                              # Parser, PII vault, lifecycle, breaker & Hatchet E2E suites
 ├── docker-compose.yml                      # Loopback-pinned Postgres 17, PgBouncer, Qdrant, Redis, OpenFGA, Hatchet
+├── OPTIMIZATIONS.md                        # Read-only performance, scalability & operational backlog
 └── pyproject.toml                          # Python 3.12 uv workspace configuration
 ```
 
@@ -156,7 +168,7 @@ uv run pytest evals/canaries/ -v
 
 # 4. Lint, format, zero-bloat guard, and strict static type checks
 ! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'
-uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries evals/ablation
+uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries evals/ablation loadtests
 
 # 5. Frontend strict typecheck, lint & production build
 pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build

@@ -185,3 +185,19 @@ def purge_document_artifact_dir(
             tenant_dir.rmdir()
         except OSError:
             pass
+
+
+def validate_worker_transport_security(
+    *,
+    environment: str,
+    tls_strategy: str | None,
+) -> None:
+    """Fail closed if plaintext Hatchet gRPC is configured in staging or production."""
+    normalized_env = environment.strip().lower()
+    normalized_tls = (tls_strategy or "").strip().lower()
+    if normalized_env in {"staging", "production"} and normalized_tls == "none":
+        msg = (
+            f"Refusing to start Hatchet worker with HATCHET_CLIENT_TLS_STRATEGY='none' "
+            f"when ENVIRONMENT={environment!r}."
+        )
+        raise RuntimeError(msg)

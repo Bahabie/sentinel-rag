@@ -10,8 +10,6 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import SecretStr, ValidationError
-from reportlab.lib.pagesizes import letter
-from reportlab.pdfgen import canvas
 from sqlalchemy import delete, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -53,7 +51,6 @@ from backend.app.retrieval import (
 )
 from backend.app.security.context import TenantContext
 from worker.app.chunking import ChunkingConfig, HierarchicalChunker
-from worker.app.ingestion import IngestionRequest, TenantIngestionPipeline
 
 
 def _make_child(
@@ -88,6 +85,9 @@ def _make_child(
 
 def _build_two_paragraph_pdf() -> bytes:
     buf = io.BytesIO()
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+
     pdf = canvas.Canvas(buf, pagesize=letter)
     pdf.setFont("Helvetica-Bold", 14)
     pdf.drawString(72, 730, "1. Avionics Thermal Shielding")
@@ -362,6 +362,8 @@ async def test_live_parent_expansion_deduplicates_shared_parents_and_preserves_p
                     child_overlap_tokens=4,
                 )
             )
+            from worker.app.ingestion import IngestionRequest, TenantIngestionPipeline
+
             pipeline = TenantIngestionPipeline(
                 chunker=chunker,
                 vector_indexer=qdrant_store,

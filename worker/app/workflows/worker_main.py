@@ -11,7 +11,13 @@ from hatchet_sdk import Hatchet
 
 from backend.app.core.config import QdrantSettings, get_qdrant_settings
 from backend.app.retrieval.embeddings import FastEmbedHybridEmbedder
-from worker.app.config import WorkerSettings, get_worker_settings
+from worker.app.config import (
+    WorkerSettings,
+    get_worker_settings,
+)
+from worker.app.config import (
+    validate_worker_transport_security as validate_worker_transport_security,
+)
 from worker.app.pii.config import get_pii_vault_settings
 from worker.app.pii.scrubber import build_offline_analyzer
 from worker.app.workflows.ingestion_workflow import (
@@ -19,22 +25,6 @@ from worker.app.workflows.ingestion_workflow import (
     build_ingestion_workflow,
 )
 from worker.app.workflows.staging import EncryptedStagingStore
-
-
-def validate_worker_transport_security(
-    *,
-    environment: str,
-    tls_strategy: str | None,
-) -> None:
-    """Fail closed if plaintext Hatchet gRPC is configured in staging or production."""
-    normalized_env = environment.strip().lower()
-    normalized_tls = (tls_strategy or "").strip().lower()
-    if normalized_env in {"staging", "production"} and normalized_tls == "none":
-        msg = (
-            f"Refusing to start Hatchet worker with HATCHET_CLIENT_TLS_STRATEGY='none' "
-            f"when ENVIRONMENT={environment!r}."
-        )
-        raise RuntimeError(msg)
 
 
 def start_periodic_staging_sweeper(

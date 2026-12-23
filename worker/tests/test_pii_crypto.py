@@ -10,6 +10,7 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from backend.app.security.context import NIL_UUID
+from worker.app.config import validate_worker_transport_security
 from worker.app.pii.config import PiiVaultSettings, decode_and_validate_master_key
 from worker.app.pii.crypto import (
     PiiCryptoError,
@@ -21,7 +22,6 @@ from worker.app.pii.crypto import (
     derive_tenant_key,
     encrypt_pii_value,
 )
-from worker.app.workflows.worker_main import validate_worker_transport_security
 
 
 def _random_master_key() -> bytes:

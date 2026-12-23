@@ -6,11 +6,13 @@ import asyncio
 import logging
 import threading
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
 import httpx
+import jwt
 import pytest
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
@@ -44,7 +46,27 @@ from backend.app.retrieval.query_service import QuerySaturatedError
 from backend.app.retrieval.reranker import _rank_and_filter_scored_chunks
 from backend.app.retrieval.service import RetrievedChildChunk
 from backend.app.security.context import TenantContext
-from backend.tests.test_semantic_cache_and_query_api import _mint_jwt
+
+
+def _mint_jwt(
+    settings: Settings,
+    *,
+    tenant_id: UUID,
+    user_id: str,
+    roles: tuple[str, ...] = ("analyst",),
+) -> str:
+    now = datetime.now(tz=UTC)
+    payload: dict[str, Any] = {
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=15)).timestamp()),
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
+        "tenant_id": str(tenant_id),
+        "user_id": user_id,
+        "roles": list(roles),
+    }
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+
 
 STRONG_PW = "Zx9-strong-redis-password-0123456789-ABCDEF"
 STORE_ULID = "01JFA000000000000000000001"

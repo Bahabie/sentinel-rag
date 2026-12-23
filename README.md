@@ -2,22 +2,97 @@
 
 [![CI](https://github.com/Bahabie/sentinel-rag/actions/workflows/ci.yml/badge.svg)](https://github.com/Bahabie/sentinel-rag/actions/workflows/ci.yml)
 
-Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform built for defense-in-depth tenant isolation across PostgreSQL 17 Row-Level Security (RLS), PgBouncer transaction pooling, Microsoft Presidio local PII pseudonymization, Hatchet v1 durable DAG orchestration, Qdrant tiered multitenancy, OpenFGA ReBAC, and RediSearch `@acl_scope_hash` semantic caching.
+**Your AI should only know what *you* are allowed to see.**
 
-## Key Capabilities
+Sentinel RAG is a zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform that lets organizations connect internal PDFs and documents to AI—without risking data leaks, cross-company exposure, PII spills, or prompt-injection attacks.
 
-| Capability | What It Does |
+---
+
+## Why Sentinel RAG?
+
+Most AI document assistants treat security as an afterthought. If two companies, teams, or clients share a system, a single misconfigured filter can leak confidential files into someone else's answer.
+
+Sentinel RAG fixes this from the ground up:
+
+- **Strict tenant boundaries** — Every user only ever searches and reads their own organization's data, enforced at the database, vector store, cache, and API layers.
+- **Instant permission changes** — Revoke a user's access to a sensitive document and it disappears from AI answers and cached results immediately (0 ms delay).
+- **Automatic privacy protection** — Personal data (names, emails, phone numbers, IBANs, SSNs, credit cards, national IDs) is detected and scrubbed locally *before* documents are indexed, and masked with black bars on rendered PDF pages by default.
+- **Verifiable, click-to-source answers** — Every AI answer links directly to the exact highlighted paragraph on the original PDF page, so you can verify facts in seconds.
+- **Built-in prompt-injection defense** — Untrusted document text is isolated and fenced before reaching the language model, stopping hidden instructions from hijacking responses.
+- **Fast by default** — Permission-aware semantic caching returns repeat answers in **~27 ms** (**12× faster** than cold retrieval) without ever serving stale or unauthorized data.
+
+---
+
+## How It Works
+
+1. **Upload & Protect** — Documents are parsed locally to preserve tables and page layouts. Sensitive personal information is automatically redacted and locked in a per-tenant encrypted vault before anything is chunked or indexed.
+2. **Search With Permissions First** — When someone asks a question, Sentinel RAG runs hybrid search (meaning + exact keywords) and checks live access permissions *before* any document content reaches the reranker or AI.
+3. **Answer With Proof** — Surviving snippets are safely fenced against prompt injection, turned into a grounded answer, and paired with exact `[0, 1]` bounding boxes so the Next.js workbench highlights the source right on the PDF.
+
+---
+
+## Performance at a Glance
+
+Measured on an Apple Silicon laptop running a 4 GB local VM:
+
+| Metric | Result |
 | :--- | :--- |
-| **Hard Multi-Tenant Isolation** | Binds `tenant_id` strictly from verified JWT claims into transaction-local PostgreSQL 17 `FORCE RLS` via PgBouncer (`transaction` mode) with composite `(tenant_id, id)` keys. |
-| **Zero-Latency ReBAC Filtering** | Runs OpenFGA `schema 1.1` `BatchCheck` **before** reranking or LLM context hydration; revocations, version swaps, and tombstones invalidate cached answers in 0 ms. |
-| **Local PII Pseudonymization & Erasure** | Scrubs PII offline with Microsoft Presidio **before** chunking, seals originals in per-tenant HKDF-SHA256 / AES-256-GCM vaults, and supports GDPR/KVKK erasure via `SECURITY DEFINER`. |
-| **Visual Grounding & Redacted PDFs** | Extracts `[0, 1]` PDF bounding boxes via IBM Docling, highlights active/supporting spans in a Next.js 15 workbench, and masks PII regions on rendered PNGs by default. |
-| **Prompt-Injection Defense** | Wraps retrieved citations in Microsoft-style Spotlighting (`\u02c6` token datamarking + per-request 128-bit hex XML fences + $O(N)$ injection quarantine) prior to synthesis. |
-| **Metadata-Only Hybrid Retrieval** | Combines Qdrant Dense (`BAAI/bge-small-en-v1.5`) + BM25 (`Modifier.IDF`) RRF with CPU ONNX Cross-Encoder reranking (`Xenova/ms-marco-MiniLM-L-6-v2`) without storing corpus text in Qdrant. |
-| **ACL-Scoped Semantic Caching** | Uses a 4-TAG pure-hex RediSearch `FLAT` Cosine index (`@tenant_id`, `@acl_scope_hash`, `@model_version`, `@prompt_version`) delivering **`12.09x` p50 speedup** on warm hits. |
-| **Durable Fair-Queued Ingestion** | Orchestrates `parse -> scrub/chunk -> publish` on Hatchet v1 with `GROUP_ROUND_ROBIN` tenant fairness, encrypted disk staging, atomic version cutover, and a Delete Circuit Breaker. |
+| **Warm Cached Query (p50)** | **`26.67 ms`** (**`12.09×` faster** than cold queries) |
+| **Cold Query (p50)** | **`322.40 ms`** (hybrid search + local CPU reranking) |
+| **Burst Resilience (`N=16` concurrent)** | **`0` server errors** — clean `429` backpressure with `Retry-After` |
+| **Retrieval Precision (`Hit@1`)** | **`+8.3 pp` lift** (`0.5833` → `0.6667`) with local ONNX reranking |
 
-## Architecture & Security Design
+---
+
+## Try the Live Demo
+
+You can spin up the full stack locally with two sample organizations (`PROJECT-FALCON` and `PROJECT-ORION`) and watch live permission revocation and PII redaction in action.
+
+### 1. Start the infrastructure
+
+```bash
+cp .env.example .env
+# Add your local secrets in .env (including PII_VAULT_ENCRYPTION_KEY and HATCHET_COOKIE_SECRETS)
+
+# macOS (Colima):
+colima start --cpu 4 --memory 4 --vm-type vz --vz-rosetta
+
+docker compose up -d --wait
+uv sync
+uv run alembic -c backend/alembic.ini upgrade head
+```
+
+### 2. Seed sample data & launch the app
+
+```bash
+# Terminal 1 — seed demo PDFs, PII masks, and access rules
+uv run python scripts/seed_demo.py
+
+# Terminal 2 — start the API
+ENABLE_LOCAL_DEMO_ROUTES=true uv run uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+
+# Terminal 3 — start the web workbench
+pnpm --dir web install && pnpm --dir web dev
+```
+
+Open **`http://localhost:3000`** to switch between demo users, ask questions, inspect highlighted PDF sources, toggle black PII redaction masks, and revoke document access live.
+
+---
+
+## Built With
+
+- **Backend & AI:** Python 3.12, FastAPI, IBM Docling, Microsoft Presidio, FastEmbed (ONNX), Qdrant
+- **Data & Security:** PostgreSQL 17 (`FORCE RLS`), PgBouncer, OpenFGA (ReBAC), Redis Stack, Hatchet v1
+- **Frontend:** Next.js 15, React 19, TypeScript, Tailwind CSS v4
+
+---
+
+## Go Deeper (For Engineers)
+
+<details>
+<summary><strong>Click to expand architecture internals, benchmarks, repository layout &amp; verification gates</strong></summary>
+
+### Architecture & Security Design
 
 - **Zero-Trust JWT Boundary (`backend/app/security/`)**: Pure-ASGI `ZeroTrustJWTMiddleware` extracts `tenant_id` (non-nil UUID), `user_id`, and `roles` strictly from signed JWT claims into an immutable request-scoped `ContextVar` and resets it in `finally:`.
 - **Role-Separated PostgreSQL 17 `FORCE RLS` (`deploy/postgres/`, `backend/alembic/`)**:
@@ -43,9 +118,9 @@ Zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform built for
   - `SessionMemoryStore` isolates multi-turn follow-up context under pure-hex `tenant_id` + `sha256(user_id)` + `session_id` Redis keys with atomic Lua ownership checks, `redact_query_pii` sanitization, and live 0-ms OpenFGA `BatchCheck` re-verification of historical turns.
   - `EncryptedDocumentArtifactStore` seals source PDFs and Presidio `[0, 1]` PII `redaction_bboxes` inside `0600` per-tenant AES-256-GCM `.data/documents/.../source.pdf.enc` bundles (purged on tombstone/erasure); `GET /api/v1/documents/{document_id}/pages/{page_no}` renders bounded PNGs via `pypdfium2` on a dedicated single-worker executor with solid black PII masks by default (`?unredacted=true` gated by `PII_DETOKENIZE_ROLES` + pre-committed `AuditLog`).
 
-## Benchmarks & Retrieval Ablation
+### Detailed Benchmarks & Retrieval Ablation
 
-### Live API Latency & Backpressure (`loadtests/bench_query_and_answer.py`)
+#### Live API Latency & Backpressure (`loadtests/bench_query_and_answer.py`)
 
 Measured on an Apple Silicon host with a 4 GB Colima VM (full optimization backlog in [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md)):
 
@@ -55,7 +130,7 @@ Measured on an Apple Silicon host with a 4 GB Colima VM (full optimization backl
 | **Warm Semantic Cache** (`use_cache=True`) | 16 | `26.67 ms` (**`12.09x`** speedup) | `31.28 ms` | `100.0%` cache hit, `0` 500s |
 | **Single-Tenant Backpressure Burst** (`N=16` concurrent, `use_cache=False`) | 16 | — | — | `200:9`, `429:7` (`Retry-After` on all `429`s), `0` 500s |
 
-### 4-Way Retrieval Ablation (`evals/ablation/BENCHMARK_RESULTS.md`)
+#### 4-Way Retrieval Ablation (`evals/ablation/BENCHMARK_RESULTS.md`)
 
 Measured empirically against Qdrant `v1.20.3` (`m=0`, `payload_m=16`, `is_tenant=True`) and local CPU/ONNX Runtime over `sentinel-ablation-v1.0` (`48` technical passages across 4 domains, `24` diagnostic queries spanning exact identifiers, zero-overlap conceptual paraphrases, and adversarial distractors):
 
@@ -74,7 +149,7 @@ uv run python -m evals.ablation.run_ablation --mode live
 uv run python -m evals.ablation.run_ablation --mode offline
 ```
 
-## Repository Layout
+### Repository Layout
 
 ```text
 .
@@ -130,32 +205,8 @@ uv run python -m evals.ablation.run_ablation --mode offline
 └── pyproject.toml                          # Python 3.12 uv workspace configuration
 ```
 
-## Local Quickstart
+### Verification Gates
 
-### 1. Environment & Container Stack
-```bash
-cp .env.example .env
-# Populate local secrets in .env (including a 32-byte base64 PII_VAULT_ENCRYPTION_KEY and two 32-byte HATCHET_COOKIE_SECRETS)
-
-# On macOS with Colima (Apple Virtualization):
-colima start --cpu 4 --memory 4 --vm-type vz --vz-rosetta
-
-# Bring up all pinned infrastructure containers (127.0.0.1 only) and wait for healthchecks:
-docker compose up -d --wait
-docker compose ps
-
-# Mint a local Hatchet worker token and save it as HATCHET_CLIENT_TOKEN in .env:
-HATCHET_TENANT_ID=$(docker compose exec -T postgres psql -U hatchet_user -d hatchet -tAq -c 'SELECT id FROM "Tenant" WHERE "schedulerPartitionId" IS NOT NULL LIMIT 1')
-docker compose exec -T hatchet-lite /hatchet-admin token create --config /config --tenant-id "${HATCHET_TENANT_ID}" --name sentinel-local-worker
-```
-
-### 2. Python Workspace & Database Migrations
-```bash
-uv sync
-uv run alembic -c backend/alembic.ini upgrade head
-```
-
-### 3. Run Verification Gates
 ```bash
 # 1. PostgreSQL catalog, 7-table grant matrix & SECURITY DEFINER audit (must exit 0)
 uv run python .agents/skills/rls-audit/check_rls.py
@@ -174,25 +225,7 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app w
 pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build
 ```
 
-### 4. Run the Live Visual Demo
-
-With the local container stack running (`docker compose up -d --wait`) and migrations applied (`uv run alembic -c backend/alembic.ini upgrade head`):
-
-```bash
-# 1. Seed deterministic PROJECT-FALCON & PROJECT-ORION demo PDFs, Presidio PII masks, and OpenFGA tuples
-uv run python scripts/seed_demo.py
-
-# 2. Start the FastAPI backend on loopback with local demo persona & ACL toggle routes enabled
-ENABLE_LOCAL_DEMO_ROUTES=true uv run uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
-
-# 3. In a second terminal, install frontend dependencies (first run) and launch the workbench on http://localhost:3000
-pnpm --dir web install
-pnpm --dir web dev
-```
-
-Open `http://localhost:3000` (`http://localhost:3000` matches `CORS_ALLOWED_ORIGINS` while `NEXT_PUBLIC_API_BASE_URL` defaults to `http://127.0.0.1:8000`) to switch across `PROJECT-FALCON` (`alice@falcon.example`, `alex.mercer@partner.example`) and `PROJECT-ORION` (`bob@orion.example`), inspect `[0, 1]` PDF bounding boxes and solid black PII redaction masks, and test live 0-ms OpenFGA `viewer` revocation on the restricted M&A memorandum.
-
-## Architecture Decision Records
+### Architecture Decision Records
 
 - [ADR-001: Shared-Schema PostgreSQL 17 FORCE RLS and Qdrant Tiered Multitenancy](docs/decisions/ADR-001-postgres-rls-qdrant-tiered.md)
 - [ADR-002: Two-Layer Hybrid Authorization with OpenFGA ReBAC Before Reranking](docs/decisions/ADR-002-openfga-hybrid-rebac.md)
@@ -203,3 +236,5 @@ Open `http://localhost:3000` (`http://localhost:3000` matches `CORS_ALLOWED_ORIG
 - [ADR-007: Metadata-Only Qdrant Hybrid RRF Indexing, Tenant-Scoped OpenFGA `schema 1.1` `BatchCheck`, and Post-Authz `FORCE RLS` Hydration](docs/decisions/ADR-007-qdrant-hybrid-rrf-and-openfga-batchcheck.md)
 - [ADR-008: Post-Authz ONNX Cross-Encoder Reranking, `FORCE RLS` Parent-Child Visual Grounding, and Pure-Hex RediSearch `@acl_scope_hash` Semantic Caching](docs/decisions/ADR-008-onnx-reranker-parent-expansion-and-acl-semantic-cache.md)
 - [ADR-009: Microsoft-Style Spotlighting Answer Synthesis, Pure-Hex Redis Session Memory, and Encrypted PDF Page Rendering with Visual PII Redaction Overlays](docs/decisions/ADR-009-spotlighting-synthesis-session-memory-and-authorized-pdf-rendering.md)
+
+</details>

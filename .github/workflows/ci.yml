@@ -47,7 +47,7 @@ jobs:
 
       - name: Run strict Mypy static type checks
         run: |
-          uv run --no-sync mypy backend/app worker/app evals/canaries evals/ablation
+          uv run --no-sync mypy backend/app worker/app evals/canaries evals/ablation loadtests
 
       - name: Run zero-Docker offline unit tests & ablation harness
         run: |

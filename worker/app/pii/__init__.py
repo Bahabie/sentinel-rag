@@ -1,5 +1,9 @@
 """Local Microsoft Presidio PII scrubbing and AES-256-GCM pseudonymization vault."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
+
 from worker.app.pii.config import PiiVaultSettings, get_pii_vault_settings
 from worker.app.pii.crypto import (
     PLACEHOLDER_TOKEN_RE,
@@ -12,28 +16,59 @@ from worker.app.pii.crypto import (
     derive_tenant_key,
     encrypt_pii_value,
 )
-from worker.app.pii.scrubber import (
-    SUPPORTED_PII_ENTITIES,
-    PendingVaultEntry,
-    PiiScrubber,
-    PiiScrubbingError,
-    PlaceholderCollisionError,
-    PresidioPiiScrubber,
-    ScrubOutcome,
-    build_offline_analyzer,
+
+if TYPE_CHECKING:
+    from worker.app.pii.scrubber import (
+        SUPPORTED_PII_ENTITIES,
+        PendingVaultEntry,
+        PiiScrubber,
+        PiiScrubbingError,
+        PlaceholderCollisionError,
+        PresidioPiiScrubber,
+        ScrubOutcome,
+        build_offline_analyzer,
+    )
+    from worker.app.pii.vault import (
+        PII_DETOKENIZE_ROLES,
+        PII_ERASURE_ROLES,
+        DetokenizationResult,
+        DocumentAuthorizer,
+        PiiAccessDeniedError,
+        compute_deterministic_vault_entry_id,
+        detokenize_for_authorized_actor,
+        erase_pii_for_document,
+        erase_pii_for_subject,
+        get_default_document_authorizer,
+        persist_vault_entries,
+    )
+
+_SCRUBBER_EXPORTS: frozenset[str] = frozenset(
+    {
+        "SUPPORTED_PII_ENTITIES",
+        "PendingVaultEntry",
+        "PiiScrubber",
+        "PiiScrubbingError",
+        "PlaceholderCollisionError",
+        "PresidioPiiScrubber",
+        "ScrubOutcome",
+        "build_offline_analyzer",
+    }
 )
-from worker.app.pii.vault import (
-    PII_DETOKENIZE_ROLES,
-    PII_ERASURE_ROLES,
-    DetokenizationResult,
-    DocumentAuthorizer,
-    PiiAccessDeniedError,
-    compute_deterministic_vault_entry_id,
-    detokenize_for_authorized_actor,
-    erase_pii_for_document,
-    erase_pii_for_subject,
-    get_default_document_authorizer,
-    persist_vault_entries,
+
+_VAULT_EXPORTS: frozenset[str] = frozenset(
+    {
+        "PII_DETOKENIZE_ROLES",
+        "PII_ERASURE_ROLES",
+        "DetokenizationResult",
+        "DocumentAuthorizer",
+        "PiiAccessDeniedError",
+        "compute_deterministic_vault_entry_id",
+        "detokenize_for_authorized_actor",
+        "erase_pii_for_document",
+        "erase_pii_for_subject",
+        "get_default_document_authorizer",
+        "persist_vault_entries",
+    }
 )
 
 __all__ = [
@@ -68,3 +103,16 @@ __all__ = [
     "get_pii_vault_settings",
     "persist_vault_entries",
 ]
+
+
+def __getattr__(name: str) -> object:
+    if name in _SCRUBBER_EXPORTS:
+        from worker.app.pii import scrubber
+
+        return cast(object, getattr(scrubber, name))
+    if name in _VAULT_EXPORTS:
+        from worker.app.pii import vault
+
+        return cast(object, getattr(vault, name))
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

@@ -156,18 +156,20 @@ Open **`http://localhost:3000`** to enter the workbench.
 
 ### One-Command Deploy (Docker Compose `app` Profile)
 
-To run the entire stack (init jobs + `backend`, `worker`, and `web`) in containers instead of host processes:
+To run the entire stack (init jobs + `backend`, `worker`, and `web`) in containers instead of host processes—including automatic, fail-closed, idempotent demo PDF and OpenFGA seeding when `ENVIRONMENT=local` and `ENABLE_LOCAL_DEMO_ROUTES=true`:
 
 ```bash
 # Generate .env with fresh CSPRNG secrets (mode 0600; never prints secret values)
 python3 scripts/init_env.py
 
-# Build images, run migrations + RLS audit + OpenFGA/Hatchet bootstrap, and start all services
-docker compose --profile app up -d --build --wait
+# Single-command local demo stack (auto-seeds PROJECT-FALCON & PROJECT-ORION PDFs + OpenFGA ACLs)
+ENABLE_LOCAL_DEMO_ROUTES=true docker compose --profile app up -d --build --wait
 
 # Verify dependency readiness (Postgres/PgBouncer, Qdrant, OpenFGA, Redis)
 curl -fsS http://127.0.0.1:8000/readyz
 ```
+
+Open **`http://localhost:3000`** directly—no manual `seed_demo.py`, `docker cp`, or `chown` steps are needed, and subsequent restarts take a fast-path skip when demo artifacts are already current. Running without `ENABLE_LOCAL_DEMO_ROUTES=true` (the default) or outside `ENVIRONMENT=local` skips demo seeding automatically (`demo-seed` exits `0` immediately).
 
 For air-gapped deployments, bake FastEmbed and Docling models into the images at build time with `PREWARM_MODELS=true docker compose --profile app build` (by default `PREWARM_MODELS=false` caches models in the persistent `model_cache` Docker volume). Default `docker compose up -d --wait` continues to start only the 6 infrastructure services for host development.
 

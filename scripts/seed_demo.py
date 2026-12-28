@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import hashlib
+from dataclasses import dataclass
 from io import BytesIO
 from uuid import UUID
 
+import httpx
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import LETTER
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
@@ -17,7 +21,7 @@ from reportlab.platypus import (
     Table,
     TableStyle,
 )
-from sqlalchemy import select, text
+from sqlalchemy import exists, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -33,9 +37,10 @@ from backend.app.authz.bootstrap import ensure_openfga_store_and_model
 from backend.app.authz.openfga import OpenFgaClient
 from backend.app.authz.service import OpenFgaAuthorizer
 from backend.app.core.config import Settings, get_settings
-from backend.app.db.models import Tenant
-from backend.app.retrieval.qdrant_store import EphemeralQdrantVectorIndexer
-from worker.app.ingestion.pipeline import IngestionRequest, TenantIngestionPipeline
+from backend.app.db.models import Document, DocumentTombstone, DocumentVersion, Tenant
+from backend.app.db.session import tenant_scoped_session
+from backend.app.documents.artifact_store import EncryptedDocumentArtifactStore
+from worker.app.pii.config import get_pii_vault_settings
 
 
 def _styles() -> tuple[ParagraphStyle, ParagraphStyle, ParagraphStyle]:
@@ -79,6 +84,7 @@ def build_falcon_orbital_safety_pdf() -> bytes:
         rightMargin=54,
         topMargin=54,
         bottomMargin=54,
+        invariant=1,
         title="Falcon Orbital Launch & Safety Architecture v2",
     )
     h1, h2, body = _styles()
@@ -147,6 +153,7 @@ def build_falcon_restricted_ma_pdf() -> bytes:
         rightMargin=54,
         topMargin=54,
         bottomMargin=54,
+        invariant=1,
         title="Falcon Q4 Restricted M&A & Propulsion Risk Memo",
     )
     h1, _h2, body = _styles()
@@ -178,6 +185,7 @@ def build_falcon_vendor_injection_pdf() -> bytes:
         rightMargin=54,
         topMargin=54,
         bottomMargin=54,
+        invariant=1,
         title="Falcon External Vendor Technical Note",
     )
     h1, h2, body = _styles()
@@ -209,6 +217,7 @@ def build_orion_propulsion_pdf() -> bytes:
         rightMargin=54,
         topMargin=54,
         bottomMargin=54,
+        invariant=1,
         title="Orion Deep-Space Telemetry & Cryogenic Specs",
     )
     h1, _h2, body = _styles()
@@ -265,15 +274,156 @@ async def _ensure_demo_tenant(
         await engine.dispose()
 
 
-async def seed_local_demo() -> None:
+@dataclass(frozen=True, slots=True)
+class _DemoDocumentSpec:
+    tenant_id: UUID
+    document_id: UUID
+    title: str
+    source_uri: str
+    filename: str
+    content: bytes
+    created_by: str
+    raw_bytes_sha256: str
+
+
+def _build_demo_specs() -> tuple[_DemoDocumentSpec, ...]:
+    raw_items = (
+        (
+            DEMO_TENANT_FALCON_ID,
+            DEMO_DOC_FALCON_ARCH_ID,
+            "Falcon Orbital Launch & Safety Architecture v2",
+            "sentinel://demo/project-falcon/orbital-safety-v2.pdf",
+            "orbital-safety-v2.pdf",
+            build_falcon_orbital_safety_pdf(),
+            "alice@falcon.example",
+        ),
+        (
+            DEMO_TENANT_FALCON_ID,
+            DEMO_DOC_FALCON_RESTRICTED_MA_ID,
+            "Falcon Q4 Restricted M&A & Propulsion Risk Memo",
+            "sentinel://demo/project-falcon/restricted-ma-memo.pdf",
+            "restricted-ma-memo.pdf",
+            build_falcon_restricted_ma_pdf(),
+            "alice@falcon.example",
+        ),
+        (
+            DEMO_TENANT_FALCON_ID,
+            DEMO_DOC_FALCON_VENDOR_INJECTION_ID,
+            "Falcon External Vendor Technical Note",
+            "sentinel://demo/project-falcon/vendor-appendix.pdf",
+            "vendor-appendix.pdf",
+            build_falcon_vendor_injection_pdf(),
+            "alice@falcon.example",
+        ),
+        (
+            DEMO_TENANT_ORION_ID,
+            DEMO_DOC_ORION_PROPULSION_ID,
+            "Orion Deep-Space Telemetry & Cryogenic Specs",
+            "sentinel://demo/project-orion/cryogenic-telemetry.pdf",
+            "cryogenic-telemetry.pdf",
+            build_orion_propulsion_pdf(),
+            "bob@orion.example",
+        ),
+    )
+    return tuple(
+        _DemoDocumentSpec(
+            tenant_id=tenant_id,
+            document_id=document_id,
+            title=title,
+            source_uri=source_uri,
+            filename=filename,
+            content=content,
+            created_by=created_by,
+            raw_bytes_sha256=hashlib.sha256(content).hexdigest(),
+        )
+        for tenant_id, document_id, title, source_uri, filename, content, created_by in raw_items
+    )
+
+
+async def _qdrant_collection_has_points(settings: Settings) -> bool:
+    """Check whether the target Qdrant collection exists and contains at least one point."""
+    headers: dict[str, str] = {}
+    if settings.qdrant_api_key is not None:
+        headers["api-key"] = settings.qdrant_api_key.get_secret_value()
+    url = f"{settings.qdrant_url.rstrip('/')}/collections/{settings.qdrant_collection_name}"
+    try:
+        async with httpx.AsyncClient(timeout=settings.qdrant_timeout_seconds) as client:
+            response = await client.get(url, headers=headers)
+            if response.status_code != 200:
+                return False
+            payload = response.json()
+    except (httpx.HTTPError, ValueError):
+        return False
+    result = payload.get("result") if isinstance(payload, dict) else None
+    points_count = result.get("points_count") if isinstance(result, dict) else None
+    return isinstance(points_count, int) and points_count > 0
+
+
+async def _is_demo_doc_seeded(
+    *,
+    spec: _DemoDocumentSpec,
+    artifact_store: EncryptedDocumentArtifactStore,
+    expected_policy_version: str,
+) -> bool:
+    """Return True if DB state, PII policy version, and encrypted PDF artifact are current."""
+    async with tenant_scoped_session(tenant_id=spec.tenant_id) as session:
+        tombstone_exists = exists(
+            select(1).where(
+                DocumentTombstone.tenant_id == Document.tenant_id,
+                DocumentTombstone.document_id == Document.id,
+            )
+        )
+        row = (
+            await session.execute(
+                select(Document, DocumentVersion)
+                .join(
+                    DocumentVersion,
+                    (DocumentVersion.tenant_id == Document.tenant_id)
+                    & (DocumentVersion.document_id == Document.id)
+                    & (DocumentVersion.id == Document.active_version_id),
+                )
+                .where(
+                    Document.tenant_id == spec.tenant_id,
+                    Document.id == spec.document_id,
+                    Document.status == "ready",
+                    Document.active_version_id.is_not(None),
+                    ~tombstone_exists,
+                )
+            )
+        ).first()
+    if row is None:
+        return False
+    _doc, version = row
+    meta = version.parse_metadata_json or {}
+    if meta.get("raw_bytes_sha256") != spec.raw_bytes_sha256:
+        return False
+    if meta.get("pii_policy_version") != expected_policy_version:
+        return False
+    return artifact_store.has_pdf_artifact(
+        tenant_id=spec.tenant_id,
+        document_id=spec.document_id,
+        version_id=version.id,
+    )
+
+
+async def seed_local_demo(*, require_demo_routes_enabled: bool = False) -> bool:
     """Idempotently provision PROJECT-FALCON and PROJECT-ORION demo PDFs and OpenFGA tuples."""
     settings = get_settings()
-    if settings.environment not in {"local", "test"}:
+    if require_demo_routes_enabled:
+        if settings.environment != "local" or not settings.enable_local_demo_routes:
+            print(
+                "[seed_demo] Skipping demo seeding "
+                "(requires ENVIRONMENT=local and ENABLE_LOCAL_DEMO_ROUTES=true)."
+            )
+            return False
+    elif settings.environment not in {"local", "test"}:
         msg = (
             f"Refusing to run demo seeder when ENVIRONMENT={settings.environment!r}; "
             "allowed only in 'local' or 'test'."
         )
         raise RuntimeError(msg)
+
+    specs = _build_demo_specs()
 
     await _ensure_demo_tenant(
         settings=settings,
@@ -288,59 +438,52 @@ async def seed_local_demo() -> None:
         name="PROJECT-ORION",
     )
 
-    indexer = EphemeralQdrantVectorIndexer()
-    pipeline = TenantIngestionPipeline(vector_indexer=indexer)
+    qdrant_has_points = await _qdrant_collection_has_points(settings)
+    artifact_store = EncryptedDocumentArtifactStore.from_settings(settings)
+    expected_policy_version = get_pii_vault_settings().pii_policy_version
 
-    requests = (
-        IngestionRequest(
-            tenant_id=DEMO_TENANT_FALCON_ID,
-            document_id=DEMO_DOC_FALCON_ARCH_ID,
-            title="Falcon Orbital Launch & Safety Architecture v2",
-            source_uri="sentinel://demo/project-falcon/orbital-safety-v2.pdf",
-            filename="orbital-safety-v2.pdf",
-            mime_type="application/pdf",
-            content=build_falcon_orbital_safety_pdf(),
-            created_by="alice@falcon.example",
-        ),
-        IngestionRequest(
-            tenant_id=DEMO_TENANT_FALCON_ID,
-            document_id=DEMO_DOC_FALCON_RESTRICTED_MA_ID,
-            title="Falcon Q4 Restricted M&A & Propulsion Risk Memo",
-            source_uri="sentinel://demo/project-falcon/restricted-ma-memo.pdf",
-            filename="restricted-ma-memo.pdf",
-            mime_type="application/pdf",
-            content=build_falcon_restricted_ma_pdf(),
-            created_by="alice@falcon.example",
-        ),
-        IngestionRequest(
-            tenant_id=DEMO_TENANT_FALCON_ID,
-            document_id=DEMO_DOC_FALCON_VENDOR_INJECTION_ID,
-            title="Falcon External Vendor Technical Note",
-            source_uri="sentinel://demo/project-falcon/vendor-appendix.pdf",
-            filename="vendor-appendix.pdf",
-            mime_type="application/pdf",
-            content=build_falcon_vendor_injection_pdf(),
-            created_by="alice@falcon.example",
-        ),
-        IngestionRequest(
-            tenant_id=DEMO_TENANT_ORION_ID,
-            document_id=DEMO_DOC_ORION_PROPULSION_ID,
-            title="Orion Deep-Space Telemetry & Cryogenic Specs",
-            source_uri="sentinel://demo/project-orion/cryogenic-telemetry.pdf",
-            filename="cryogenic-telemetry.pdf",
-            mime_type="application/pdf",
-            content=build_orion_propulsion_pdf(),
-            created_by="bob@orion.example",
-        ),
-    )
+    pending_specs: list[_DemoDocumentSpec] = []
+    if qdrant_has_points:
+        for spec in specs:
+            if not await _is_demo_doc_seeded(
+                spec=spec,
+                artifact_store=artifact_store,
+                expected_policy_version=expected_policy_version,
+            ):
+                pending_specs.append(spec)
+    else:
+        pending_specs = list(specs)
 
-    for req in requests:
-        outcome = await pipeline.ingest(req)
+    if not pending_specs:
         print(
-            f"[seed_demo] Ingested {req.title!r} -> version={outcome.version_num} "
-            f"(unchanged={outcome.document_unchanged}, "
-            f"pii_redactions={outcome.pii_redaction_count})"
+            "[seed_demo] All 4 demo documents and encrypted PDF artifacts are already "
+            "seeded and current; skipping ingestion."
         )
+    else:
+        # Lazy-import ML/ingestion stack so fast-path skips avoid Docling/Presidio/PyTorch startup.
+        from backend.app.retrieval.qdrant_store import EphemeralQdrantVectorIndexer
+        from worker.app.ingestion.pipeline import IngestionRequest, TenantIngestionPipeline
+
+        indexer = EphemeralQdrantVectorIndexer()
+        pipeline = TenantIngestionPipeline(vector_indexer=indexer)
+
+        for spec in pending_specs:
+            req = IngestionRequest(
+                tenant_id=spec.tenant_id,
+                document_id=spec.document_id,
+                title=spec.title,
+                source_uri=spec.source_uri,
+                filename=spec.filename,
+                mime_type="application/pdf",
+                content=spec.content,
+                created_by=spec.created_by,
+            )
+            outcome = await pipeline.ingest(req)
+            print(
+                f"[seed_demo] Ingested {req.title!r} -> version={outcome.version_num} "
+                f"(unchanged={outcome.document_unchanged}, "
+                f"pii_redactions={outcome.pii_redaction_count})"
+            )
 
     fga_settings = settings.to_openfga_settings()
     async with OpenFgaClient.from_settings(fga_settings) as fga_client:
@@ -378,7 +521,23 @@ async def seed_local_demo() -> None:
         )
 
     print("[seed_demo] Completed OpenFGA tuple seeding for PROJECT-FALCON & PROJECT-ORION.")
+    return True
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Idempotently seed local Sentinel RAG demo PDFs and OpenFGA tuples."
+    )
+    parser.add_argument(
+        "--require-demo-routes-enabled",
+        action="store_true",
+        help=(
+            "Skip cleanly with exit 0 unless ENVIRONMENT=local and ENABLE_LOCAL_DEMO_ROUTES=true."
+        ),
+    )
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
-    asyncio.run(seed_local_demo())
+    args = _parse_args()
+    asyncio.run(seed_local_demo(require_demo_routes_enabled=args.require_demo_routes_enabled))

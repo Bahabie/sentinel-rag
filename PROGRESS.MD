@@ -221,7 +221,19 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
   - `docker compose --profile app config --quiet`: Passed.
 
 ## Next Concrete Step
-- Item #2 is complete and ready for review/commit. Proceed to Item #3 from `production_readiness_audit.md` (and re-seed demo OpenFGA `owner` tuples locally via `uv run python scripts/seed_demo.py` when testing Share/Delete against existing local demo data).
+- Item #2 is complete and ready for review/commit. Proceed to Item #3 from `production_readiness_audit.md`.
+
+### Phase 5B — Automatic Fail-Closed Compose Demo Seeding (Completed — 2026-12-29)
+- **Deterministic, Fast-Path Idempotent Seeder (`scripts/seed_demo.py`, `deploy/demo/seed-if-enabled.sh`, `backend/tests/test_demo_seed.py`)**:
+  - Enabled `invariant=1` on all 4 ReportLab PDF builders so bytes and `raw_bytes_sha256` are deterministic across runs.
+  - Added `--require-demo-routes-enabled` (and shell pre-check `deploy/demo/seed-if-enabled.sh`) so seeding skips cleanly with exit `0` unless `ENVIRONMENT=local` and `ENABLE_LOCAL_DEMO_ROUTES=true`, while keeping manual `uv run python scripts/seed_demo.py` backwards-compatible.
+  - Added a fast-path check (Qdrant `points_count > 0`, `Document`/`DocumentVersion` status, `raw_bytes_sha256`, `pii_policy_version`, no tombstone, and `EncryptedDocumentArtifactStore.has_pdf_artifact`) with lazy ML imports so already-seeded stacks skip Docling/Presidio/PyTorch entirely.
+- **Zero-Bloat `demo-seeder` Target & Compose Wiring (`worker/Dockerfile`, `docker-compose.yml`, `README.md`)**:
+  - Appended `demo-seeder-builder` / `demo-seeder` targets after `runtime` in `worker/Dockerfile` (`reportlab==5.1.3` isolated in `/app/.demo-site`; `sentinel-rag-worker:local` stays `3.18GB` with zero `reportlab`; `sentinel-rag-demo-seeder:local` is `3.19GB`).
+  - Wired `demo-seed` init job (`profiles: ["app"]`, UID `10001:10001`, shared `document_artifacts` and `model_cache` volumes) before `backend` (`condition: service_completed_successfully`), and updated `README.md` with `ENABLE_LOCAL_DEMO_ROUTES=true docker compose --profile app up -d --build --wait`.
+- **Verification (2026-12-29)**:
+  - `docker compose --profile app config --quiet`, `pytest backend/tests/test_demo_seed.py -v` (`11 passed`), `ruff check` / `ruff format --check` (`156 files`), `mypy --strict` (`96 source files`), zero-bloat tree guard (`reportlab` excluded from `sentinel-backend`), and `WORKER_NO_REPORTLAB_OK` all passed.
+  - Live checks: `demo-seed` skipped in `< 1s` under `ENABLE_LOCAL_DEMO_ROUTES=false` and `ENVIRONMENT=production`; enabled run seeded all 4 demo docs + OpenFGA tuples in `18.1s`; `sentinel-backend` served all 3 Falcon demo docs and rendered `/pages/1` (`HTTP 200`, `image/png`) directly from `document_artifacts` with no `docker cp`/`chown`. On the pre-existing local DB, 3/4 docs hit the fast-path skip on repeat run while `Falcon External Vendor Technical Note` (seeded earlier before `invariant=1` with a different timestamped `raw_bytes_sha256` and unchanged normalized text) stayed at `version=1` (`unchanged=True`).
 
 ## Local Runtime Quick Reference
 

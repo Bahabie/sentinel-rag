@@ -75,3 +75,26 @@ print('Pre-warmed FastEmbed ONNX models')" \
     fi
 
 ENTRYPOINT ["/app/entrypoint.sh"]
+
+# Optional zero-bloat local demo seeder target (keeps sentinel-rag-worker:local free of reportlab).
+FROM builder AS demo-seeder-builder
+
+RUN uv export --frozen --only-group dev --no-hashes | grep -i '^reportlab==' > /tmp/reportlab.txt \
+    && uv pip install --python /app/.venv/bin/python --target /tmp/demo-site --no-deps -r /tmp/reportlab.txt \
+    && rm -f /tmp/reportlab.txt
+
+FROM runtime AS demo-seeder
+
+COPY --from=demo-seeder-builder --chown=10001:10001 /tmp/demo-site /app/.demo-site
+COPY --chown=10001:10001 scripts/seed_demo.py /app/scripts/seed_demo.py
+COPY --chown=10001:10001 deploy/demo/seed-if-enabled.sh /app/seed-if-enabled.sh
+
+USER root
+RUN chmod 0755 /app/seed-if-enabled.sh
+USER sentinel
+
+ENV PYTHONPATH="/app:/app/.demo-site"
+
+RUN python -c "import reportlab; print('Demo seeder ready:', reportlab.__version__)"
+
+ENTRYPOINT ["/app/seed-if-enabled.sh"]

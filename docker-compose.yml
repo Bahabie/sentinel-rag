@@ -277,6 +277,57 @@ services:
       - ./deploy/hatchet/bootstrap-worker-token.sh:/bootstrap/bootstrap-worker-token.sh:ro
     entrypoint: ["/bin/sh", "/bootstrap/bootstrap-worker-token.sh"]
 
+  demo-seed:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+      target: demo-seeder
+      args:
+        PREWARM_MODELS: "${PREWARM_MODELS:-false}"
+    image: sentinel-rag-demo-seeder:local
+    container_name: sentinel-demo-seed
+    restart: "no"
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+      openfga-bootstrap:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-local}
+      ENABLE_LOCAL_DEMO_ROUTES: ${ENABLE_LOCAL_DEMO_ROUTES:-false}
+      DATABASE_URL: "postgresql+asyncpg://${APP_DB_USER:-app_user}:${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}@pgbouncer:6432/${POSTGRES_DB:-sentinel}"
+      MIGRATION_DATABASE_URL: "postgresql+asyncpg://${MIGRATION_DB_USER:-migration_owner}:${MIGRATION_DB_PASSWORD:?MIGRATION_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sentinel}"
+      EXPECTED_APP_DB_USER: ${EXPECTED_APP_DB_USER:-app_user}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      QDRANT_URL: "http://qdrant:6333"
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY is required}
+      QDRANT_COLLECTION_NAME: ${QDRANT_COLLECTION_NAME:-sentinel_chunks_bge_small_en_v1_5_v1}
+      QDRANT_TIMEOUT_SECONDS: ${QDRANT_TIMEOUT_SECONDS:-5.0}
+      EMBEDDING_DENSE_MODEL: ${EMBEDDING_DENSE_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBEDDING_SPARSE_MODEL: ${EMBEDDING_SPARSE_MODEL:-Qdrant/bm25}
+      EMBEDDING_CACHE_DIR: /app/.data/models/fastembed
+      EMBEDDING_LOCAL_FILES_ONLY: ${EMBEDDING_LOCAL_FILES_ONLY:-false}
+      OPENFGA_API_URL: "http://openfga:8080"
+      OPENFGA_API_TOKEN: ${OPENFGA_API_TOKEN:?OPENFGA_API_TOKEN is required}
+      OPENFGA_STORE_NAME: ${OPENFGA_STORE_NAME:-sentinel-rag}
+      OPENFGA_STORE_ID: ${OPENFGA_STORE_ID:-}
+      OPENFGA_MODEL_ID: ${OPENFGA_MODEL_ID:-}
+      OPENFGA_TIMEOUT_SECONDS: ${OPENFGA_TIMEOUT_SECONDS:-3.0}
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0"
+      PII_VAULT_ENCRYPTION_KEY: ${PII_VAULT_ENCRYPTION_KEY:?PII_VAULT_ENCRYPTION_KEY is required}
+      PII_VAULT_KEY_VERSION: ${PII_VAULT_KEY_VERSION:-1}
+      DOCUMENT_ARTIFACT_DIR: /app/.data/documents
+      WORKER_PII_SCORE_THRESHOLD: ${WORKER_PII_SCORE_THRESHOLD:-0.5}
+      ONNX_INTRA_OP_THREADS: ${ONNX_INTRA_OP_THREADS:-2}
+    volumes:
+      - document_artifacts:/app/.data/documents
+      - model_cache:/app/.data/models
+
   backend:
     profiles: ["app"]
     image: sentinel-rag-backend:local
@@ -286,6 +337,8 @@ services:
       db-migrate:
         condition: service_completed_successfully
       openfga-bootstrap:
+        condition: service_completed_successfully
+      demo-seed:
         condition: service_completed_successfully
       hatchet-token-bootstrap:
         condition: service_completed_successfully
@@ -380,6 +433,7 @@ services:
     build:
       context: .
       dockerfile: worker/Dockerfile
+      target: runtime
       args:
         PREWARM_MODELS: "${PREWARM_MODELS:-false}"
     image: sentinel-rag-worker:local

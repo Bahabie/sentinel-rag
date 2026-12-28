@@ -23,11 +23,8 @@
     <a href="#system-architecture">Architecture</a> ·
     <a href="#defense-in-depth--adversarial-canaries">Security &amp; Canaries</a> ·
     <a href="#quickstart-3-minute-local-demo">Quickstart</a> ·
-    <a href="#workbench-ui--zero-trust-frontend">Workbench UI</a> ·
-    <a href="#benchmarks--retrieval-ablation">Benchmarks</a> ·
-    <a href="#api--local-service-topology">API &amp; Ports</a> ·
-    <a href="#verification-gates">Verification</a> ·
-    <a href="#architecture-decision-records">ADRs</a>
+    <a href="#go-deeper-for-engineers">Go Deeper</a> ·
+    <a href="#license">License</a>
   </p>
 </div>
 
@@ -202,7 +199,12 @@ uv run python -m worker.app.workflows.worker_main
 
 ---
 
-## Workbench UI & Zero-Trust Frontend
+## Go Deeper (For Engineers)
+
+<details>
+<summary><strong>Click to expand Workbench UI internals, benchmarks &amp; ablation, API &amp; service ports, verification gates, repository layout &amp; ADRs</strong></summary>
+
+### Workbench UI & Zero-Trust Frontend
 
 The [`web/`](web/) application (Next.js 15 App Router, React 19, TypeScript `strict` + `noUncheckedIndexedAccess`, Tailwind CSS v4) is engineered as a security-first inspection studio:
 
@@ -216,13 +218,11 @@ The [`web/`](web/) application (Next.js 15 App Router, React 19, TypeScript `str
   - **Header-Authenticated Ephemeral PDFs:** Page PNGs are fetched via `fetch()` with `Authorization: Bearer` into revocable `Blob` URLs (`URL.revokeObjectURL` on cleanup/navigation, never leaking tokens in `<img src>` query strings) and served with `Cache-Control: private, no-store`.
   - **XSS & Egress Hardening:** All synthesized answers and citations render strictly as React text nodes (`0` `dangerouslySetInnerHTML`), protected by `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and 100% self-hosted icons (`web/public/icons/`) and vector brand assets (`web/src/app/icon.svg`).
 
----
-
-## Benchmarks & Retrieval Ablation
+### Benchmarks & Retrieval Ablation
 
 All benchmarks were measured empirically on an Apple Silicon laptop running a 4 GB Colima VM. Full profiling notes and optimization targets are tracked in [`OPTIMIZATIONS.md`](OPTIMIZATIONS.md).
 
-### 1. Live End-to-End API Latency & Backpressure ([`loadtests/`](loadtests/README.md))
+#### 1. Live End-to-End API Latency & Backpressure ([`loadtests/`](loadtests/README.md))
 
 | Scenario | Requests | p50 Latency | p95 Latency | Outcome |
 | :--- | :---: | :---: | :---: | :--- |
@@ -235,7 +235,7 @@ All benchmarks were measured empirically on an Apple Silicon laptop running a 4 
 uv run python loadtests/bench_query_and_answer.py
 ```
 
-### 2. 4-Way Retrieval Ablation ([`evals/ablation/BENCHMARK_RESULTS.md`](evals/ablation/BENCHMARK_RESULTS.md))
+#### 2. 4-Way Retrieval Ablation ([`evals/ablation/BENCHMARK_RESULTS.md`](evals/ablation/BENCHMARK_RESULTS.md))
 
 Evaluated on `sentinel-ablation-v1.0` (`48` technical passages across 4 enterprise domains; `24` queries split evenly across **Exact Identifier**, **Conceptual Paraphrase**, and **Adversarial Distractor** diagnostic slices) against live Qdrant `v1.20.3` (`m=0`, `payload_m=16`, `is_tenant=True`):
 
@@ -258,15 +258,13 @@ uv run python -m evals.ablation.run_ablation --mode live
 uv run python -m evals.ablation.run_ablation --mode offline
 ```
 
-### 3. Container Stack Memory Footprint (`linux/arm64`)
+#### 3. Container Stack Memory Footprint (`linux/arm64`)
 
 All 6 pinned infrastructure services (`postgres:17.4-alpine3.21`, `pgbouncer:v1.24.1-p1`, `qdrant:v1.20.3`, `redis-stack-server:7.4.0-v8`, `openfga:v1.8.9`, and digest-pinned `hatchet-lite:v0.116.5` at `34.2 MiB`) consume **`387.9 MiB` combined idle RSS** (~10% of a 4 GB VM), bound strictly to `127.0.0.1` ([ADR-005](docs/decisions/ADR-005-hatchet-durable-ingestion-and-fair-queueing.md)).
 
----
+### API & Local Service Topology
 
-## API & Local Service Topology
-
-### HTTP Endpoints (`backend/app/api/`)
+#### HTTP Endpoints (`backend/app/api/`)
 
 Interactive OpenAPI documentation is served at `http://127.0.0.1:8000/docs` in non-production environments (automatically disabled when `ENVIRONMENT=production`).
 
@@ -281,7 +279,7 @@ Interactive OpenAPI documentation is served at `http://127.0.0.1:8000/docs` in n
 | `GET /api/v1/demo/bootstrap` | `ENVIRONMENT=local` + `ENABLE_LOCAL_DEMO_ROUTES=true` + Loopback + `X-Sentinel-Demo: 1` | Mints short-lived (15 min) in-memory JWTs strictly for the 3 hardcoded demo personas (`404` everywhere else). |
 | `POST /api/v1/demo/acl/toggle` | Local Demo Guard + Bearer `admin` JWT | Grants or revokes a live OpenFGA `viewer` tuple with transactional `AuditLog` rollback safety. |
 
-### Local Loopback Service Ports
+#### Local Loopback Service Ports
 
 | Address | Service | Role |
 | :--- | :--- | :--- |
@@ -294,11 +292,9 @@ Interactive OpenAPI documentation is served at `http://127.0.0.1:8000/docs` in n
 | `127.0.0.1:8080` / `8081` | OpenFGA `v1.8.9` | Tenant-scoped `schema 1.1` ReBAC engine (HTTP / gRPC, preshared auth) |
 | `127.0.0.1:8888` / `7077` | Hatchet Lite `v0.116.5` | PostgreSQL-backed durable ingestion DAG UI/REST & gRPC dispatcher |
 
----
+### Verification Gates
 
-## Verification Gates
-
-### Fast Offline Quality Gates (Zero Docker — Runs on Every PR in GitHub Actions)
+#### Fast Offline Quality Gates (Zero Docker — Runs on Every PR in GitHub Actions)
 
 ```bash
 # 1. Backend zero-bloat dependency guard (forbids PyTorch, CUDA, Triton, SciPy, NLTK)
@@ -328,7 +324,7 @@ uv run python -m evals.ablation.run_ablation --mode offline
 pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build
 ```
 
-### Full Live Infrastructure, `FORCE RLS`, Hatchet DAG & 8-Canary Security Suite
+#### Full Live Infrastructure, `FORCE RLS`, Hatchet DAG & 8-Canary Security Suite
 
 With `docker compose up -d --wait` and migrations applied:
 
@@ -343,9 +339,7 @@ RUN_LIVE_HATCHET_TESTS=1 uv run pytest backend/tests worker/tests -v
 uv run pytest evals/canaries/ -v
 ```
 
----
-
-## Repository Layout
+### Repository Layout
 
 ```text
 .
@@ -400,9 +394,7 @@ uv run pytest evals/canaries/ -v
 └── pyproject.toml                          # Python 3.12 uv monorepo workspace, Ruff & strict Mypy configuration
 ```
 
----
-
-## Architecture Decision Records
+### Architecture Decision Records
 
 Every major architectural trade-off is documented in MADR v4 format under [`docs/decisions/`](docs/decisions/) with explicit Y-statements, verification dates, and quantitative drift triggers:
 
@@ -417,6 +409,8 @@ Every major architectural trade-off is documented in MADR v4 format under [`docs
 | **[ADR-007](docs/decisions/ADR-007-qdrant-hybrid-rrf-and-openfga-batchcheck.md)** | Metadata-only Qdrant Dense + BM25 Hybrid RRF indexing, `<type>:<tid>/<id>` OpenFGA `schema 1.1` `BatchCheck`, and post-authz `FORCE RLS` text hydration. |
 | **[ADR-008](docs/decisions/ADR-008-onnx-reranker-parent-expansion-and-acl-semantic-cache.md)** | Bounded CPU ONNX Cross-Encoder reranking, `FORCE RLS` Parent-Child visual grounding expansion, and 4-TAG pure-hex RediSearch `@acl_scope_hash` semantic caching. |
 | **[ADR-009](docs/decisions/ADR-009-spotlighting-synthesis-session-memory-and-authorized-pdf-rendering.md)** | Microsoft-style Spotlighting answer synthesis, Lua-guarded pure-hex Redis session memory, and encrypted PDF page rendering with solid black PII redaction overlays. |
+
+</details>
 
 ---
 

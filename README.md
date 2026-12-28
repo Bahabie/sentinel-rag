@@ -238,3 +238,9 @@ pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build
 - [ADR-009: Microsoft-Style Spotlighting Answer Synthesis, Pure-Hex Redis Session Memory, and Encrypted PDF Page Rendering with Visual PII Redaction Overlays](docs/decisions/ADR-009-spotlighting-synthesis-session-memory-and-authorized-pdf-rendering.md)
 
 </details>
+
+---
+
+## Credits & Asset Attribution
+
+- **[Glassmorphism Icon Set](https://www.behance.net/gallery/210961753/Glassmorphism-Icon-Set-Free-Download-(png)) (`web/public/icons/`):** Designed by [Selin Kılıç](https://www.behance.net/selinncreates), used in this non-commercial open-source project with the designer's explicit permission. All rights to these icons remain with the original designer and are excluded from this repository's source code license.

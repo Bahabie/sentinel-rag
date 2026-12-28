@@ -405,12 +405,59 @@ export type AnswerSegment =
       readonly label: string;
     };
 
+export interface FormattedAnswerLine {
+  readonly isTableRow: boolean;
+  readonly segments: readonly AnswerSegment[];
+}
+
+/**
+ * Normalizes synthesized grounded answer text before segment parsing:
+ * 1. Tightens spacing around [k] tags so punctuation sits flush ([1]. instead of [1] .).
+ * 2. Splits inline pipe-delimited (|) Markdown table spans onto clean lines and drops
+ *    pure separator rows (| --- | --- |) so extractive table answers read cleanly.
+ */
+export function normalizeGroundedAnswerText(answer: string): string {
+  // Collapse horizontal spaces immediately before [k] into no space (badge ml-1 provides uniform 4px gap)
+  // and remove any horizontal space between [k] and closing punctuation ([1] . -> [1].).
+  let text = answer
+    .replace(/[ \t]+(\[\d+\])/g, "$1")
+    .replace(/(\[\d+\])[ \t]+([.,;:!?)])/g, "$1$2");
+
+  // Break space-joined pipe-delimited table rows onto distinct lines:
+  // e.g. "| Col A | Col B |[1]. | Val A | Val B |[2]." or "| A | B | | C | D |"
+  text = text
+    .replace(/(\[\d+\][.,;:]?)[ \t]+(?=\|)/g, "$1\n")
+    .replace(/\|[ \t]+\|(?=[ \t]*[^|\n]+\|)/g, "|\n|");
+
+  const rawLines = text.split("\n");
+  const cleanedLines: string[] = [];
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (
+        cleanedLines.length > 0 &&
+        cleanedLines[cleanedLines.length - 1] !== ""
+      ) {
+        cleanedLines.push("");
+      }
+      continue;
+    }
+    // Skip pure Markdown table divider rows like | --- | :---: | --- |
+    if (/^\|?[\s\-:|]+\|[\s\-:|]*$/.test(trimmed) && trimmed.includes("-")) {
+      continue;
+    }
+    cleanedLines.push(trimmed);
+  }
+  return cleanedLines.join("\n").trim();
+}
+
 /**
  * Splits synthesized answer text into plain text nodes and [k] citation tokens
  * so everything renders safely as React elements without dangerouslySetInnerHTML.
  */
 export function parseAnswerSegments(answer: string): AnswerSegment[] {
-  const parts = answer.split(/(\[\d+\])/g);
+  const normalized = normalizeGroundedAnswerText(answer);
+  const parts = normalized.split(/(\[\d+\])/g);
   const segments: AnswerSegment[] = [];
   for (const part of parts) {
     if (!part) {
@@ -432,6 +479,52 @@ export function parseAnswerSegments(answer: string): AnswerSegment[] {
     }
   }
   return segments;
+}
+
+/**
+ * Parses an answer into structured lines (distinguishing pipe-delimited table rows
+ * from prose paragraphs) with safe React segments per line.
+ */
+export function parseFormattedAnswerLines(
+  answer: string,
+): FormattedAnswerLine[] {
+  const normalized = normalizeGroundedAnswerText(answer);
+  if (!normalized) {
+    return [];
+  }
+  return normalized.split("\n").map((line) => {
+    const pipeCount = (line.match(/\|/g) ?? []).length;
+    const isTableRow = pipeCount >= 2;
+    const displayLine = isTableRow
+      ? line
+          .replace(/^\|\s*/, "")
+          .replace(/\s*\|(\[\d+\][.,;:]?)?$/, "$1")
+          .replace(/\s*\|\s*/g, "  │  ")
+      : line;
+
+    const parts = displayLine.split(/(\[\d+\])/g);
+    const segments: AnswerSegment[] = [];
+    for (const part of parts) {
+      if (!part) {
+        continue;
+      }
+      const match = /^\[(\d+)\]$/.exec(part);
+      const indexKey = match?.[1];
+      if (indexKey !== undefined) {
+        segments.push({
+          kind: "citation",
+          indexKey,
+          label: part,
+        });
+      } else {
+        segments.push({
+          kind: "text",
+          text: part,
+        });
+      }
+    }
+    return { isTableRow, segments };
+  });
 }
 
 export function createSessionUuid(): string {

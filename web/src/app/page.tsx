@@ -74,6 +74,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [unredacted, setUnredacted] = useState<boolean>(false);
   const [pdfRefreshNonce, setPdfRefreshNonce] = useState<number>(0);
+  const [overlayEnableNonce, setOverlayEnableNonce] = useState<number>(0);
 
   // Synchronize active theme onto <html data-theme="..."> without touching Web Storage.
   useEffect(() => {
@@ -310,6 +311,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
       const targetPage =
         explicitPageNo ?? cit.page_no ?? cit.bboxes[0]?.page_no ?? 1;
       setCurrentPage(Math.max(1, targetPage));
+      setOverlayEnableNonce((n) => n + 1);
     },
     [documents],
   );
@@ -513,12 +515,22 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
         onTogglePartnerAcl={() => {
           void handleTogglePartnerAcl();
         }}
+        documents={documents}
+        documentsLoading={documentsLoading}
+        documentsError={documentsError}
+        onRefreshDocuments={() => {
+          if (activePersona) {
+            void loadDocumentsForActivePersona(activePersona, true);
+          }
+        }}
+        selectedDocumentId={selectedDocument?.id ?? null}
+        onInspectDocument={handleInspectDocument}
         showSeedReminder={showSeedReminder}
       />
 
-      {/* Responsive 2-Pane Security Workbench */}
-      <main className="mx-auto grid w-full max-w-[1720px] flex-1 grid-cols-1 gap-5 p-4 lg:grid-cols-12 lg:p-5">
-        <div className="lg:col-span-6 xl:col-span-6">
+      {/* Spacious 2-Pane Executive Workbench (Tier 1 Glass Panes Only) */}
+      <main className="mx-auto grid w-full max-w-[1720px] flex-1 grid-cols-1 gap-5 p-4 lg:grid-cols-12 lg:p-6">
+        <div className="lg:col-span-6">
           <QueryAndCorpusPane
             activePersona={activePersona}
             queryText={queryText}
@@ -546,21 +558,11 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
                 focusCitationOnViewer(answerResponse, idx, explicitPage);
               }
             }}
-            documents={documents}
-            documentsLoading={documentsLoading}
-            documentsError={documentsError}
-            onRefreshDocuments={() => {
-              if (activePersona) {
-                void loadDocumentsForActivePersona(activePersona, true);
-              }
-            }}
-            selectedDocumentId={selectedDocument?.id ?? null}
-            onInspectDocument={handleInspectDocument}
           />
         </div>
 
-        <div className="lg:col-span-6 xl:col-span-6">
-          <div className="lg:sticky lg:top-28">
+        <div className="lg:col-span-6">
+          <div className="lg:sticky lg:top-[78px]">
             <PdfGroundingViewer
               token={activePersona?.access_token ?? null}
               activePersona={activePersona}
@@ -575,6 +577,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
               unredacted={unredacted}
               onToggleUnredacted={setUnredacted}
               refreshNonce={pdfRefreshNonce}
+              overlayEnableNonce={overlayEnableNonce}
             />
           </div>
         </div>

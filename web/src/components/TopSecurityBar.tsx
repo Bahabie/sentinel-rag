@@ -1,7 +1,14 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import type { DemoPersonaBootstrapItem, WorkbenchTheme } from "@/lib/types";
+import { SentinelBrandLockup } from "@/components/SentinelBrandLockup";
+import type {
+  DemoPersonaBootstrapItem,
+  DocumentRead,
+  WorkbenchTheme,
+} from "@/lib/types";
+
+type HeaderPopoverId = "persona" | "claims" | "acl" | "documents" | "system";
 
 export interface TopSecurityBarProps {
   readonly theme: WorkbenchTheme;
@@ -18,6 +25,12 @@ export interface TopSecurityBarProps {
   readonly aclToggling: boolean;
   readonly aclStatusNote: string | null;
   readonly onTogglePartnerAcl: () => void;
+  readonly documents: readonly DocumentRead[];
+  readonly documentsLoading: boolean;
+  readonly documentsError: string | null;
+  readonly onRefreshDocuments: () => void;
+  readonly selectedDocumentId: string | null;
+  readonly onInspectDocument: (doc: DocumentRead) => void;
   readonly showSeedReminder: boolean;
 }
 
@@ -65,27 +78,43 @@ export function TopSecurityBar({
   aclToggling,
   aclStatusNote,
   onTogglePartnerAcl,
+  documents,
+  documentsLoading,
+  documentsError,
+  onRefreshDocuments,
+  selectedDocumentId,
+  onInspectDocument,
   showSeedReminder,
 }: TopSecurityBarProps): React.JSX.Element {
-  const [personaMenuOpen, setPersonaMenuOpen] = useState<boolean>(false);
-  const switcherRef = useRef<HTMLDivElement | null>(null);
+  const [openPopover, setOpenPopover] = useState<HeaderPopoverId | null>(null);
+  const [copiedTenantUuid, setCopiedTenantUuid] = useState<boolean>(false);
+  const dockRef = useRef<HTMLDivElement | null>(null);
+
+  const togglePopover = (id: HeaderPopoverId) => {
+    setOpenPopover((prev) => (prev === id ? null : id));
+  };
+
+  // Close any open header popover immediately when active persona changes.
+  useEffect(() => {
+    setOpenPopover(null);
+  }, [activePersona?.persona_key]);
 
   useEffect(() => {
-    if (!personaMenuOpen) {
+    if (openPopover === null) {
       return;
     }
     const handlePointerDown = (event: MouseEvent) => {
       if (
-        switcherRef.current &&
+        dockRef.current &&
         event.target instanceof Node &&
-        !switcherRef.current.contains(event.target)
+        !dockRef.current.contains(event.target)
       ) {
-        setPersonaMenuOpen(false);
+        setOpenPopover(null);
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        setPersonaMenuOpen(false);
+        setOpenPopover(null);
       }
     };
     document.addEventListener("mousedown", handlePointerDown);
@@ -94,7 +123,26 @@ export function TopSecurityBar({
       document.removeEventListener("mousedown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
-  }, [personaMenuOpen]);
+  }, [openPopover]);
+
+  useEffect(() => {
+    if (!copiedTenantUuid) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setCopiedTenantUuid(false);
+    }, 1600);
+    return () => window.clearTimeout(timer);
+  }, [copiedTenantUuid]);
+
+  const handleCopyTenantUuid = () => {
+    if (!activePersona || typeof navigator === "undefined" || !navigator.clipboard) {
+      return;
+    }
+    void navigator.clipboard.writeText(activePersona.tenant_id).then(() => {
+      setCopiedTenantUuid(true);
+    });
+  };
 
   const activeShortName = activePersona
     ? extractPersonaShortName(activePersona)
@@ -105,162 +153,539 @@ export function TopSecurityBar({
 
   return (
     <header className="glass-header sticky top-0 z-40">
-      {/* Tier 1: Brand Identity, Zero-Trust Status, Live 0-ms OpenFGA Control & Theme Switch */}
-      <div className="mx-auto flex max-w-[1720px] flex-col gap-3 px-4 py-3 lg:flex-row lg:items-center lg:justify-between lg:px-5">
-        {/* Left: Brand Crest + Pure Typography Connection & Security Capsules */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-2.5 pr-1">
-            <div className="glass-medallion flex h-9 w-9 shrink-0 items-center justify-center rounded-xl">
-              <img
-                src="/icons/security-lock.png"
-                alt=""
-                width={22}
-                height={22}
-                draggable={false}
-                className="h-[22px] w-[22px] select-none object-contain"
-              />
-            </div>
-            <div className="flex flex-col">
-              <span className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
-                Sentinel-RAG
-              </span>
-              <span className="text-[11px] font-medium text-[var(--text-muted)]">
-                Zero-Trust Grounding Workbench
-              </span>
-            </div>
-          </div>
+      {/* Single Unified ~58px Executive Top Bar */}
+      <div className="mx-auto flex min-h-[58px] max-w-[1720px] flex-wrap items-center justify-between gap-3 px-4 py-2 lg:px-6">
+        {/* Left: Original Glassmorphism Vector Brand Emblem & Two-Tone Wordmark Lockup */}
+        <SentinelBrandLockup />
 
-          {/* Connection Status Capsule (Pure Typography — No Status Dot) */}
+        {/* Right: Structured Identity + Interactive Glass Icon Popover Dock */}
+        <div
+          ref={dockRef}
+          className="flex flex-wrap items-center gap-1.5 sm:gap-2"
+        >
+          {/* 1. Structured Enterprise Persona Switcher */}
+          {personas.length > 0 && activePersona ? (
+            <div className="relative">
+              <button
+                type="button"
+                aria-haspopup="listbox"
+                aria-expanded={openPopover === "persona"}
+                data-active={openPopover === "persona" ? "true" : "false"}
+                onClick={() => togglePopover("persona")}
+                className="persona-control inline-flex max-w-full min-w-0 items-center gap-2 rounded-full p-1 pr-2.5 text-xs"
+              >
+                <span className="persona-avatar inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-semibold tracking-tight">
+                  {activeInitials}
+                </span>
+                <span className="truncate font-semibold tracking-tight">
+                  {activeShortName}
+                </span>
+                <span
+                  className="persona-divider h-3.5 w-px shrink-0"
+                  aria-hidden="true"
+                />
+                <span className="persona-scope hidden shrink-0 rounded-full px-2 py-0.5 font-sans text-[11px] font-medium uppercase tracking-wide sm:inline">
+                  {activePersona.tenant_name}
+                </span>
+                <svg
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="m7 15 5 5 5-5" />
+                  <path d="m7 9 5-5 5 5" />
+                </svg>
+              </button>
+
+              {openPopover === "persona" ? (
+                <div
+                  role="listbox"
+                  aria-label="Select demo persona"
+                  className="glass-popover absolute right-0 top-full z-50 mt-2.5 w-[min(92vw,380px)] rounded-2xl p-2"
+                >
+                  <div className="px-2.5 py-1.5 text-xs font-medium text-[var(--text-muted)]">
+                    Switch Verified Demo Identity
+                  </div>
+                  <div className="divide-y divide-[var(--divider-subtle)]">
+                    {personas.map((persona) => {
+                      const isSelected =
+                        activePersona.persona_key === persona.persona_key;
+                      const shortName = extractPersonaShortName(persona);
+                      const roleSummary = extractPersonaRoleSummary(persona);
+                      const initials = extractPersonaInitials(shortName);
+
+                      return (
+                        <button
+                          key={persona.persona_key}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          onClick={() => {
+                            setOpenPopover(null);
+                            onSelectPersona(persona.persona_key);
+                          }}
+                          className={`flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2.5 text-left transition ${
+                            isSelected
+                              ? "bg-[var(--active-surface)]"
+                              : "hover:bg-[var(--hover-surface)]"
+                          }`}
+                        >
+                          <span className="persona-avatar mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-semibold">
+                            {initials}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold text-[var(--text-primary)]">
+                                {shortName}
+                              </span>
+                              <span className="font-sans text-[11px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                                {persona.tenant_name}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
+                              {roleSummary}
+                            </p>
+                            <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-subtle)]">
+                              {persona.user_id}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* 2. Distinct Borderless Security Claims / JWT Inspector Trigger */}
+          {activePersona ? (
+            <div className="relative">
+              <button
+                type="button"
+                aria-expanded={openPopover === "claims"}
+                data-open={openPopover === "claims" ? "true" : "false"}
+                onClick={() => togglePopover("claims")}
+                title="Inspect verified JWT claims, full Tenant UUID, and RBAC scopes"
+                className="icon-trigger inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium"
+              >
+                <img
+                  src="/icons/security-lock.png"
+                  alt=""
+                  width={18}
+                  height={18}
+                  draggable={false}
+                  className="h-[18px] w-[18px] shrink-0 select-none object-contain"
+                />
+                <span className="hidden md:inline">Claims</span>
+                <span className="hidden font-mono text-[11px] text-[var(--text-muted)] lg:inline">
+                  · {activePersona.roles.length}
+                </span>
+              </button>
+
+              {openPopover === "claims" ? (
+                <div className="glass-popover absolute right-0 top-full z-50 mt-2.5 w-[min(92vw,390px)] rounded-2xl p-4">
+                  <div className="flex items-center justify-between border-b border-[var(--divider-subtle)] pb-2.5">
+                    <span className="text-xs font-semibold text-[var(--text-primary)]">
+                      Verified Security Passport
+                    </span>
+                    <span className="font-sans text-[11px] font-medium text-[var(--text-muted)]">
+                      In-Memory JWT
+                    </span>
+                  </div>
+
+                  <dl className="mt-3 divide-y divide-[var(--divider-subtle)] text-xs">
+                    <div className="flex items-center justify-between gap-3 py-2">
+                      <dt className="text-[var(--text-muted)]">Principal</dt>
+                      <dd className="truncate font-mono text-[var(--text-primary)]">
+                        {activePersona.user_id}
+                      </dd>
+                    </div>
+
+                    <div className="py-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <dt className="text-[var(--text-muted)]">
+                          Tenant UUID
+                        </dt>
+                        <button
+                          type="button"
+                          onClick={handleCopyTenantUuid}
+                          className="rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)]"
+                        >
+                          {copiedTenantUuid ? "Copied" : "Copy"}
+                        </button>
+                      </div>
+                      <dd className="mt-1 break-all font-mono text-[11px] text-[var(--text-primary)]">
+                        {activePersona.tenant_id}
+                      </dd>
+                    </div>
+
+                    <div className="flex items-start justify-between gap-3 py-2">
+                      <dt className="text-[var(--text-muted)]">RBAC Scopes</dt>
+                      <dd className="flex flex-wrap justify-end gap-1.5">
+                        {activePersona.roles.map((role) => (
+                          <span
+                            key={role}
+                            className="rounded-md border border-[var(--divider-strong)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]"
+                          >
+                            {role}
+                          </span>
+                        ))}
+                      </dd>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 pt-2">
+                      <dt className="text-[var(--text-muted)]">Storage</dt>
+                      <dd className="text-[var(--text-secondary)]">
+                        React memory only (zero cookies/storage)
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           <span
-            className={`g-capsule inline-flex items-center rounded-full px-3 py-1 text-xs font-medium ${
-              bootstrapStatus === "ready"
-                ? "g-pill-positive"
-                : bootstrapStatus === "loading"
-                  ? "g-pill-neutral"
-                  : "g-pill-danger"
-            }`}
-          >
-            {bootstrapStatus === "ready"
-              ? "Connected"
-              : bootstrapStatus === "loading"
-                ? "Connecting"
-                : "Offline"}
-          </span>
+            className="mx-0.5 hidden h-5 w-px bg-[var(--divider-subtle)] sm:inline-block"
+            aria-hidden="true"
+          />
 
-          <span className="g-capsule g-pill-neutral inline-flex items-center rounded-full px-3 py-1 text-xs font-medium">
-            In-Memory JWT
-          </span>
-
-          <button
-            type="button"
-            onClick={onRefreshBootstrap}
-            disabled={bootstrapStatus === "loading"}
-            className="g-capsule g-pill-neutral inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium hover:-translate-y-[0.5px] disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <img
-              src="/icons/artifact-sync.png"
-              alt=""
-              width={15}
-              height={15}
-              draggable={false}
-              className="h-[15px] w-[15px] shrink-0 select-none object-contain"
-            />
-            <span>Refresh Tokens</span>
-          </button>
-        </div>
-
-        {/* Right: Live 0-ms OpenFGA Partner Tuple Control + 1-Click Dual-Theme Toggle */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="glass-well flex flex-wrap items-center gap-2.5 rounded-2xl px-3 py-1.5 sm:rounded-full">
-            <div className="glass-medallion flex h-7 w-7 shrink-0 items-center justify-center rounded-lg">
+          {/* 3. OpenFGA 0-ms Partner Tuple Control Popover */}
+          <div className="relative">
+            <button
+              type="button"
+              aria-expanded={openPopover === "acl"}
+              data-open={openPopover === "acl" ? "true" : "false"}
+              onClick={() => togglePopover("acl")}
+              title="OpenFGA 0-ms Partner Tuple Control (Restricted M&A Memo)"
+              className="icon-trigger relative inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium"
+            >
               <img
                 src="/icons/acl-toggle.png"
                 alt=""
                 width={18}
                 height={18}
                 draggable={false}
-                className="h-[18px] w-[18px] select-none object-contain"
+                className="h-[18px] w-[18px] shrink-0 select-none object-contain"
               />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="font-medium text-[var(--text-primary)]">
-                OpenFGA 0-ms Tuple
-              </span>
-              <span
-                className="hidden font-mono text-xs text-[var(--text-muted)] xl:inline"
-                title="Restricted M&A Memo viewer relation principal"
-              >
-                {revocableTargetUserId || "alex.mercer@partner.example"}
-              </span>
-              <span
-                className={`g-capsule inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                  partnerViewerGranted ? "g-pill-positive" : "g-pill-danger"
-                }`}
-              >
-                {partnerViewerGranted ? "Viewer Granted" : "Viewer Revoked"}
-              </span>
-              {aclStatusNote ? (
-                <span className="g-capsule g-pill-system inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium">
-                  {aclStatusNote}
-                </span>
+              <span className="hidden lg:inline">ACL</span>
+              {!partnerViewerGranted ? (
+                <span
+                  className="h-1.5 w-1.5 rounded-full bg-rose-500"
+                  title="Partner viewer access currently revoked"
+                />
               ) : null}
-            </div>
+            </button>
 
+            {openPopover === "acl" ? (
+              <div className="glass-popover absolute right-0 top-full z-50 mt-2.5 w-[min(92vw,360px)] rounded-2xl p-4">
+                <div className="flex items-center justify-between border-b border-[var(--divider-subtle)] pb-2.5">
+                  <div>
+                    <p className="text-xs font-semibold text-[var(--text-primary)]">
+                      OpenFGA 0-ms Tuple Control
+                    </p>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Restricted M&amp;A Memo · relation: viewer
+                    </p>
+                  </div>
+                  <span
+                    className={`text-xs font-medium ${
+                      partnerViewerGranted
+                        ? "text-[var(--text-secondary)]"
+                        : "text-rose-600"
+                    }`}
+                  >
+                    {partnerViewerGranted ? "Granted" : "Revoked"}
+                  </span>
+                </div>
+
+                <div className="mt-3 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-muted)]">Principal</span>
+                    <span className="font-mono text-[var(--text-primary)]">
+                      {revocableTargetUserId || "alex.mercer@partner.example"}
+                    </span>
+                  </div>
+
+                  {aclStatusNote ? (
+                    <p className="text-xs font-medium text-[#2563EB]">
+                      {aclStatusNote}
+                    </p>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    onClick={onTogglePartnerAcl}
+                    disabled={
+                      !canToggleAcl ||
+                      aclToggling ||
+                      bootstrapStatus !== "ready"
+                    }
+                    className={`g-capsule mt-1 flex w-full items-center justify-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45 ${
+                      partnerViewerGranted ? "g-pill-danger" : "g-pill-neutral"
+                    }`}
+                  >
+                    <span>
+                      {aclToggling
+                        ? "Updating OpenFGA Tuple…"
+                        : partnerViewerGranted
+                          ? "Revoke Partner ACL"
+                          : "Grant Partner ACL"}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          {/* 4. Authorized Documents Popover */}
+          <div className="relative">
             <button
               type="button"
-              onClick={onTogglePartnerAcl}
-              disabled={
-                !canToggleAcl || aclToggling || bootstrapStatus !== "ready"
-              }
-              className={`g-capsule ml-auto inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold hover:-translate-y-[0.5px] disabled:cursor-not-allowed disabled:opacity-45 ${
-                partnerViewerGranted ? "g-pill-danger" : "g-pill-positive"
-              }`}
+              aria-expanded={openPopover === "documents"}
+              data-open={openPopover === "documents" ? "true" : "false"}
+              onClick={() => togglePopover("documents")}
+              title="Authorized Documents (OpenFGA ListObjects + FORCE RLS)"
+              className="icon-trigger inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium"
             >
+              <img
+                src="/icons/corpus-folder.png"
+                alt=""
+                width={18}
+                height={18}
+                draggable={false}
+                className="h-[18px] w-[18px] shrink-0 select-none object-contain"
+              />
+              <span className="hidden lg:inline">Docs</span>
+              <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                <span className="mr-1 hidden lg:inline">·</span>
+                {documents.length}
+              </span>
+            </button>
+
+            {openPopover === "documents" ? (
+              <div className="glass-popover absolute right-0 top-full z-50 mt-2.5 w-[min(92vw,420px)] rounded-2xl p-3">
+                <div className="flex items-center justify-between border-b border-[var(--divider-subtle)] px-1 pb-2.5">
+                  <div>
+                    <p className="text-xs font-semibold text-[var(--text-primary)]">
+                      Authorized Documents ({documents.length})
+                    </p>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      Live OpenFGA viewer scope under PostgreSQL FORCE RLS
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onRefreshDocuments}
+                    disabled={documentsLoading || !activePersona}
+                    className="rounded-lg px-2 py-1 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)] disabled:opacity-45"
+                  >
+                    {documentsLoading ? "Syncing…" : "Refresh"}
+                  </button>
+                </div>
+
+                <div className="mt-2 max-h-80 divide-y divide-[var(--divider-subtle)] overflow-y-auto">
+                  {documentsError ? (
+                    <p className="p-2 text-xs text-rose-600">
+                      {documentsError}
+                    </p>
+                  ) : documents.length === 0 ? (
+                    <p className="p-4 text-center text-xs text-[var(--text-muted)]">
+                      No authorized ready documents for this persona.
+                    </p>
+                  ) : (
+                    documents.map((doc) => {
+                      const isSelected = selectedDocumentId === doc.id;
+                      return (
+                        <button
+                          key={doc.id}
+                          type="button"
+                          onClick={() => {
+                            onInspectDocument(doc);
+                            setOpenPopover(null);
+                          }}
+                          className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2.5 text-left transition ${
+                            isSelected
+                              ? "bg-[var(--active-surface)]"
+                              : "hover:bg-[var(--hover-surface)]"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                              {doc.title}
+                            </p>
+                            <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
+                              {doc.active_version_num !== null
+                                ? `v${doc.active_version_num}`
+                                : "v—"}
+                              {doc.page_count !== null
+                                ? ` · ${doc.page_count} ${
+                                    doc.page_count === 1 ? "page" : "pages"
+                                  }`
+                                : ""}
+                              {` · ${doc.id.slice(0, 8)}`}
+                            </p>
+                          </div>
+                          <span
+                            className={`shrink-0 text-xs font-medium ${
+                              isSelected
+                                ? "text-[#2563EB]"
+                                : "text-[var(--text-muted)]"
+                            }`}
+                          >
+                            {isSelected ? "Viewing" : "Inspect"}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          {/* 5. System & Token Health Popover */}
+          <div className="relative">
+            <button
+              type="button"
+              aria-label={`System and Token Health: ${
+                bootstrapStatus === "ready"
+                  ? "Connected"
+                  : bootstrapStatus === "loading"
+                    ? "Connecting"
+                    : "Offline"
+              }`}
+              aria-expanded={openPopover === "system"}
+              data-open={openPopover === "system" ? "true" : "false"}
+              onClick={() => togglePopover("system")}
+              title={`System & Token Health: ${
+                bootstrapStatus === "ready"
+                  ? "Connected (In-Memory JWT — click to inspect or refresh)"
+                  : bootstrapStatus === "loading"
+                    ? "Connecting to Sentinel RAG API…"
+                    : "Offline — click for token refresh & setup details"
+              }`}
+              className="icon-trigger relative inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium"
+            >
+              <img
+                src="/icons/artifact-sync.png"
+                alt=""
+                width={18}
+                height={18}
+                draggable={false}
+                className="h-[18px] w-[18px] shrink-0 select-none object-contain"
+              />
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  bootstrapStatus === "ready"
+                    ? "bg-emerald-500"
+                    : bootstrapStatus === "loading"
+                      ? "bg-slate-400"
+                      : "bg-rose-500"
+                }`}
+              />
+            </button>
+
+            {openPopover === "system" ? (
+              <div className="glass-popover absolute right-0 top-full z-50 mt-2.5 w-[min(92vw,340px)] rounded-2xl p-4">
+                <div className="flex items-center justify-between border-b border-[var(--divider-subtle)] pb-2.5">
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    API &amp; Token Status
+                  </span>
+                  <span
+                    className={`text-xs font-medium ${
+                      bootstrapStatus === "error"
+                        ? "text-rose-600"
+                        : "text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {bootstrapStatus === "ready"
+                      ? "Connected"
+                      : bootstrapStatus === "loading"
+                        ? "Connecting"
+                        : "Offline"}
+                  </span>
+                </div>
+
+                <div className="mt-3 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[var(--text-muted)]">
+                      Credential Mode
+                    </span>
+                    <span className="font-sans font-medium text-[var(--text-primary)]">
+                      In-Memory JWT
+                    </span>
+                  </div>
+
+                  {bootstrapError ? (
+                    <p className="text-xs text-rose-600">{bootstrapError}</p>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onRefreshBootstrap();
+                      setOpenPopover(null);
+                    }}
+                    disabled={bootstrapStatus === "loading"}
+                    className="g-capsule g-pill-neutral mt-1 flex w-full items-center justify-center rounded-full px-3 py-1.5 text-xs font-medium disabled:opacity-45"
+                  >
+                    {bootstrapStatus === "loading"
+                      ? "Refreshing Tokens…"
+                      : "Refresh Demo Tokens"}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          <span
+            className="mx-0.5 h-5 w-px bg-[var(--divider-subtle)]"
+            aria-hidden="true"
+          />
+
+          {/* 6. Single Minimalist Sun / Moon Theme Toggle Button */}
+          <button
+            type="button"
+            onClick={() =>
+              onToggleTheme(theme === "porcelain" ? "midnight" : "porcelain")
+            }
+            aria-label={
+              theme === "porcelain"
+                ? "Switch to Executive Midnight theme"
+                : "Switch to Daylight Porcelain theme"
+            }
+            title={
+              theme === "porcelain"
+                ? "Switch to Executive Midnight"
+                : "Switch to Daylight Porcelain"
+            }
+            className="icon-trigger inline-flex h-8 w-8 items-center justify-center rounded-lg"
+          >
+            {theme === "porcelain" ? (
               <svg
-                className="h-3.5 w-3.5 shrink-0"
+                className="h-4 w-4"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
-                strokeWidth="2"
+                strokeWidth="1.8"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               >
-                <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
-                <line x1="12" y1="2" x2="12" y2="12" />
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
               </svg>
-              <span>
-                {aclToggling
-                  ? "Updating…"
-                  : partnerViewerGranted
-                    ? "Revoke Partner ACL"
-                    : "Grant Partner ACL"}
-              </span>
-            </button>
-          </div>
-
-          {/* 1-Click Dual-Theme Switcher (Daylight Porcelain Default | Executive Midnight) */}
-          <div
-            role="group"
-            aria-label="Color theme"
-            className="glass-well inline-flex items-center rounded-full p-0.5"
-          >
-            <button
-              type="button"
-              aria-pressed={theme === "porcelain"}
-              onClick={() => onToggleTheme("porcelain")}
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
-                theme === "porcelain"
-                  ? "g-capsule g-pill-system font-semibold"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
+            ) : (
               <svg
-                className="h-3.5 w-3.5 shrink-0"
+                className="h-4 w-4"
                 viewBox="0 0 24 24"
                 fill="none"
                 stroke="currentColor"
-                strokeWidth="2"
+                strokeWidth="1.8"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               >
@@ -274,243 +699,39 @@ export function TopSecurityBar({
                 <path d="m6.34 17.66-1.41 1.41" />
                 <path d="m19.07 4.93-1.41 1.41" />
               </svg>
-              <span>Porcelain</span>
-            </button>
-            <button
-              type="button"
-              aria-pressed={theme === "midnight"}
-              onClick={() => onToggleTheme("midnight")}
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium transition ${
-                theme === "midnight"
-                  ? "g-capsule g-pill-system font-semibold"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              <svg
-                className="h-3.5 w-3.5 shrink-0"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
-              </svg>
-              <span>Midnight</span>
-            </button>
-          </div>
+            )}
+          </button>
         </div>
       </div>
 
-      {/* Tier 2: Structured Enterprise Persona Switcher & Verified JWT Identity Passport */}
-      {personas.length > 0 && activePersona ? (
-        <div className="border-t border-[var(--divider-subtle)]">
-          <div className="mx-auto flex max-w-[1720px] flex-col gap-2.5 px-4 py-2.5 lg:flex-row lg:items-center lg:justify-between lg:px-5">
-            {/* Left: Structured Persona Switcher Dropdown + Attached Dual-Personas Icon */}
-            <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-              <div className="flex items-center gap-2">
-                <div className="glass-medallion flex h-7 w-7 shrink-0 items-center justify-center rounded-lg">
-                  <img
-                    src="/icons/tenant-personas.png"
-                    alt=""
-                    width={18}
-                    height={18}
-                    draggable={false}
-                    className="h-[18px] w-[18px] select-none object-contain"
-                  />
-                </div>
-                <span className="text-xs font-medium text-[var(--text-muted)]">
-                  Active Identity
-                </span>
-              </div>
-
-              <div ref={switcherRef} className="relative max-w-full min-w-0">
-                <button
-                  type="button"
-                  aria-haspopup="listbox"
-                  aria-expanded={personaMenuOpen}
-                  data-active={personaMenuOpen ? "true" : "false"}
-                  onClick={() => setPersonaMenuOpen((open) => !open)}
-                  className="persona-control inline-flex max-w-full min-w-0 items-center gap-2 rounded-full p-1 pr-2.5 text-xs"
-                >
-                  <span className="persona-avatar inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-semibold tracking-tight">
-                    {activeInitials}
-                  </span>
-                  <span className="truncate font-semibold tracking-tight">
-                    {activeShortName}
-                  </span>
-                  <span
-                    className="persona-divider h-3.5 w-px shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span className="persona-scope shrink-0 rounded-full px-2 py-0.5 font-mono text-xs font-medium">
-                    {activePersona.tenant_name}
-                  </span>
-                  <svg
-                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="m7 15 5 5 5-5" />
-                    <path d="m7 9 5-5 5 5" />
-                  </svg>
-                </button>
-
-                {/* Frosted Glass Enterprise Persona Menu */}
-                {personaMenuOpen ? (
-                  <div
-                    role="listbox"
-                    aria-label="Select demo persona"
-                    className="glass-panel absolute left-0 top-full z-50 mt-2 w-[min(92vw,420px)] rounded-2xl p-2"
-                  >
-                    <div className="px-2.5 py-1.5 text-xs font-medium text-[var(--text-muted)]">
-                      Switch Verified Demo Identity &amp; Tenant Scope
-                    </div>
-                    <div className="space-y-1">
-                      {personas.map((persona) => {
-                        const isSelected =
-                          activePersona.persona_key === persona.persona_key;
-                        const shortName = extractPersonaShortName(persona);
-                        const roleSummary = extractPersonaRoleSummary(persona);
-                        const initials = extractPersonaInitials(shortName);
-
-                        return (
-                          <button
-                            key={persona.persona_key}
-                            type="button"
-                            role="option"
-                            aria-selected={isSelected}
-                            onClick={() => {
-                              setPersonaMenuOpen(false);
-                              onSelectPersona(persona.persona_key);
-                            }}
-                            className={`flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition ${
-                              isSelected
-                                ? "glass-well"
-                                : "hover:bg-slate-500/10"
-                            }`}
-                          >
-                            <span className="persona-avatar mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-semibold tracking-tight">
-                              {initials}
-                            </span>
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                <span className="text-xs font-semibold text-[var(--text-primary)]">
-                                  {shortName}
-                                </span>
-                                <span className="persona-scope rounded-full px-2 py-0.5 font-mono text-xs font-medium">
-                                  {persona.tenant_name}
-                                </span>
-                              </div>
-                              <p className="mt-0.5 truncate text-xs text-[var(--text-muted)]">
-                                {roleSummary}
-                              </p>
-                              <p className="mt-0.5 truncate font-mono text-xs text-[var(--text-subtle)]">
-                                {persona.user_id} · [{persona.roles.join(", ")}]
-                              </p>
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            </div>
-
-            {/* Right: Verified JWT Claims Passport (Tenant UUID, Principal, RBAC Roles) */}
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="g-capsule g-pill-neutral inline-flex items-center rounded-full px-2.5 py-0.5 font-mono text-xs">
-                <span className="mr-1.5 font-sans text-[var(--text-muted)]">
-                  Actor
-                </span>
-                <span>{activePersona.user_id}</span>
-              </span>
-
-              <span className="g-capsule g-pill-neutral inline-flex items-center rounded-full px-2.5 py-0.5 font-mono text-xs">
-                <span className="mr-1.5 font-sans text-[var(--text-muted)]">
-                  Tenant
-                </span>
-                <span>{activePersona.tenant_id.slice(0, 8)}…</span>
-              </span>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {activePersona.roles.map((role) => (
-                  <span
-                    key={role}
-                    className="g-capsule g-pill-system inline-flex items-center rounded-full px-2.5 py-0.5 font-mono text-xs font-medium"
-                  >
-                    {role}
-                  </span>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {/* Graceful Offline / Local Demo Bootstrap Instructions */}
+      {/* Slim Offline / Unseeded Setup Callout (Only Shown When Action Is Required) */}
       {bootstrapStatus === "error" || showSeedReminder ? (
-        <div className="border-t border-[var(--divider-subtle)]">
-          <div className="mx-auto max-w-[1720px] px-4 py-3 lg:px-5">
-            <div className="glass-panel rounded-2xl p-4">
-              <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-                <div className="flex items-start gap-3">
-                  <div className="glass-medallion flex h-9 w-9 shrink-0 items-center justify-center rounded-xl">
-                    <img
-                      src="/icons/artifact-sync.png"
-                      alt=""
-                      width={20}
-                      height={20}
-                      draggable={false}
-                      className="h-5 w-5 select-none object-contain"
-                    />
-                  </div>
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-semibold text-[var(--text-primary)]">
-                        {bootstrapStatus === "error"
-                          ? "Local Demo Bootstrap Unavailable"
-                          : "Demo Corpus Not Detected in Active Tenant"}
-                      </span>
-                      <span className="g-capsule g-pill-warning inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium">
-                        Action Required
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
-                      {bootstrapError ??
-                        "No seeded demo PDFs were returned for PROJECT-FALCON. Run the idempotent demo seeder and start the local API with demo routes enabled:"}
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={onRefreshBootstrap}
-                  className="g-capsule g-pill-system inline-flex items-center gap-1.5 self-start rounded-full px-3.5 py-1.5 text-xs font-semibold hover:-translate-y-[0.5px]"
-                >
-                  <img
-                    src="/icons/artifact-sync.png"
-                    alt=""
-                    width={15}
-                    height={15}
-                    draggable={false}
-                    className="h-[15px] w-[15px] shrink-0 select-none object-contain"
-                  />
-                  <span>Retry Connection</span>
-                </button>
-              </div>
-
-              <pre className="glass-well mt-3 overflow-x-auto rounded-xl p-3 font-mono text-xs leading-relaxed text-[var(--text-primary)]">
-                {`uv run python scripts/seed_demo.py
-ENABLE_LOCAL_DEMO_ROUTES=true uv run uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
-pnpm --dir web dev`}
-              </pre>
+        <div className="border-t border-[var(--divider-subtle)] px-4 py-2.5 lg:px-6">
+          <div className="mx-auto flex max-w-[1720px] flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
+            <div className="text-xs text-[var(--text-secondary)]">
+              <span className="font-semibold text-amber-700">
+                {bootstrapStatus === "error"
+                  ? "API Offline — "
+                  : "Demo Corpus Not Seeded — "}
+              </span>
+              <span>
+                {bootstrapError ??
+                  "Run scripts/seed_demo.py and start the API with ENABLE_LOCAL_DEMO_ROUTES=true."}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="rounded-lg border border-[var(--divider-subtle)] bg-[var(--input-bg)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-primary)]">
+                uv run python scripts/seed_demo.py &amp;&amp;
+                ENABLE_LOCAL_DEMO_ROUTES=true uv run uvicorn
+                backend.app.main:app --port 8000
+              </code>
+              <button
+                type="button"
+                onClick={onRefreshBootstrap}
+                className="primary-cta rounded-full px-3 py-1 text-xs font-medium"
+              >
+                Retry
+              </button>
             </div>
           </div>
         </div>

@@ -1,16 +1,17 @@
 "use client";
 
-import React, { useState } from "react";
-import { parseAnswerSegments } from "@/lib/api";
+import React, { useEffect, useRef, useState } from "react";
+import { parseFormattedAnswerLines, type AnswerSegment } from "@/lib/api";
 import {
   DEMO_PROBE_SCENARIOS,
   type AnswerResponse,
   type CitationMapEntry,
   type DemoPersonaBootstrapItem,
-  type DocumentRead,
   type GroundedCitation,
   type SessionTurnItem,
 } from "@/lib/types";
+
+type LeftPopoverId = "probes" | "settings";
 
 export interface QueryAndCorpusPaneProps {
   readonly activePersona: DemoPersonaBootstrapItem | null;
@@ -40,12 +41,15 @@ export interface QueryAndCorpusPaneProps {
     citationIndex: number,
     explicitPageNo?: number | null,
   ) => void;
-  readonly documents: readonly DocumentRead[];
-  readonly documentsLoading: boolean;
-  readonly documentsError: string | null;
-  readonly onRefreshDocuments: () => void;
-  readonly selectedDocumentId: string | null;
-  readonly onInspectDocument: (doc: DocumentRead) => void;
+}
+
+function extractPersonaShortName(persona: DemoPersonaBootstrapItem): string {
+  const raw = persona.display_name.trim();
+  const parenIdx = raw.indexOf("(");
+  if (parenIdx > 0) {
+    return raw.slice(0, parenIdx).trim();
+  }
+  return raw || persona.user_id;
 }
 
 function resolveCitationArrayIndex(
@@ -95,19 +99,49 @@ export function QueryAndCorpusPane({
   answerError,
   activeCitationIndex,
   onSelectCitation,
-  documents,
-  documentsLoading,
-  documentsError,
-  onRefreshDocuments,
-  selectedDocumentId,
-  onInspectDocument,
 }: QueryAndCorpusPaneProps): React.JSX.Element {
-  const [activeTab, setActiveTab] = useState<"citations" | "documents">(
-    "citations",
-  );
+  const [openPopover, setOpenPopover] = useState<LeftPopoverId | null>(null);
+  const [citationsOpen, setCitationsOpen] = useState<boolean>(false);
   const [expandedChunks, setExpandedChunks] = useState<Record<string, boolean>>(
     {},
   );
+  const headerControlsRef = useRef<HTMLDivElement | null>(null);
+
+  const togglePopover = (id: LeftPopoverId) => {
+    setOpenPopover((prev) => (prev === id ? null : id));
+  };
+
+  // Close any open studio popover and reset collapsed drawer state when switching personas.
+  useEffect(() => {
+    setOpenPopover(null);
+    setCitationsOpen(false);
+  }, [activePersona?.persona_key]);
+
+  useEffect(() => {
+    if (openPopover === null) {
+      return;
+    }
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        headerControlsRef.current &&
+        event.target instanceof Node &&
+        !headerControlsRef.current.contains(event.target)
+      ) {
+        setOpenPopover(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOpenPopover(null);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [openPopover]);
 
   const toggleChunkExpanded = (key: string) => {
     setExpandedChunks((prev) => ({
@@ -128,267 +162,402 @@ export function QueryAndCorpusPane({
     }
   };
 
+  const renderSegments = (
+    segments: readonly AnswerSegment[],
+    turn: SessionTurnItem,
+    isFocusedTurn: boolean,
+  ): React.ReactNode => {
+    const turnResp = turn.response;
+    return segments.map((segment, segIdx) => {
+      if (segment.kind === "text") {
+        return <React.Fragment key={segIdx}>{segment.text}</React.Fragment>;
+      }
+      const mappedEntry = turnResp.citation_map[segment.indexKey];
+      const numericIdx = Number.parseInt(segment.indexKey, 10);
+      const resolvedArrayIdx = resolveCitationArrayIndex(
+        turnResp.citations,
+        mappedEntry,
+        numericIdx,
+      );
+      const isClickable = resolvedArrayIdx !== -1;
+      const isSelected =
+        isFocusedTurn &&
+        isClickable &&
+        activeCitationIndex === resolvedArrayIdx;
+
+      return (
+        <button
+          key={segIdx}
+          type="button"
+          disabled={!isClickable}
+          data-selected={isSelected ? "true" : "false"}
+          title={
+            mappedEntry
+              ? `${mappedEntry.document_title}${
+                  mappedEntry.page_no !== null
+                    ? ` (Page ${mappedEntry.page_no})`
+                    : ""
+                }`
+              : `Citation ${segment.label}`
+          }
+          onClick={() => {
+            if (isClickable) {
+              onSelectTurnCitation(
+                turn.turnId,
+                resolvedArrayIdx,
+                mappedEntry?.page_no ?? null,
+              );
+            }
+          }}
+          className={`ml-1 mr-0 inline-flex items-center justify-center px-1.5 py-[1px] text-xs ${
+            isClickable
+              ? "citation-inline-badge cursor-pointer"
+              : "rounded bg-slate-400/25 font-mono font-semibold text-[var(--text-muted)]"
+          }`}
+        >
+          {segment.label}
+        </button>
+      );
+    });
+  };
+
   const citations = answerResponse?.citations ?? [];
+  const quickStartProbes = DEMO_PROBE_SCENARIOS.slice(0, 3);
+  const personaShortName = activePersona
+    ? extractPersonaShortName(activePersona)
+    : null;
 
   return (
-    <section className="flex flex-col gap-5">
-      {/* 1. Verification Scenarios (Seeded Corpus Probes) */}
-      <div className="glass-panel rounded-2xl p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--divider-subtle)] pb-3">
-          <div className="flex items-center gap-2.5">
-            <div className="glass-medallion flex h-8 w-8 shrink-0 items-center justify-center rounded-xl">
+    <section className="glass-panel flex min-h-[calc(100vh-118px)] flex-col rounded-2xl">
+      {/* Compact Hairline Studio Header — Zero Dead Icons */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--divider-subtle)] px-5 py-3.5">
+        <div className="flex items-baseline gap-2.5">
+          <h1 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
+            Grounded Q&amp;A
+          </h1>
+          <span className="font-sans text-xs font-medium text-[var(--text-muted)]">
+            {sessionTurns.length === 0
+              ? "New Session"
+              : `${sessionTurns.length} ${
+                  sessionTurns.length === 1 ? "turn" : "turns"
+                }`}
+          </span>
+        </div>
+
+        {/* Interactive Icon Popover Triggers: Probes + Session/Cache Settings */}
+        <div ref={headerControlsRef} className="flex items-center gap-1.5">
+          {/* 1. Verification Probes Popover (Consistent · Count Separator) */}
+          <div className="relative">
+            <button
+              type="button"
+              aria-expanded={openPopover === "probes"}
+              data-open={openPopover === "probes" ? "true" : "false"}
+              onClick={() => togglePopover("probes")}
+              title="Open 5 seeded verification scenarios"
+              className="icon-trigger inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+            >
               <img
                 src="/icons/execute-play.png"
                 alt=""
-                width={18}
-                height={18}
+                width={17}
+                height={17}
                 draggable={false}
-                className="h-[18px] w-[18px] select-none object-contain"
+                className="h-[17px] w-[17px] shrink-0 select-none object-contain"
               />
-            </div>
-            <div>
-              <h2 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
-                Verification Scenarios
-              </h2>
-              <p className="text-xs text-[var(--text-muted)]">
-                Seeded corpus probes for live RLS, OpenFGA, Presidio &amp;
-                Spotlighting checks
-              </p>
-            </div>
-          </div>
-          <span className="g-capsule g-pill-neutral inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium">
-            {DEMO_PROBE_SCENARIOS.length} Probes
-          </span>
-        </div>
-
-        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          {DEMO_PROBE_SCENARIOS.map((scenario) => (
-            <button
-              key={scenario.id}
-              type="button"
-              disabled={!activePersona || isSubmitting}
-              onClick={() => {
-                onQueryTextChange(scenario.query);
-                setActiveTab("citations");
-                onSubmitQuery(scenario.query);
-              }}
-              className="glass-well group flex flex-col items-start gap-1.5 rounded-xl p-3 text-left transition hover:-translate-y-[1px] hover:border-blue-500/45 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <div className="flex w-full items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[var(--text-primary)] transition-colors group-hover:text-blue-600">
-                  {scenario.label}
-                </span>
-                <span className="g-capsule g-pill-neutral shrink-0 rounded-full px-2 py-0.5 font-mono text-[11px] font-medium">
-                  {scenario.tag}
-                </span>
-              </div>
-              <span className="line-clamp-2 text-xs leading-relaxed text-[var(--text-muted)]">
-                {scenario.note}
+              <span>Probes</span>
+              <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                · {DEMO_PROBE_SCENARIOS.length}
               </span>
             </button>
-          ))}
-        </div>
-      </div>
 
-      {/* 2. Grounded Answer Query Composer, Session Memory & Semantic Cache Controls */}
-      <form onSubmit={handleFormSubmit} className="glass-panel rounded-2xl p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--divider-subtle)] pb-3">
-          <div className="flex items-center gap-2.5">
-            <div className="glass-medallion flex h-8 w-8 shrink-0 items-center justify-center rounded-xl">
-              <img
-                src="/icons/query-search.png"
-                alt=""
-                width={20}
-                height={20}
-                draggable={false}
-                className="h-5 w-5 select-none object-contain"
-              />
-            </div>
-            <div>
-              <h2 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
-                Grounded Answer Query
-              </h2>
-              <p className="font-mono text-xs text-[var(--text-muted)]">
-                POST /api/v1/answer · Cmd/Ctrl + Enter
-              </p>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onToggleSessionEnabled(!sessionEnabled)}
-              className={`g-capsule inline-flex items-center rounded-full px-3 py-1 text-xs font-medium hover:-translate-y-[0.5px] ${
-                sessionEnabled ? "g-pill-system" : "g-pill-neutral"
-              }`}
-            >
-              Session Memory: {sessionEnabled ? "On" : "Off"}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onToggleUseCache(!useCache)}
-              className={`g-capsule inline-flex items-center rounded-full px-3 py-1 text-xs font-medium hover:-translate-y-[0.5px] ${
-                useCache ? "g-pill-positive" : "g-pill-neutral"
-              }`}
-            >
-              Semantic Cache: {useCache ? "On" : "Off"}
-            </button>
-          </div>
-        </div>
-
-        {sessionEnabled ? (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-            <span className="g-capsule g-pill-neutral inline-flex items-center rounded-full px-2.5 py-0.5 font-mono text-xs">
-              <span className="mr-1.5 font-sans text-[var(--text-muted)]">
-                Session
-              </span>
-              {sessionId
-                ? `${sessionId.slice(0, 8)} · ${sessionTurnCount} ${
-                    sessionTurnCount === 1 ? "turn" : "turns"
-                  }`
-                : "initializing…"}
-            </span>
-            <button
-              type="button"
-              onClick={onResetSession}
-              className="g-capsule g-pill-neutral inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium hover:-translate-y-[0.5px]"
-            >
-              New Session
-            </button>
-          </div>
-        ) : null}
-
-        <div className="mt-3">
-          <label htmlFor="grounded-query-input" className="sr-only">
-            Grounded Answer Query
-          </label>
-          <textarea
-            id="grounded-query-input"
-            rows={3}
-            maxLength={4096}
-            value={queryText}
-            onChange={(e) => onQueryTextChange(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              activePersona
-                ? `Ask a grounded question as ${activePersona.user_id} (${activePersona.tenant_name})...`
-                : "Waiting for demo persona bootstrap..."
-            }
-            disabled={!activePersona || isSubmitting}
-            className="w-full resize-y rounded-xl border border-[var(--input-border)] bg-[var(--input-bg)] p-3 text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--input-placeholder)] transition focus:border-[var(--input-focus-border)] focus:outline-none focus:ring-2 focus:ring-[var(--input-focus-ring)] disabled:opacity-50"
-          />
-        </div>
-
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5">
-          <span className="font-mono text-xs text-[var(--text-muted)]">
-            {sessionEnabled && sessionTurnCount > 0
-              ? "Follow-up turn: shared @acl_scope_hash cache auto-bypassed"
-              : "Qdrant RRF → OpenFGA BatchCheck → FORCE RLS → ONNX Rerank → Spotlighting"}
-          </span>
-          <button
-            type="submit"
-            disabled={!activePersona || isSubmitting || !queryText.trim()}
-            className="g-capsule g-pill-system inline-flex items-center gap-2 rounded-full px-4 py-1.5 text-xs font-semibold hover:-translate-y-[0.5px] disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <img
-              src="/icons/execute-play.png"
-              alt=""
-              width={15}
-              height={15}
-              draggable={false}
-              className="h-[15px] w-[15px] shrink-0 select-none object-contain"
-            />
-            <span>{isSubmitting ? "Synthesizing…" : "Execute Query"}</span>
-          </button>
-        </div>
-      </form>
-
-      {/* API Error Alert */}
-      {answerError ? (
-        <div role="alert" className="glass-panel rounded-2xl p-3.5">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="g-capsule g-pill-danger inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold">
-              Request Rejected
-            </span>
-            <span className="text-xs text-[var(--text-primary)]">
-              {answerError}
-            </span>
-          </div>
-        </div>
-      ) : null}
-
-      {/* 3. Multi-Turn Grounded Q&A Session Thread */}
-      {sessionTurns.length > 0 ? (
-        <div className="glass-panel rounded-2xl p-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--divider-subtle)] pb-3">
-            <div className="flex items-center gap-2.5">
-              <div className="glass-medallion flex h-8 w-8 shrink-0 items-center justify-center rounded-xl">
-                <img
-                  src="/icons/session-chat.png"
-                  alt=""
-                  width={18}
-                  height={18}
-                  draggable={false}
-                  className="h-[18px] w-[18px] select-none object-contain"
-                />
+            {openPopover === "probes" ? (
+              <div className="glass-popover absolute right-0 top-full z-30 mt-2 w-[min(92vw,420px)] rounded-2xl p-2.5">
+                <div className="border-b border-[var(--divider-subtle)] px-2 pb-2">
+                  <p className="text-xs font-semibold text-[var(--text-primary)]">
+                    Verification Scenarios
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Select any seeded probe to execute live zero-trust retrieval
+                  </p>
+                </div>
+                <div className="mt-1.5 divide-y divide-[var(--divider-subtle)]">
+                  {DEMO_PROBE_SCENARIOS.map((scenario) => (
+                    <button
+                      key={scenario.id}
+                      type="button"
+                      disabled={!activePersona || isSubmitting}
+                      onClick={() => {
+                        setOpenPopover(null);
+                        onSubmitQuery(scenario.query);
+                      }}
+                      className="flex w-full flex-col items-start gap-1 rounded-xl px-2.5 py-2.5 text-left transition hover:bg-[var(--hover-surface)] disabled:opacity-45"
+                    >
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                          {scenario.label}
+                        </span>
+                        <span className="font-sans text-[10px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                          {scenario.tag}
+                        </span>
+                      </div>
+                      <span className="text-xs leading-relaxed text-[var(--text-muted)]">
+                        {scenario.note}
+                      </span>
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div>
-                <h2 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
-                  Grounded Session Thread
-                </h2>
-                <p className="text-xs text-[var(--text-muted)]">
-                  {sessionTurns.length}{" "}
-                  {sessionTurns.length === 1 ? "turn" : "turns"} recorded in
-                  active session memory
-                </p>
-              </div>
-            </div>
-            {sessionTurns.length > 1 ? (
-              <span className="g-capsule g-pill-neutral inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium">
-                Select any turn or citation to inspect PDF
-              </span>
             ) : null}
           </div>
 
-          <div className="mt-3.5 space-y-4">
+          {/* 2. Session Memory & Semantic Cache Popover */}
+          <div className="relative">
+            <button
+              type="button"
+              aria-expanded={openPopover === "settings"}
+              data-open={openPopover === "settings" ? "true" : "false"}
+              onClick={() => togglePopover("settings")}
+              title="Session memory and semantic cache settings"
+              className="icon-trigger inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+            >
+              <img
+                src="/icons/session-chat.png"
+                alt=""
+                width={17}
+                height={17}
+                draggable={false}
+                className="h-[17px] w-[17px] shrink-0 select-none object-contain"
+              />
+              <span className="hidden sm:inline">
+                {sessionEnabled ? "Session" : "Stateless"}
+              </span>
+            </button>
+
+            {openPopover === "settings" ? (
+              <div className="glass-popover absolute right-0 top-full z-30 mt-2 w-[min(92vw,340px)] rounded-2xl p-4">
+                <div className="border-b border-[var(--divider-subtle)] pb-2.5">
+                  <p className="text-xs font-semibold text-[var(--text-primary)]">
+                    Session &amp; Cache Controls
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Redis pure-hex session memory &amp; @acl_scope_hash cache
+                  </p>
+                </div>
+
+                <div className="mt-3 divide-y divide-[var(--divider-subtle)] text-xs">
+                  <div className="flex items-center justify-between gap-3 py-2.5">
+                    <div>
+                      <p className="font-medium text-[var(--text-primary)]">
+                        Session Memory
+                      </p>
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        Multi-turn context with live OpenFGA re-check
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onToggleSessionEnabled(!sessionEnabled)}
+                      className="rounded-lg border border-[var(--divider-strong)] px-2.5 py-1 font-sans text-xs font-medium tracking-normal text-[var(--text-primary)] transition hover:bg-[var(--hover-surface)]"
+                    >
+                      {sessionEnabled ? "On" : "Off"}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 py-2.5">
+                    <div>
+                      <p className="font-medium text-[var(--text-primary)]">
+                        Semantic Cache
+                      </p>
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        Auto-bypassed on multi-turn follow-ups
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onToggleUseCache(!useCache)}
+                      className="rounded-lg border border-[var(--divider-strong)] px-2.5 py-1 font-sans text-xs font-medium tracking-normal text-[var(--text-primary)] transition hover:bg-[var(--hover-surface)]"
+                    >
+                      {useCache ? "On" : "Off"}
+                    </button>
+                  </div>
+
+                  {sessionEnabled ? (
+                    <div className="flex items-center justify-between gap-2 pt-3">
+                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                        {sessionId
+                          ? `ID ${sessionId.slice(0, 8)} · ${sessionTurnCount}t`
+                          : "Initializing…"}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onResetSession();
+                          setCitationsOpen(false);
+                          setOpenPopover(null);
+                        }}
+                        className="primary-cta inline-flex items-center rounded-full px-3 py-1 font-sans text-xs font-semibold"
+                      >
+                        New Session
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      {/* Main Thread Body — Top-Anchored Spatial Continuity Between 0-Turn & Turn 1 */}
+      <div className="flex-1 px-5 py-5">
+        {answerError ? (
+          <div
+            role="alert"
+            className="mb-4 flex items-center gap-2.5 border-b border-rose-500/25 pb-3 text-xs"
+          >
+            <span className="g-capsule g-pill-danger shrink-0 rounded-full px-2.5 py-0.5 font-semibold">
+              Rejected
+            </span>
+            <span className="text-[var(--text-primary)]">{answerError}</span>
+          </div>
+        ) : null}
+
+        {sessionTurns.length === 0 ? (
+          /* Top-Anchored Cohesive Glass Empty State — Auto-disappears once Turn 1 is submitted */
+          <div>
+            {/* Subtle Intentional Isolated Session Context Line */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--divider-subtle)] pb-3 text-xs">
+              <span className="inline-flex items-center gap-2 text-[var(--text-secondary)]">
+                <svg
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.8"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                </svg>
+                {activePersona && personaShortName ? (
+                  <span>
+                    Isolated session for{" "}
+                    <strong className="font-semibold text-[var(--text-primary)]">
+                      {personaShortName}
+                    </strong>{" "}
+                    <span className="font-sans text-[11px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                      · {activePersona.tenant_name}
+                    </span>
+                  </span>
+                ) : (
+                  <span>Initializing isolated tenant session…</span>
+                )}
+              </span>
+
+              {sessionEnabled && sessionId ? (
+                <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                  Session {sessionId.slice(0, 8)}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="mt-4">
+              <h2 className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
+                Ask a grounded question across authorized documents
+              </h2>
+              <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
+                Every query runs Qdrant hybrid RRF, live OpenFGA BatchCheck,
+                PostgreSQL FORCE RLS hydration, ONNX reranking, and Spotlighting
+                synthesis. Open{" "}
+                <button
+                  type="button"
+                  onClick={() => setOpenPopover("probes")}
+                  className="font-medium text-[#2563EB] underline-offset-2 hover:underline"
+                >
+                  Probes · {DEMO_PROBE_SCENARIOS.length}
+                </button>{" "}
+                for all seeded verification scenarios, or select a quick-start
+                prompt:
+              </p>
+
+              {/* Cohesive Porcelain-Glass Interactive Quick-Start Rows */}
+              <div className="mt-4 space-y-2.5">
+                {quickStartProbes.map((probe) => (
+                  <button
+                    key={probe.id}
+                    type="button"
+                    disabled={!activePersona || isSubmitting}
+                    onClick={() => onSubmitQuery(probe.query)}
+                    className="glass-prompt-row group flex w-full items-center justify-between gap-3 rounded-xl px-4 py-3 text-left disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                          {probe.label}
+                        </span>
+                        <span className="font-sans text-[10px] font-medium uppercase tracking-wide text-[var(--text-muted)]">
+                          · {probe.tag}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 line-clamp-1 text-xs text-[var(--text-muted)]">
+                        {probe.note}
+                      </p>
+                    </div>
+
+                    <svg
+                      className="h-4 w-4 shrink-0 text-[var(--text-subtle)] transition-all group-hover:translate-x-0.5 group-hover:text-[var(--text-primary)]"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M5 12h14" />
+                      <path d="m13 6 6 6-6 6" />
+                    </svg>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : (
+          /* Clean Multi-Turn Thread Separated Purely by 1px Hairlines */
+          <div className="divide-y divide-[var(--divider-subtle)]">
             {sessionTurns.map((turn) => {
               const turnResp = turn.response;
-              const turnSegments = parseAnswerSegments(turnResp.answer);
+              const formattedLines = parseFormattedAnswerLines(turnResp.answer);
               const isFocusedTurn = turn.turnId === focusedTurnId;
 
               return (
                 <article
                   key={turn.turnId}
-                  className={`glass-well rounded-2xl p-3.5 transition ${
-                    isFocusedTurn ? "ring-1 ring-blue-500/45" : ""
-                  }`}
+                  className="py-4 first:pt-0 last:pb-0"
                 >
-                  {/* Turn Header & Optical Glass Security Telemetry */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[var(--divider-subtle)]">
+                  {/* Quiet Monospace Turn Header & Accurate Zero-Trust Cache/ACL Readout */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-semibold text-[var(--text-primary)]">
-                        Turn {turn.turnNumber} · Grounded Synthesis
+                        Turn {turn.turnNumber}
                       </span>
                       {sessionTurns.length > 1 ? (
                         <button
                           type="button"
-                          onClick={() => {
-                            setActiveTab("citations");
-                            onFocusTurn(turn.turnId);
-                          }}
-                          className={`g-capsule inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ${
-                            isFocusedTurn ? "g-pill-system" : "g-pill-neutral"
+                          onClick={() => onFocusTurn(turn.turnId)}
+                          className={`text-xs font-medium transition ${
+                            isFocusedTurn
+                              ? "text-[#2563EB]"
+                              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                           }`}
                         >
-                          {isFocusedTurn ? "Inspecting" : "Inspect Turn"}
+                          {isFocusedTurn ? "· Active" : "· Inspect"}
                         </button>
                       ) : null}
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-2.5 text-xs text-[var(--text-muted)]">
                       {turnResp.spotlighting_applied ? (
-                        <span className="g-capsule g-pill-system inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium leading-none">
+                        <span className="inline-flex items-center gap-1 font-medium text-[var(--text-secondary)]">
                           <svg
                             className="h-3 w-3 shrink-0 translate-y-[0.5px] text-[var(--icon-ink)]"
                             viewBox="0 0 24 24"
@@ -399,114 +568,82 @@ export function QueryAndCorpusPane({
                           >
                             <path d="M12 4.5l1.85 5.65L19.5 12l-5.65 1.85L12 19.5l-1.85-5.65L4.5 12l5.65-1.85L12 4.5z" />
                           </svg>
-                          <span className="leading-4">Spotlighting</span>
+                          <span>Spotlighting</span>
                         </span>
                       ) : null}
 
-                      <span
-                        className={`g-capsule inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium leading-4 ${
-                          turnResp.cache_hit
-                            ? "g-pill-positive"
-                            : "g-pill-neutral"
-                        }`}
-                      >
-                        {turnResp.cache_hit ? "Cache Hit" : "Live Retrieval"}
-                      </span>
-
-                      <span className="g-capsule g-pill-neutral inline-flex items-center rounded-full px-2.5 py-0.5 font-mono text-xs leading-4">
-                        <span className="mr-1 font-sans text-[var(--text-muted)]">
-                          ACL
+                      {turnResp.cache_hit ? (
+                        <span className="font-sans text-[11px] font-medium">
+                          Cache Hit
                         </span>
-                        {turnResp.acl_scope_hash_prefix ?? "BYPASSED"}
-                      </span>
+                      ) : (
+                        <span className="font-sans text-[11px] font-medium">
+                          Direct Retrieval
+                        </span>
+                      )}
 
-                      <span className="g-capsule g-pill-neutral inline-flex items-center rounded-full px-2.5 py-0.5 font-mono text-xs leading-4">
+                      {turnResp.acl_scope_hash_prefix !== null ? (
+                        <span className="font-mono text-[11px]">
+                          ACL {turnResp.acl_scope_hash_prefix}
+                        </span>
+                      ) : (
+                        <span className="font-sans text-[11px] font-medium">
+                          Cache Bypassed
+                        </span>
+                      )}
+
+                      <span className="hidden font-mono text-[11px] sm:inline">
                         {turnResp.synthesizer_model}
                       </span>
                     </div>
                   </div>
 
-                  {/* Submitted Query Prompt Recap */}
-                  <div className="mt-2.5 rounded-xl border border-[var(--divider-subtle)] bg-[var(--input-bg)] px-3 py-2 text-xs text-[var(--text-secondary)]">
-                    “{turn.query}”
-                  </div>
+                  {/* Asked Question Recap */}
+                  <p className="mt-2 border-l-2 border-[var(--divider-strong)] pl-3 text-xs leading-relaxed text-[var(--text-muted)]">
+                    {turn.query}
+                  </p>
 
-                  {/* Fail-Closed Grounding Refusal Notice */}
+                  {/* Fail-Closed Grounding Refusal (Restrained Amber Only When Refused) */}
                   {turnResp.confidence_refused ? (
-                    <div className="mt-2.5 rounded-xl border border-amber-500/35 bg-amber-500/[0.06] px-3 py-2.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="g-capsule g-pill-warning inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold">
-                          Fail-Closed Refusal
-                        </span>
-                        <span className="text-xs font-medium text-[var(--text-primary)]">
-                          Zero Existence Oracle Enforced
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-muted)]">
-                        No retrieved evidence passed OpenFGA BatchCheck,
-                        PostgreSQL FORCE RLS, and the cross-encoder confidence
-                        threshold for this tenant identity.
-                      </p>
+                    <div className="mt-3 flex flex-wrap items-center gap-2.5">
+                      <span className="g-capsule g-pill-warning inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold">
+                        Fail-Closed Refusal
+                      </span>
+                      <span className="text-xs text-[var(--text-muted)]">
+                        Zero existence oracle enforced — no evidence passed
+                        OpenFGA, FORCE RLS, and confidence thresholds.
+                      </span>
                     </div>
                   ) : null}
 
-                  {/* Synthesized Answer Body with Non-Glassmorphism Flat Cobalt-Blue [k] Micro-Badges */}
-                  <div className="mt-3 whitespace-pre-wrap text-sm leading-relaxed text-[var(--text-primary)]">
-                    {turnSegments.map((segment, segIdx) => {
-                      if (segment.kind === "text") {
+                  {/* Synthesized Answer Body: Clean Prose + Structured Extractive Table Lines + Flush [1]. Badges */}
+                  <div className="mt-3 space-y-2 text-sm leading-relaxed text-[var(--text-primary)]">
+                    {formattedLines.map((lineItem, lineIdx) => {
+                      if (lineItem.segments.length === 0) {
+                        return null;
+                      }
+                      if (lineItem.isTableRow) {
                         return (
-                          <React.Fragment key={segIdx}>
-                            {segment.text}
-                          </React.Fragment>
+                          <div
+                            key={lineIdx}
+                            className="overflow-x-auto rounded-lg border border-[var(--divider-subtle)] bg-[var(--input-bg)] px-3 py-1.5 font-mono text-xs leading-relaxed text-[var(--text-primary)]"
+                          >
+                            {renderSegments(
+                              lineItem.segments,
+                              turn,
+                              isFocusedTurn,
+                            )}
+                          </div>
                         );
                       }
-                      const mappedEntry =
-                        turnResp.citation_map[segment.indexKey];
-                      const numericIdx = Number.parseInt(segment.indexKey, 10);
-                      const resolvedArrayIdx = resolveCitationArrayIndex(
-                        turnResp.citations,
-                        mappedEntry,
-                        numericIdx,
-                      );
-                      const isClickable = resolvedArrayIdx !== -1;
-                      const isSelected =
-                        isFocusedTurn &&
-                        isClickable &&
-                        activeCitationIndex === resolvedArrayIdx;
-
                       return (
-                        <button
-                          key={segIdx}
-                          type="button"
-                          disabled={!isClickable}
-                          data-selected={isSelected ? "true" : "false"}
-                          title={
-                            mappedEntry
-                              ? `${mappedEntry.document_title}${
-                                  mappedEntry.page_no !== null
-                                    ? ` (Page ${mappedEntry.page_no})`
-                                    : ""
-                                }`
-                              : `Citation ${segment.label}`
-                          }
-                          onClick={() => {
-                            if (isClickable) {
-                              setActiveTab("citations");
-                              onSelectTurnCitation(
-                                turn.turnId,
-                                resolvedArrayIdx,
-                                mappedEntry?.page_no ?? null,
-                              );
-                            }
-                          }}
-                          className={`ml-1 inline-flex items-center justify-center px-1.5 py-[1px] text-xs ${
-                            isClickable
-                              ? "citation-inline-badge cursor-pointer"
-                              : "rounded bg-slate-400/30 font-mono font-semibold text-[var(--text-muted)]"
-                          }`}
-                        >
-                          {segment.label}
-                        </button>
+                        <p key={lineIdx} className="whitespace-pre-wrap">
+                          {renderSegments(
+                            lineItem.segments,
+                            turn,
+                            isFocusedTurn,
+                          )}
+                        </p>
                       );
                     })}
                   </div>
@@ -514,318 +651,185 @@ export function QueryAndCorpusPane({
               );
             })}
           </div>
-        </div>
-      ) : null}
+        )}
+      </div>
 
-      {/* 4. Evidence Citations & Authorized Documents Inspector */}
-      <div className="glass-panel overflow-hidden rounded-2xl">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--divider-subtle)] px-4 py-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setActiveTab("citations")}
-              className={`g-capsule inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-semibold ${
-                activeTab === "citations" ? "g-pill-system" : "g-pill-neutral"
-              }`}
-            >
+      {/* Inline Collapsible Citations & Parent Context Drawer (Collapsed by Default) */}
+      {answerResponse ? (
+        <div className="border-t border-[var(--divider-subtle)]">
+          <button
+            type="button"
+            aria-expanded={citationsOpen}
+            onClick={() => setCitationsOpen((open) => !open)}
+            className="flex w-full items-center justify-between gap-2 px-5 py-3 text-left text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)]"
+          >
+            <span className="inline-flex items-center gap-2">
               <img
                 src="/icons/citation-layers.png"
                 alt=""
-                width={15}
-                height={15}
+                width={17}
+                height={17}
                 draggable={false}
-                className="h-[15px] w-[15px] shrink-0 select-none object-contain"
+                className="h-[17px] w-[17px] shrink-0 select-none object-contain"
               />
-              <span>Citations ({citations.length})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab("documents")}
-              className={`g-capsule inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs font-semibold ${
-                activeTab === "documents" ? "g-pill-system" : "g-pill-neutral"
+              <span className="font-semibold text-[var(--text-primary)]">
+                Citations · {citations.length}
+              </span>
+              <span className="text-[var(--text-muted)]">
+                Parent context &amp; [0, 1] coordinates
+              </span>
+            </span>
+            <svg
+              className={`h-4 w-4 text-[var(--text-muted)] transition-transform ${
+                citationsOpen ? "rotate-180" : ""
               }`}
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.8"
+              strokeLinecap="round"
+              strokeLinejoin="round"
             >
-              <img
-                src="/icons/corpus-folder.png"
-                alt=""
-                width={15}
-                height={15}
-                draggable={false}
-                className="h-[15px] w-[15px] shrink-0 select-none object-contain"
-              />
-              <span>Authorized Documents ({documents.length})</span>
-            </button>
-          </div>
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </button>
 
-          {activeTab === "documents" ? (
-            <button
-              type="button"
-              onClick={onRefreshDocuments}
-              disabled={documentsLoading || !activePersona}
-              className="g-capsule g-pill-neutral inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium hover:-translate-y-[0.5px] disabled:opacity-50"
-            >
-              <img
-                src="/icons/artifact-sync.png"
-                alt=""
-                width={14}
-                height={14}
-                draggable={false}
-                className="h-3.5 w-3.5 shrink-0 select-none object-contain"
-              />
-              <span>{documentsLoading ? "Syncing…" : "Refresh"}</span>
-            </button>
-          ) : null}
-        </div>
-
-        {activeTab === "citations" ? (
-          <div className="divide-y divide-[var(--divider-subtle)]">
-            {citations.length === 0 ? (
-              <div className="flex flex-col items-center justify-center gap-2.5 p-7 text-center">
-                <div className="glass-medallion flex h-10 w-10 items-center justify-center rounded-2xl">
-                  <img
-                    src="/icons/citation-layers.png"
-                    alt=""
-                    width={22}
-                    height={22}
-                    draggable={false}
-                    className="h-[22px] w-[22px] select-none object-contain"
-                  />
-                </div>
-                <p className="text-xs font-medium text-[var(--text-secondary)]">
-                  {answerResponse
-                    ? "Zero authorized citations returned for the focused turn."
-                    : "Execute a grounded query or verification scenario to inspect citations and PDF coordinates."}
+          {citationsOpen ? (
+            <div className="max-h-96 divide-y divide-[var(--divider-subtle)] overflow-y-auto border-t border-[var(--divider-subtle)] px-5">
+              {citations.length === 0 ? (
+                <p className="py-4 text-xs text-[var(--text-muted)]">
+                  Zero authorized citations returned for the focused turn.
                 </p>
-              </div>
-            ) : (
-              citations.map((citation, idx) => {
-                const oneBased = idx + 1;
-                const chunkKey = `${citation.parent_chunk_id}:${citation.child_chunk_id}`;
-                const isExpanded = Boolean(expandedChunks[chunkKey]);
-                const isActive = activeCitationIndex === idx;
-                const isReferencedInAnswer = Boolean(
-                  answerResponse?.citation_map[String(oneBased)],
-                );
+              ) : (
+                citations.map((citation, idx) => {
+                  const oneBased = idx + 1;
+                  const chunkKey = `${citation.parent_chunk_id}:${citation.child_chunk_id}`;
+                  const isExpanded = Boolean(expandedChunks[chunkKey]);
+                  const isActive = activeCitationIndex === idx;
 
-                return (
-                  <div
-                    key={chunkKey}
-                    className={`p-4 transition ${
-                      isActive ? "bg-blue-500/[0.05]" : ""
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          data-selected={isActive ? "true" : "false"}
-                          onClick={() =>
-                            onSelectCitation(idx, citation.page_no)
-                          }
-                          className="citation-inline-badge inline-flex items-center justify-center px-1.5 py-0.5 text-xs"
-                        >
-                          [{oneBased}]
-                        </button>
-                        <span className="text-xs font-semibold text-[var(--text-primary)]">
-                          {citation.document_title}
-                        </span>
-                        <span className="g-capsule g-pill-neutral rounded-full px-2 py-0.5 font-mono text-xs">
-                          v{citation.version_num}
-                        </span>
-                        {citation.page_no !== null ? (
-                          <span className="g-capsule g-pill-neutral rounded-full px-2 py-0.5 font-mono text-xs">
-                            Page {citation.page_no}
+                  return (
+                    <div key={chunkKey} className="py-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            data-selected={isActive ? "true" : "false"}
+                            onClick={() =>
+                              onSelectCitation(idx, citation.page_no)
+                            }
+                            className="citation-inline-badge inline-flex items-center justify-center px-1.5 py-[1px] text-xs"
+                          >
+                            [{oneBased}]
+                          </button>
+                          <span className="text-xs font-semibold text-[var(--text-primary)]">
+                            {citation.document_title}
                           </span>
-                        ) : null}
-                        <span className="g-capsule g-pill-neutral rounded-full px-2 py-0.5 font-mono text-xs">
-                          Score {citation.rerank_score.toFixed(3)}
-                        </span>
-                        {isReferencedInAnswer ? (
-                          <span className="g-capsule g-pill-system rounded-full px-2 py-0.5 text-xs font-medium">
-                            Cited
+                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                            v{citation.version_num}
+                            {citation.page_no !== null
+                              ? ` · p.${citation.page_no}`
+                              : ""}
+                            {` · ${citation.rerank_score.toFixed(3)}`}
                           </span>
-                        ) : null}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSelectCitation(idx, citation.page_no)
+                            }
+                            className="icon-trigger inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium"
+                          >
+                            <img
+                              src="/icons/grounding-pin.png"
+                              alt=""
+                              width={14}
+                              height={14}
+                              draggable={false}
+                              className="h-3.5 w-3.5 shrink-0 select-none object-contain"
+                            />
+                            <span>Highlight · {citation.bboxes.length}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleChunkExpanded(chunkKey)}
+                            className="rounded-lg px-2 py-1 text-xs font-medium text-[var(--text-muted)] transition hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)]"
+                          >
+                            {isExpanded ? "Hide Parent" : "Parent Context"}
+                          </button>
+                        </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onSelectCitation(idx, citation.page_no)
-                          }
-                          className="g-capsule g-pill-system inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium hover:-translate-y-[0.5px]"
-                        >
-                          <img
-                            src="/icons/grounding-pin.png"
-                            alt=""
-                            width={14}
-                            height={14}
-                            draggable={false}
-                            className="h-3.5 w-3.5 shrink-0 select-none object-contain"
-                          />
-                          <span>
-                            Highlight PDF ({citation.bboxes.length} BBox)
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => toggleChunkExpanded(chunkKey)}
-                          className="g-capsule g-pill-neutral rounded-full px-2.5 py-1 text-xs font-medium hover:-translate-y-[0.5px]"
-                        >
-                          {isExpanded ? "Collapse" : "Parent Context"}
-                        </button>
-                      </div>
-                    </div>
+                      {citation.section_path.length > 0 ? (
+                        <p className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
+                          {citation.section_path.join(" › ")}
+                        </p>
+                      ) : null}
 
-                    {citation.section_path.length > 0 ? (
-                      <p className="mt-2 font-mono text-xs text-[var(--text-muted)]">
-                        {citation.section_path.join(" › ")}
+                      <p className="mt-2 border-l-2 border-[#2563EB] pl-3 text-xs leading-relaxed text-[var(--text-secondary)]">
+                        {citation.child_text}
                       </p>
-                    ) : null}
 
-                    {/* Scrubbed Child Snippet */}
-                    <div className="glass-well mt-2.5 rounded-xl border-l-2 border-l-[#2563EB] px-3 py-2.5 text-xs leading-relaxed text-[var(--text-primary)]">
-                      {citation.child_text}
-                    </div>
-
-                    {/* Expandable Parent Context & Supporting Sibling Spans */}
-                    {isExpanded ? (
-                      <div className="glass-well mt-2.5 space-y-3 rounded-xl p-3">
-                        <div>
-                          <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                      {isExpanded ? (
+                        <div className="mt-2.5 border-t border-[var(--divider-subtle)] pt-2.5">
+                          <p className="text-[11px] font-medium text-[var(--text-muted)]">
                             Expanded Parent Context (PII-Scrubbed under FORCE
                             RLS)
-                          </span>
-                          <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-muted)]">
+                          </p>
+                          <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-secondary)]">
                             {citation.parent_text}
                           </p>
                         </div>
-
-                        {citation.supporting_spans.length > 1 ? (
-                          <div className="border-t border-[var(--divider-subtle)] pt-2.5">
-                            <span className="text-xs font-semibold text-[var(--text-secondary)]">
-                              Supporting Child Spans (
-                              {citation.supporting_spans.length})
-                            </span>
-                            <div className="mt-2 space-y-2">
-                              {citation.supporting_spans.map((span) => (
-                                <div
-                                  key={span.child_chunk_id}
-                                  className="rounded-xl border border-[var(--divider-subtle)] bg-[var(--input-bg)] p-2.5 text-xs text-[var(--text-secondary)]"
-                                >
-                                  <div className="mb-1 flex flex-wrap items-center justify-between gap-1 font-mono text-xs text-[var(--text-muted)]">
-                                    <span>
-                                      Span {span.child_chunk_id.slice(0, 8)} ·
-                                      Page {span.page_no ?? "N/A"} ·{" "}
-                                      {span.bboxes.length} BBox
-                                    </span>
-                                    <span>
-                                      Score {span.rerank_score.toFixed(3)}
-                                    </span>
-                                  </div>
-                                  <p className="leading-relaxed">
-                                    {span.child_text}
-                                  </p>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })
-            )}
-          </div>
-        ) : (
-          <div className="divide-y divide-[var(--divider-subtle)]">
-            {documentsError ? (
-              <div className="p-4 text-xs font-medium text-rose-600">
-                {documentsError}
-              </div>
-            ) : documentsLoading && documents.length === 0 ? (
-              <div className="p-6 text-center text-xs text-[var(--text-muted)]">
-                Loading OpenFGA-authorized documents…
-              </div>
-            ) : documents.length === 0 ? (
-              <div className="p-6 text-center text-xs text-[var(--text-muted)]">
-                No authorized ready documents returned for this persona.
-              </div>
-            ) : (
-              documents.map((doc) => {
-                const isSelectedDoc = selectedDocumentId === doc.id;
-                return (
-                  <div
-                    key={doc.id}
-                    className={`flex flex-wrap items-center justify-between gap-3 p-4 transition ${
-                      isSelectedDoc ? "bg-blue-500/[0.05]" : ""
-                    }`}
-                  >
-                    <div className="flex min-w-0 flex-1 items-start gap-3">
-                      <div className="glass-medallion mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl">
-                        <img
-                          src="/icons/corpus-folder.png"
-                          alt=""
-                          width={18}
-                          height={18}
-                          draggable={false}
-                          className="h-[18px] w-[18px] select-none object-contain"
-                        />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-semibold text-[var(--text-primary)]">
-                            {doc.title}
-                          </span>
-                          <span className="g-capsule g-pill-positive rounded-full px-2 py-0.5 text-xs font-medium">
-                            {doc.status}
-                          </span>
-                          {doc.active_version_num !== null ? (
-                            <span className="g-capsule g-pill-neutral rounded-full px-2 py-0.5 font-mono text-xs">
-                              v{doc.active_version_num}
-                            </span>
-                          ) : null}
-                          {doc.page_count !== null ? (
-                            <span className="g-capsule g-pill-neutral rounded-full px-2 py-0.5 font-mono text-xs">
-                              {doc.page_count}{" "}
-                              {doc.page_count === 1 ? "page" : "pages"}
-                            </span>
-                          ) : null}
-                        </div>
-                        <p className="mt-1 truncate font-mono text-xs text-[var(--text-muted)]">
-                          {doc.source_uri} · ID {doc.id.slice(0, 8)}
-                        </p>
-                      </div>
+                      ) : null}
                     </div>
+                  );
+                })
+              )}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
-                    <button
-                      type="button"
-                      onClick={() => onInspectDocument(doc)}
-                      className={`g-capsule inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold hover:-translate-y-[0.5px] ${
-                        isSelectedDoc ? "g-pill-system" : "g-pill-neutral"
-                      }`}
-                    >
-                      <img
-                        src="/icons/grounding-pin.png"
-                        alt=""
-                        width={14}
-                        height={14}
-                        draggable={false}
-                        className="h-3.5 w-3.5 shrink-0 select-none object-contain"
-                      />
-                      <span>
-                        {isSelectedDoc ? "Viewing PDF" : "Inspect PDF"}
-                      </span>
-                    </button>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        )}
-      </div>
+      {/* Integrated Bottom Query Composer (Separated Purely by 1px Hairline) */}
+      <form
+        onSubmit={handleFormSubmit}
+        className="border-t border-[var(--divider-subtle)] p-4 sm:px-5"
+      >
+        <label htmlFor="grounded-query-input" className="sr-only">
+          Grounded Answer Query
+        </label>
+        <textarea
+          id="grounded-query-input"
+          rows={2}
+          maxLength={4096}
+          value={queryText}
+          onChange={(e) => onQueryTextChange(e.target.value)}
+          onKeyDown={handleKeyDown}
+          placeholder={
+            activePersona
+              ? `Ask a grounded question as ${activePersona.user_id}…`
+              : "Waiting for demo persona bootstrap…"
+          }
+          disabled={!activePersona || isSubmitting}
+          className="w-full resize-none rounded-xl border border-[var(--input-border)] bg-[var(--input-bg)] px-3.5 py-2.5 text-sm leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--input-placeholder)] transition focus:border-[var(--input-focus-border)] focus:outline-none focus:ring-2 focus:ring-[var(--input-focus-ring)] disabled:opacity-50"
+        />
+
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+            {sessionEnabled && sessionTurnCount > 0
+              ? "Follow-up turn · shared cache auto-bypassed · ⌘↵"
+              : "POST /api/v1/answer · ⌘↵ to execute"}
+          </span>
+          <button
+            type="submit"
+            disabled={!activePersona || isSubmitting || !queryText.trim()}
+            className="primary-cta inline-flex items-center rounded-full px-4 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            {isSubmitting ? "Synthesizing…" : "Execute Query"}
+          </button>
+        </div>
+      </form>
     </section>
   );
 }

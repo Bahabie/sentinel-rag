@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from typing import Literal
 from uuid import UUID
 
 from backend.app.authz.bootstrap import OpenFgaStoreBinding, ensure_openfga_store_and_model
@@ -17,6 +18,7 @@ from backend.app.authz.identifiers import (
     format_tenant_object,
     format_user_principal,
     parse_document_object,
+    parse_principal_for_tenant,
     require_non_nil_uuid,
     validate_relation_name,
 )
@@ -32,6 +34,19 @@ from backend.app.core.config import OpenFgaSettings, get_openfga_settings
 logger = logging.getLogger(__name__)
 
 DocumentAuthorizerCallback = Callable[[UUID, UUID, str], Awaitable[bool]]
+
+ShareRelation = Literal["owner", "editor", "viewer"]
+SharePrincipalType = Literal["user", "group"]
+ALLOWED_SHARE_RELATIONS: frozenset[str] = frozenset({"owner", "editor", "viewer"})
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentShareTuple:
+    """Tenant-verified direct user or group share tuple on a document."""
+
+    principal_type: SharePrincipalType
+    principal_id: str
+    relation: ShareRelation
 
 
 @dataclass(frozen=True, slots=True)
@@ -333,6 +348,69 @@ class OpenFgaAuthorizer:
                     object=doc_obj,
                 ),
             ],
+        )
+
+    async def revoke_document_group_relation(
+        self,
+        *,
+        tenant_id: UUID,
+        document_id: UUID,
+        group_id: str,
+        relation: str = "viewer",
+    ) -> None:
+        """Revoke group:<tid>/<gid>#member relation on document:<tid>/<did> idempotently."""
+        checked_rel = validate_relation_name(relation)
+        await self._client.write_tuples(
+            store_id=self._binding.store_id,
+            authorization_model_id=self._binding.authorization_model_id,
+            deletes=[
+                FgaTupleKey(
+                    user=format_group_memberset(tenant_id, group_id),
+                    relation=checked_rel,
+                    object=format_document_object(tenant_id, document_id),
+                )
+            ],
+        )
+
+    async def list_document_shares(
+        self,
+        *,
+        tenant_id: UUID,
+        document_id: UUID,
+    ) -> tuple[DocumentShareTuple, ...]:
+        """List direct same-tenant user/group shares on document:<tid>/<did>."""
+        checked_tid = require_non_nil_uuid(tenant_id, field_name="tenant_id")
+        checked_did = require_non_nil_uuid(document_id, field_name="document_id")
+        doc_obj = format_document_object(checked_tid, checked_did)
+        tuples = await self._client.read_tuples(
+            store_id=self._binding.store_id,
+            tuple_key_filter={"object": doc_obj},
+        )
+        shares: dict[tuple[str, str, str], DocumentShareTuple] = {}
+        for tk in tuples:
+            if tk.relation not in ALLOWED_SHARE_RELATIONS:
+                continue
+            parsed = parse_principal_for_tenant(tk.user, expected_tenant_id=checked_tid)
+            if parsed is None:
+                continue
+            principal_type, principal_id = parsed
+            rel: ShareRelation = (
+                "owner"
+                if tk.relation == "owner"
+                else ("editor" if tk.relation == "editor" else "viewer")
+            )
+            key = (principal_type, principal_id, rel)
+            shares[key] = DocumentShareTuple(
+                principal_type=principal_type,
+                principal_id=principal_id,
+                relation=rel,
+            )
+        rel_rank = {"owner": 0, "editor": 1, "viewer": 2}
+        return tuple(
+            sorted(
+                shares.values(),
+                key=lambda s: (rel_rank[s.relation], s.principal_type, s.principal_id),
+            )
         )
 
     async def bind_document_parent_folder(

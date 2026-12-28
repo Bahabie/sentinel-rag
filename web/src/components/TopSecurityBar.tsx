@@ -2,10 +2,11 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import { SentinelBrandLockup } from "@/components/SentinelBrandLockup";
-import type {
-  DemoPersonaBootstrapItem,
-  DocumentRead,
-  WorkbenchTheme,
+import {
+  hasDocumentUploadRole,
+  type DemoPersonaBootstrapItem,
+  type DocumentRead,
+  type WorkbenchTheme,
 } from "@/lib/types";
 
 type HeaderPopoverId = "persona" | "claims" | "acl" | "documents" | "system";
@@ -31,7 +32,38 @@ export interface TopSecurityBarProps {
   readonly onRefreshDocuments: () => void;
   readonly selectedDocumentId: string | null;
   readonly onInspectDocument: (doc: DocumentRead) => void;
+  readonly onOpenUploadModal: () => void;
+  readonly onOpenShareModal: (doc: DocumentRead) => void;
+  readonly onOpenDeleteModal: (doc: DocumentRead) => void;
   readonly showSeedReminder: boolean;
+}
+
+function formatDocumentStatusBadge(doc: DocumentRead): {
+  label: string;
+  tone: string;
+} {
+  if (doc.status === "ready") {
+    return { label: "Ready", tone: "text-emerald-600" };
+  }
+  if (doc.status === "failed") {
+    return {
+      label: doc.failure_code ? `Failed · ${doc.failure_code}` : "Failed",
+      tone: "text-rose-600",
+    };
+  }
+  if (doc.status === "processing") {
+    const stage = doc.ingestion_stage;
+    const label =
+      stage === "parsing"
+        ? "Parsing"
+        : stage === "scrubbing"
+          ? "Scrubbing"
+          : stage === "indexing"
+            ? "Indexing"
+            : "Processing";
+    return { label, tone: "text-[#2563EB]" };
+  }
+  return { label: "Queued", tone: "text-amber-600" };
 }
 
 function extractPersonaShortName(persona: DemoPersonaBootstrapItem): string {
@@ -84,6 +116,9 @@ export function TopSecurityBar({
   onRefreshDocuments,
   selectedDocumentId,
   onInspectDocument,
+  onOpenUploadModal,
+  onOpenShareModal,
+  onOpenDeleteModal,
   showSeedReminder,
 }: TopSecurityBarProps): React.JSX.Element {
   const [openPopover, setOpenPopover] = useState<HeaderPopoverId | null>(null);
@@ -150,6 +185,12 @@ export function TopSecurityBar({
   const activeInitials = activePersona
     ? extractPersonaInitials(activeShortName)
     : "SR";
+  const hasInProgressDocs = documents.some(
+    (doc) => doc.status === "pending" || doc.status === "processing",
+  );
+  const canUploadDocs = activePersona
+    ? hasDocumentUploadRole(activePersona.roles)
+    : false;
 
   return (
     <header className="glass-header sticky top-0 z-40">
@@ -466,27 +507,47 @@ export function TopSecurityBar({
                 <span className="mr-1 hidden lg:inline">·</span>
                 {documents.length}
               </span>
+              {hasInProgressDocs ? (
+                <span
+                  className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#2563EB]"
+                  title="Document ingestion in progress"
+                />
+              ) : null}
             </button>
 
             {openPopover === "documents" ? (
-              <div className="glass-popover absolute right-0 top-full z-50 mt-2.5 w-[min(92vw,420px)] rounded-2xl p-3">
-                <div className="flex items-center justify-between border-b border-[var(--divider-subtle)] px-1 pb-2.5">
+              <div className="glass-popover absolute right-0 top-full z-50 mt-2.5 w-[min(92vw,440px)] rounded-2xl p-3">
+                <div className="flex items-center justify-between gap-2 border-b border-[var(--divider-subtle)] px-1 pb-2.5">
                   <div>
                     <p className="text-xs font-semibold text-[var(--text-primary)]">
                       Authorized Documents ({documents.length})
                     </p>
                     <p className="text-[11px] text-[var(--text-muted)]">
-                      Live OpenFGA viewer scope under PostgreSQL FORCE RLS
+                      Live OpenFGA scope under PostgreSQL FORCE RLS
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={onRefreshDocuments}
-                    disabled={documentsLoading || !activePersona}
-                    className="rounded-lg px-2 py-1 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)] disabled:opacity-45"
-                  >
-                    {documentsLoading ? "Syncing…" : "Refresh"}
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {canUploadDocs ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenPopover(null);
+                          onOpenUploadModal();
+                        }}
+                        className="primary-cta rounded-full px-2.5 py-1 text-xs font-semibold"
+                      >
+                        Upload
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={onRefreshDocuments}
+                      disabled={documentsLoading || !activePersona}
+                      className="rounded-lg px-2 py-1 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)] disabled:opacity-45"
+                    >
+                      {documentsLoading ? "Syncing…" : "Refresh"}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="mt-2 max-h-80 divide-y divide-[var(--divider-subtle)] overflow-y-auto">
@@ -496,51 +557,98 @@ export function TopSecurityBar({
                     </p>
                   ) : documents.length === 0 ? (
                     <p className="p-4 text-center text-xs text-[var(--text-muted)]">
-                      No authorized ready documents for this persona.
+                      No authorized documents for this persona.
                     </p>
                   ) : (
                     documents.map((doc) => {
                       const isSelected = selectedDocumentId === doc.id;
+                      const badge = formatDocumentStatusBadge(doc);
+                      const isReady = doc.status === "ready";
                       return (
-                        <button
+                        <div
                           key={doc.id}
-                          type="button"
-                          onClick={() => {
-                            onInspectDocument(doc);
-                            setOpenPopover(null);
-                          }}
-                          className={`flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2.5 text-left transition ${
+                          className={`flex flex-col gap-1.5 rounded-xl px-2.5 py-2.5 transition ${
                             isSelected
                               ? "bg-[var(--active-surface)]"
                               : "hover:bg-[var(--hover-surface)]"
                           }`}
                         >
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                              {doc.title}
-                            </p>
-                            <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
-                              {doc.active_version_num !== null
-                                ? `v${doc.active_version_num}`
-                                : "v—"}
-                              {doc.page_count !== null
-                                ? ` · ${doc.page_count} ${
-                                    doc.page_count === 1 ? "page" : "pages"
-                                  }`
-                                : ""}
-                              {` · ${doc.id.slice(0, 8)}`}
-                            </p>
+                          <div className="flex items-start justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onInspectDocument(doc);
+                                setOpenPopover(null);
+                              }}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <p className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                                {doc.title}
+                              </p>
+                              <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-muted)]">
+                                {doc.active_version_num !== null
+                                  ? `v${doc.active_version_num}`
+                                  : "v—"}
+                                {doc.page_count !== null
+                                  ? ` · ${doc.page_count} ${
+                                      doc.page_count === 1 ? "page" : "pages"
+                                    }`
+                                  : ""}
+                                {` · ${doc.id.slice(0, 8)}`}
+                              </p>
+                            </button>
+                            <span
+                              className={`shrink-0 text-[11px] font-semibold ${badge.tone}`}
+                            >
+                              {badge.label}
+                            </span>
                           </div>
-                          <span
-                            className={`shrink-0 text-xs font-medium ${
-                              isSelected
-                                ? "text-[#2563EB]"
-                                : "text-[var(--text-muted)]"
-                            }`}
-                          >
-                            {isSelected ? "Viewing" : "Inspect"}
-                          </span>
-                        </button>
+
+                          <div className="flex items-center justify-end gap-1.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onInspectDocument(doc);
+                                setOpenPopover(null);
+                              }}
+                              className={`rounded-md px-2 py-0.5 font-medium transition hover:bg-[var(--hover-surface)] ${
+                                isSelected
+                                  ? "text-[#2563EB]"
+                                  : "text-[var(--text-secondary)]"
+                              }`}
+                            >
+                              {isSelected
+                                ? "Viewing"
+                                : isReady
+                                  ? "Inspect"
+                                  : "Status"}
+                            </button>
+                            {doc.status !== "deleted" ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenPopover(null);
+                                    onOpenShareModal(doc);
+                                  }}
+                                  className="rounded-md px-2 py-0.5 font-medium text-[var(--text-secondary)] transition hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)]"
+                                >
+                                  Share
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenPopover(null);
+                                    onOpenDeleteModal(doc);
+                                  }}
+                                  className="rounded-md px-2 py-0.5 font-medium text-rose-600 transition hover:bg-rose-500/10"
+                                >
+                                  Delete
+                                </button>
+                              </>
+                            ) : null}
+                          </div>
+                        </div>
                       );
                     })
                   )}

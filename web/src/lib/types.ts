@@ -69,9 +69,85 @@ export interface DocumentRead {
   readonly source_uri: string;
   readonly mime_type: string;
   readonly status: string;
+  readonly ingestion_stage?: string | null;
+  readonly failure_code?: string | null;
   readonly active_version_num: number | null;
   readonly page_count: number | null;
+  readonly created_by?: string | null;
   readonly created_at: string;
+  readonly updated_at?: string | null;
+}
+
+export interface DocumentUploadResponse {
+  readonly id: string;
+  readonly tenant_id: string;
+  readonly title: string;
+  readonly mime_type: string;
+  readonly status: string;
+  readonly ingestion_stage: string;
+  readonly hatchet_run_id: string | null;
+  readonly created_at: string;
+}
+
+export interface DocumentDetail {
+  readonly id: string;
+  readonly tenant_id: string;
+  readonly title: string;
+  readonly source_uri: string;
+  readonly mime_type: string;
+  readonly status: string;
+  readonly ingestion_stage: string | null;
+  readonly failure_code: string | null;
+  readonly active_version_num: number | null;
+  readonly page_count: number | null;
+  readonly pii_redaction_count: number | null;
+  readonly created_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly can_share: boolean;
+  readonly can_delete: boolean;
+}
+
+export interface DocumentDeleteResponse {
+  readonly document_id: string;
+  readonly tenant_id: string;
+  readonly tombstone_id: string;
+  readonly status: "deleted";
+  readonly deleted_version: number | null;
+  readonly already_tombstoned: boolean;
+  readonly vault_entries_erased: number;
+  readonly external_cleanup_complete: boolean;
+  readonly purge_after: string;
+}
+
+export type SharePrincipalType = "user" | "group";
+export type ShareRelation = "owner" | "editor" | "viewer";
+
+export interface DocumentShareEntry {
+  readonly principal_type: SharePrincipalType;
+  readonly principal_id: string;
+  readonly relation: ShareRelation;
+}
+
+export interface DocumentShareListResponse {
+  readonly document_id: string;
+  readonly tenant_id: string;
+  readonly shares: readonly DocumentShareEntry[];
+}
+
+export interface DocumentShareGrantRequest {
+  readonly principal_type: SharePrincipalType;
+  readonly principal_id: string;
+  readonly relation: ShareRelation;
+}
+
+export interface DocumentShareMutationResponse {
+  readonly document_id: string;
+  readonly tenant_id: string;
+  readonly principal_type: SharePrincipalType;
+  readonly principal_id: string;
+  readonly relation: ShareRelation;
+  readonly action: "granted" | "revoked";
 }
 
 export interface DemoPersonaBootstrapItem {
@@ -133,6 +209,16 @@ export const PII_DETOKENIZE_ROLES: ReadonlySet<string> = new Set([
   "dpo",
   "pii_officer",
 ]);
+
+export const DOCUMENT_UPLOAD_ROLES: ReadonlySet<string> = new Set([
+  "analyst",
+  "editor",
+  "admin",
+]);
+
+export function hasDocumentUploadRole(roles: readonly string[]): boolean {
+  return roles.some((role) => DOCUMENT_UPLOAD_ROLES.has(role));
+}
 
 export function hasPiiDetokenizeRole(roles: readonly string[]): boolean {
   return roles.some((role) => PII_DETOKENIZE_ROLES.has(role));

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 from uuid import UUID
 
 from backend.app.security.context import NIL_UUID, USER_ID_PATTERN
@@ -121,3 +122,56 @@ def parse_document_object(raw_object: str, *, expected_tenant_id: UUID) -> UUID:
         )
         raise AuthzIdentifierError(msg)
     return parsed_did
+
+
+def parse_principal_for_tenant(
+    raw_principal: str,
+    *,
+    expected_tenant_id: UUID,
+) -> tuple[Literal["user", "group"], str] | None:
+    """Parse user:<tid>/<uid> or group:<tid>/<gid>#member strictly within expected_tenant_id.
+
+    Returns None for non-share principals (e.g., tenant: bindings), malformed strings,
+    or cross-tenant principals so callers fail closed without leaking foreign identifiers.
+    """
+    if not isinstance(raw_principal, str):
+        return None
+    checked_expected = require_non_nil_uuid(expected_tenant_id, field_name="expected_tenant_id")
+    type_prefix, sep, rest = raw_principal.partition(":")
+    if not sep or ":" in rest:
+        return None
+
+    if type_prefix == "user":
+        if "#" in rest:
+            return None
+        tid_str, slash, actor_id = rest.partition("/")
+        if not slash or "/" in actor_id:
+            return None
+        try:
+            parsed_tid = UUID(tid_str)
+        except ValueError:
+            return None
+        if parsed_tid == NIL_UUID or parsed_tid != checked_expected:
+            return None
+        if USER_ID_PATTERN.fullmatch(actor_id) is None:
+            return None
+        return ("user", actor_id)
+
+    if type_prefix == "group":
+        group_part, hash_sep, relation_part = rest.partition("#")
+        if not hash_sep or relation_part != "member":
+            return None
+        tid_str, slash, group_id = group_part.partition("/")
+        if not slash or "/" in group_id:
+            return None
+        try:
+            parsed_tid = UUID(tid_str)
+        except ValueError:
+            return None
+        if parsed_tid == NIL_UUID or parsed_tid != checked_expected:
+            return None
+        if GROUP_ID_PATTERN.fullmatch(group_id) is None:
+            return None
+        return ("group", group_id)
+
+    return None

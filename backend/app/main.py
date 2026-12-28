@@ -17,7 +17,10 @@ from backend.app.authz.service import OpenFgaAuthorizer
 from backend.app.core.config import Settings, get_settings
 from backend.app.db.session import InactiveTenantError, dispose_runtime_engine
 from backend.app.documents.artifact_store import EncryptedDocumentArtifactStore
+from backend.app.documents.deletion import DocumentDeletionService
+from backend.app.documents.ingestion_trigger import IngestionTrigger
 from backend.app.documents.pdf_renderer import BoundedPdfPageRenderer
+from backend.app.documents.staging import EncryptedStagingStore
 from backend.app.generation.service import AnswerService
 from backend.app.retrieval.query_service import GroundedQueryService
 from backend.app.security.auth import ZeroTrustJWTMiddleware
@@ -41,6 +44,9 @@ def create_app(
     authorizer: OpenFgaAuthorizer | None = None,
     artifact_store: EncryptedDocumentArtifactStore | None = None,
     pdf_renderer: BoundedPdfPageRenderer | None = None,
+    staging_store: EncryptedStagingStore | None = None,
+    ingestion_trigger: IngestionTrigger | None = None,
+    deletion_service: DocumentDeletionService | None = None,
     readiness_checker: Callable[[Settings], Awaitable[ReadinessResponse]] | None = None,
 ) -> FastAPI:
     """Construct FastAPI application wrapped with ZeroTrustJWTMiddleware and outermost CORS."""
@@ -62,6 +68,9 @@ def create_app(
         override_authorizer=authorizer,
         override_artifact_store=artifact_store,
         override_pdf_renderer=pdf_renderer,
+        override_staging_store=staging_store,
+        override_ingestion_trigger=ingestion_trigger,
+        override_deletion_service=deletion_service,
     )
     application.state.readiness_checker = readiness_checker or check_readiness
 
@@ -98,7 +107,7 @@ def create_app(
             CORSMiddleware,
             allow_origins=list(cors_origins),
             allow_credentials=False,
-            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
             allow_headers=allow_headers,
             expose_headers=["Retry-After"],
         )

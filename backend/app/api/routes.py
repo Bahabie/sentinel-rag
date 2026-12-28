@@ -59,9 +59,44 @@ class DocumentRead(BaseModel):
     source_uri: str
     mime_type: str
     status: str
+    ingestion_stage: str | None = None
+    failure_code: str | None = None
     active_version_num: int | None = None
     page_count: int | None = None
+    created_by: str | None = None
     created_at: datetime
+    updated_at: datetime | None = None
+
+
+_ALLOWED_INGESTION_STAGES: frozenset[str] = frozenset(
+    {"queued", "parsing", "scrubbing", "indexing", "ready", "failed"}
+)
+_ALLOWED_FAILURE_CODES: frozenset[str] = frozenset(
+    {
+        "parse_error",
+        "duplicate_content",
+        "pii_error",
+        "tombstoned",
+        "authz_grant_failed",
+        "enqueue_failed",
+        "ingestion_failed",
+    }
+)
+
+
+def extract_sanitized_doc_status_fields(
+    metadata_json: object,
+) -> tuple[str | None, str | None]:
+    """Extract strictly allowlisted ingestion_stage and failure_code from metadata_json."""
+    if not isinstance(metadata_json, dict):
+        return None, None
+    raw_stage = metadata_json.get("ingestion_stage")
+    stage = (
+        raw_stage if isinstance(raw_stage, str) and raw_stage in _ALLOWED_INGESTION_STAGES else None
+    )
+    raw_code = metadata_json.get("failure_code")
+    code = raw_code if isinstance(raw_code, str) and raw_code in _ALLOWED_FAILURE_CODES else None
+    return stage, code
 
 
 @router.get("/healthz", response_model=HealthResponse)
@@ -113,6 +148,7 @@ async def list_documents(
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
     authorized_only: Annotated[bool, Query()] = True,
+    include_in_progress: Annotated[bool, Query()] = False,
 ) -> list[DocumentRead]:
     """List paginated documents under OpenFGA viewer scope by default (admin-only RLS bypass)."""
     if not authorized_only and "admin" not in actor.roles:
@@ -143,26 +179,40 @@ async def list_documents(
                 DocumentTombstone.document_id == Document.id,
             )
         )
-        stmt = stmt.where(
-            Document.id.in_(accessible.document_ids),
-            Document.status == "ready",
-            Document.active_version_id.is_not(None),
-            ~tombstone_exists,
-        )
+        if include_in_progress:
+            stmt = stmt.where(
+                Document.id.in_(accessible.document_ids),
+                Document.status.in_(("pending", "processing", "ready", "failed")),
+                ~tombstone_exists,
+            )
+        else:
+            stmt = stmt.where(
+                Document.id.in_(accessible.document_ids),
+                Document.status == "ready",
+                Document.active_version_id.is_not(None),
+                ~tombstone_exists,
+            )
 
     stmt = stmt.order_by(Document.created_at.desc(), Document.id.asc()).limit(limit).offset(offset)
     rows = (await session.execute(stmt)).all()
-    return [
-        DocumentRead(
-            id=doc.id,
-            tenant_id=doc.tenant_id,
-            title=doc.title,
-            source_uri=doc.source_uri,
-            mime_type=doc.mime_type,
-            status=doc.status,
-            active_version_num=doc.active_version_num,
-            page_count=page_count,
-            created_at=doc.created_at,
+    results: list[DocumentRead] = []
+    for doc, page_count in rows:
+        stage, failure_code = extract_sanitized_doc_status_fields(doc.metadata_json)
+        results.append(
+            DocumentRead(
+                id=doc.id,
+                tenant_id=doc.tenant_id,
+                title=doc.title,
+                source_uri=doc.source_uri,
+                mime_type=doc.mime_type,
+                status=doc.status,
+                ingestion_stage=stage,
+                failure_code=failure_code,
+                active_version_num=doc.active_version_num,
+                page_count=page_count,
+                created_by=doc.created_by,
+                created_at=doc.created_at,
+                updated_at=doc.updated_at,
+            )
         )
-        for doc, page_count in rows
-    ]
+    return results

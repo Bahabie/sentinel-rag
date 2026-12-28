@@ -994,6 +994,8 @@ async def test_documents_route_enforces_rbac_pagination_and_prod_disables_openap
         redis_url=SecretStr(
             "rediss://:prod-redis-password-with-strong-entropy-48b!!@redis.prod.sentinel.internal:6379/0"
         ),
+        cors_allowed_origins=("https://app.sentinel.internal",),
+        pii_vault_encryption_key=None,
     )
     prod_token = _mint_jwt(
         prod_settings,

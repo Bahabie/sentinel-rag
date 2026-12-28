@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import threading
 import unicodedata
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 
 import spacy.util
@@ -42,6 +44,31 @@ from worker.app.pii.crypto import (
     derive_tenant_key,
     encrypt_pii_value,
 )
+from worker.app.pii.policy import (
+    DISABLED_SPACY_NER_LABELS,
+    SUPPORTED_PII_ENTITIES,
+    PiiPolicy,
+    build_default_pii_policy,
+    calibrate_spacy_person_score,
+    is_camelcase_code_identifier,
+)
+
+__all__ = [
+    "SUPPORTED_PII_ENTITIES",
+    "CalibratedSpacyPersonRecognizer",
+    "OfflineEmailRecognizer",
+    "PendingVaultEntry",
+    "PiiScrubber",
+    "PiiScrubbingError",
+    "PlaceholderCollisionError",
+    "PresidioPiiScrubber",
+    "ScrubOutcome",
+    "SentinelIpRecognizer",
+    "SentinelPhoneRecognizer",
+    "TrNationalIdRecognizer",
+    "build_offline_analyzer",
+    "resolve_non_overlapping_spans",
+]
 
 _SPACY_MODEL_NAME = "en_core_web_sm"
 _RESERVED_ENTERPRISE_TLDS: tuple[str, ...] = (
@@ -54,54 +81,10 @@ _RESERVED_ENTERPRISE_TLDS: tuple[str, ...] = (
 )
 _OFFLINE_TLD_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=(), cache_dir=None)
 
-SUPPORTED_PII_ENTITIES: tuple[str, ...] = (
-    "CREDIT_CARD",
-    "EMAIL_ADDRESS",
-    "IBAN_CODE",
-    "PERSON",
-    "PHONE_NUMBER",
-    "TR_TCKN",
-    "US_SSN",
-)
-
 _ANALYZER_LOCK = threading.Lock()
 _CACHED_ANALYZER: AnalyzerEngine | None = None
 
-_CAMELCASE_TOKEN_RE = re.compile(r"^([A-Z][a-z0-9]+)[A-Z][A-Za-z0-9]*$")
-_PATRONYMIC_PREFIXES: frozenset[str] = frozenset(
-    {
-        "al",
-        "ben",
-        "bin",
-        "da",
-        "de",
-        "di",
-        "du",
-        "el",
-        "fitz",
-        "ibn",
-        "la",
-        "le",
-        "mac",
-        "mc",
-        "st",
-        "van",
-        "von",
-    }
-)
 _MD_TABLE_SEP_LINE_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)+\s*\|?\s*$")
-
-
-def _is_camelcase_code_identifier(span_text: str) -> bool:
-    """Return True for single-token mid-word CamelCase tech identifiers (e.g. PgBouncer)."""
-    words = span_text.split()
-    if len(words) != 1:
-        return False
-    cleaned = words[0].strip(".,;:()[]{}\"'")
-    if len(cleaned) < 4:
-        return False
-    match = _CAMELCASE_TOKEN_RE.fullmatch(cleaned)
-    return match is not None and match.group(1).lower() not in _PATRONYMIC_PREFIXES
 
 
 class PiiScrubbingError(RuntimeError):
@@ -134,6 +117,9 @@ class ScrubOutcome:
     redaction_counts: dict[str, int]
     policy_version: str
     redaction_bboxes: tuple[NormalizedBBox, ...] = ()
+    # Ephemeral raw matched spans per redacted element for PDFium sub-span tightening.
+    # NEVER serialize this field into staging, Hatchet, Postgres, or Qdrant.
+    element_redacted_spans: tuple[tuple[int, tuple[str, ...]], ...] = ()
 
     @property
     def total_redactions(self) -> int:
@@ -229,6 +215,89 @@ class TrNationalIdRecognizer(PatternRecognizer):
         return digits[10] == eleventh
 
 
+class SentinelIpRecognizer(PatternRecognizer):
+    """Offline stdlib-validated IPv4/IPv6 recognizer guarded against version quads/timestamps."""
+
+    PATTERNS = [
+        Pattern(
+            "IPv4 (Guarded)",
+            r"(?<![\w.])(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])"
+            r"(?:\.(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}(?![\w.])",
+            0.65,
+        ),
+        Pattern(
+            "IPv6 (Strict)",
+            r"(?<![\w:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}"
+            r"|(?:[0-9A-Fa-f]{1,4}:){1,7}:"
+            r"|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}"
+            r"|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}"
+            r"|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}"
+            r"|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}"
+            r"|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}"
+            r"|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}"
+            r"|:(?::[0-9A-Fa-f]{1,4}){1,7})(?![\w:]|\.\d)",
+            0.65,
+        ),
+    ]
+    CONTEXT = ["ip", "ipv4", "ipv6", "host", "client", "remote", "address"]
+
+    def __init__(self) -> None:
+        super().__init__(
+            supported_entity="IP_ADDRESS",
+            patterns=self.PATTERNS,
+            context=self.CONTEXT,
+            supported_language="en",
+            name="SentinelIpRecognizer",
+        )
+
+    def validate_result(self, pattern_text: str) -> bool:
+        """Validate IP address via stdlib ipaddress, excluding 0.x.x.x version quads."""
+        try:
+            addr = ipaddress.ip_address(pattern_text)
+        except ValueError:
+            return False
+        if isinstance(addr, ipaddress.IPv4Address) and addr.packed[0] == 0:
+            return False
+        return True
+
+
+class CalibratedSpacyPersonRecognizer(SpacyRecognizer):
+    """SpacyRecognizer replacing flat 0.85 scores with calibrated Unicode-aware PERSON scores."""
+
+    def __init__(self) -> None:
+        super().__init__(supported_entities=["PERSON"])
+
+    def analyze(
+        self,
+        text: str,
+        entities: list[str],
+        nlp_artifacts: Any = None,
+    ) -> list[RecognizerResult]:
+        raw_results = list(super().analyze(text, entities, nlp_artifacts=nlp_artifacts))
+        calibrated: list[RecognizerResult] = []
+        for res in raw_results:
+            if res.entity_type != "PERSON":
+                calibrated.append(res)
+                continue
+            score = calibrate_spacy_person_score(text, res.start, res.end)
+            if score <= 0.0:
+                continue
+            calibrated.append(
+                RecognizerResult(
+                    entity_type=res.entity_type,
+                    start=res.start,
+                    end=res.end,
+                    score=score,
+                    analysis_explanation=self.build_explanation(
+                        score,
+                        f"Calibrated PERSON score from {type(self).__name__}",
+                    ),
+                    recognition_metadata=res.recognition_metadata,
+                )
+            )
+        return calibrated
+
+
 def build_offline_analyzer() -> AnalyzerEngine:
     """Construct or return thread-safe cached local Presidio AnalyzerEngine with zero network IO."""
     global _CACHED_ANALYZER
@@ -248,25 +317,7 @@ def build_offline_analyzer() -> AnalyzerEngine:
 
         ner_config = NerModelConfiguration(
             model_to_presidio_entity_mapping={"PER": "PERSON", "PERSON": "PERSON"},
-            labels_to_ignore=[
-                "CARDINAL",
-                "DATE",
-                "EVENT",
-                "FAC",
-                "GPE",
-                "LANGUAGE",
-                "LAW",
-                "LOC",
-                "MONEY",
-                "NORP",
-                "ORDINAL",
-                "ORG",
-                "PERCENT",
-                "PRODUCT",
-                "QUANTITY",
-                "TIME",
-                "WORK_OF_ART",
-            ],
+            labels_to_ignore=sorted(DISABLED_SPACY_NER_LABELS),
         )
         provider = NlpEngineProvider(
             nlp_configuration={
@@ -280,11 +331,12 @@ def build_offline_analyzer() -> AnalyzerEngine:
         registry = RecognizerRegistry(supported_languages=["en"])
         registry.add_recognizer(OfflineEmailRecognizer())
         registry.add_recognizer(SentinelPhoneRecognizer())
+        registry.add_recognizer(SentinelIpRecognizer())
         registry.add_recognizer(IbanRecognizer())
         registry.add_recognizer(UsSsnRecognizer())
         registry.add_recognizer(CreditCardRecognizer())
         registry.add_recognizer(TrNationalIdRecognizer())
-        registry.add_recognizer(SpacyRecognizer(supported_entities=["PERSON"]))
+        registry.add_recognizer(CalibratedSpacyPersonRecognizer())
 
         _CACHED_ANALYZER = AnalyzerEngine(
             registry=registry,
@@ -299,23 +351,47 @@ def resolve_non_overlapping_spans(
     text: str,
     detections: list[RecognizerResult],
     *,
-    score_threshold: float,
+    score_threshold: float | None = None,
+    policy: PiiPolicy | None = None,
+    entity_thresholds: Mapping[str, float] | None = None,
 ) -> list[RecognizerResult]:
-    """Select deterministic non-overlapping spans (longer/higher-score first, skip placeholders)."""
+    """Select deterministic non-overlapping spans using per-entity thresholds and allow-list."""
+    active_policy = (
+        policy
+        if policy is not None
+        else build_default_pii_policy(
+            base_threshold=score_threshold if score_threshold is not None else 0.50
+        )
+    )
     existing_placeholder_ranges = [
         (m.start(), m.end()) for m in PLACEHOLDER_TOKEN_RE.finditer(text)
     ]
 
     eligible: list[RecognizerResult] = []
     for item in detections:
-        if item.score < score_threshold:
+        if entity_thresholds is not None:
+            item_threshold = entity_thresholds.get(
+                item.entity_type,
+                active_policy.threshold_for(item.entity_type),
+            )
+        elif policy is None and score_threshold is not None:
+            item_threshold = score_threshold
+        else:
+            item_threshold = active_policy.threshold_for(item.entity_type)
+
+        if item.score < item_threshold:
             continue
         if item.start < 0 or item.end <= item.start or item.end > len(text):
             continue
         raw_slice = text[item.start : item.end]
         if not raw_slice.strip():
             continue
-        if item.entity_type == "PERSON" and _is_camelcase_code_identifier(raw_slice):
+        # Technical allow-list and CamelCase filters apply strictly to probabilistic PERSON spans;
+        # deterministic PII (e.g. EMAIL_ADDRESS at a tech domain) is never suppressed.
+        if item.entity_type == "PERSON" and (
+            is_camelcase_code_identifier(raw_slice)
+            or active_policy.is_person_allowlisted(raw_slice)
+        ):
             continue
         if any(
             not (item.end <= ph_start or item.start >= ph_end)
@@ -354,6 +430,7 @@ class PresidioPiiScrubber:
         settings: PiiVaultSettings | None = None,
         *,
         score_threshold: float = 0.5,
+        policy: PiiPolicy | None = None,
         analyzer: AnalyzerEngine | None = None,
     ) -> None:
         if not (0.0 < score_threshold <= 1.0):
@@ -363,13 +440,23 @@ class PresidioPiiScrubber:
         self._master_key = self._settings.master_key_bytes()
         self._key_version = self._settings.pii_vault_key_version
         self._policy_version = self._settings.pii_policy_version
-        self._score_threshold = score_threshold
+        self._policy = (
+            policy
+            if policy is not None
+            else build_default_pii_policy(base_threshold=score_threshold)
+        )
+        self._score_threshold = self._policy.min_threshold()
         self._analyzer = analyzer or build_offline_analyzer()
 
     @property
     def policy_version(self) -> str:
         """Active PII scrubbing policy identifier."""
         return self._policy_version
+
+    @property
+    def policy(self) -> PiiPolicy:
+        """Active calibrated per-entity PII policy."""
+        return self._policy
 
     def _analyze_text(self, text: str) -> list[RecognizerResult]:
         if not text or not text.strip():
@@ -378,9 +465,9 @@ class PresidioPiiScrubber:
             return list(
                 self._analyzer.analyze(
                     text=text,
-                    entities=list(SUPPORTED_PII_ENTITIES),
+                    entities=list(self._policy.enabled_entities),
                     language="en",
-                    score_threshold=self._score_threshold,
+                    score_threshold=self._policy.min_threshold(),
                 )
             )
         except Exception:
@@ -453,7 +540,7 @@ class PresidioPiiScrubber:
         hmac_by_token: dict[str, str] = {}
         confirmed_surface_forms: dict[str, tuple[str, str, str]] = {}
         counts: Counter[str] = Counter()
-        section_cache: dict[str, tuple[str, Counter[str]]] = {}
+        section_cache: dict[str, tuple[str, Counter[str], tuple[str, ...]]] = {}
 
         def _register_entity(entity_type: str, raw_entity: str) -> str:
             canonical_entity = canonicalize_pii_value(raw_entity)
@@ -504,9 +591,9 @@ class PresidioPiiScrubber:
             *,
             is_table: bool = False,
             is_filename: bool = False,
-        ) -> tuple[str, Counter[str]]:
+        ) -> tuple[str, Counter[str], tuple[str, ...]]:
             if not raw_text:
-                return raw_text, Counter()
+                return raw_text, Counter(), ()
             normalized_input = unicodedata.normalize("NFC", raw_text)
             if is_table:
                 detections = self._analyze_markdown_table(normalized_input)
@@ -517,17 +604,19 @@ class PresidioPiiScrubber:
             spans = resolve_non_overlapping_spans(
                 normalized_input,
                 detections,
-                score_threshold=self._score_threshold,
+                policy=self._policy,
             )
             if not spans:
-                return normalized_input, Counter()
+                return normalized_input, Counter(), ()
 
             local_counts: Counter[str] = Counter()
+            matched_spans: list[str] = []
             pieces: list[str] = []
             cursor = 0
             for span in spans:
                 pieces.append(normalized_input[cursor : span.start])
                 raw_entity = normalized_input[span.start : span.end]
+                matched_spans.append(raw_entity)
                 if is_filename and span.entity_type == "PERSON" and "_" in raw_entity:
                     raw_entity = raw_entity.replace("_", " ")
                 placeholder = _register_entity(span.entity_type, raw_entity)
@@ -536,11 +625,11 @@ class PresidioPiiScrubber:
                 cursor = span.end
 
             pieces.append(normalized_input[cursor:])
-            return "".join(pieces), local_counts
+            return "".join(pieces), local_counts, tuple(matched_spans)
 
-        scrubbed_title, title_counts = _scrub_span_text(normalized_title)
+        scrubbed_title, title_counts, _ = _scrub_span_text(normalized_title)
         counts.update(title_counts)
-        scrubbed_source_name, source_counts = _scrub_span_text(
+        scrubbed_source_name, source_counts, _ = _scrub_span_text(
             normalized_source_name,
             is_filename=True,
         )
@@ -548,6 +637,7 @@ class PresidioPiiScrubber:
 
         scrubbed_elements: list[ParsedElement] = []
         element_had_body_redaction: list[bool] = []
+        element_matched_spans: list[list[str]] = []
         for el in parsed.elements:
             scrubbed_section_parts: list[str] = []
             for part in el.section_path:
@@ -555,15 +645,16 @@ class PresidioPiiScrubber:
                 if cached is None:
                     cached = _scrub_span_text(part)
                     section_cache[part] = cached
-                scrubbed_part, _ = cached
+                scrubbed_part, _, _ = cached
                 scrubbed_section_parts.append(scrubbed_part)
 
-            scrubbed_text, el_counts = _scrub_span_text(
+            scrubbed_text, el_counts, el_spans = _scrub_span_text(
                 el.text,
                 is_table=(el.kind == "table"),
             )
             counts.update(el_counts)
             element_had_body_redaction.append(bool(el_counts))
+            element_matched_spans.append(list(el_spans))
 
             scrubbed_elements.append(
                 ParsedElement(
@@ -578,7 +669,7 @@ class PresidioPiiScrubber:
             )
 
         # Include unique section heading PII counts once per unique heading string
-        for _, sec_counts in section_cache.values():
+        for _, sec_counts, _ in section_cache.values():
             counts.update(sec_counts)
 
         # Pass 2: Case-insensitive document-wide entity consistency sweep so PII confirmed in
@@ -590,18 +681,18 @@ class PresidioPiiScrubber:
                 reverse=True,
             )
             surface_pattern = re.compile(
-                r"(?<![A-Za-z0-9_\[])(?:"
+                r"(?<![\w\[])(?:"
                 + "|".join(re.escape(surface) for surface, _, _ in ordered_surfaces)
-                + r")(?![A-Za-z0-9_\]])",
+                + r")(?![\w\]])",
                 re.IGNORECASE,
             )
             filename_surface_pattern = re.compile(
-                r"(?<![A-Za-z0-9\[])(?:"
+                r"(?<![^\W_])(?<!\[)(?:"
                 + "|".join(
                     re.escape(surface).replace(r"\ ", r"[ _]+")
                     for surface, _, _ in ordered_surfaces
                 )
-                + r")(?![A-Za-z0-9\]])",
+                + r")(?![^\W_])(?!\])",
                 re.IGNORECASE,
             )
 
@@ -610,14 +701,15 @@ class PresidioPiiScrubber:
                 *,
                 record_count: bool,
                 is_filename: bool = False,
-            ) -> str:
+            ) -> tuple[str, list[str]]:
                 if not text_val:
-                    return text_val
+                    return text_val, []
                 protected_ranges = [
                     (m.start(), m.end()) for m in PLACEHOLDER_TOKEN_RE.finditer(text_val)
                 ]
                 active_pattern = filename_surface_pattern if is_filename else surface_pattern
                 out_parts: list[str] = []
+                matched_here: list[str] = []
                 pos = 0
                 for match in active_pattern.finditer(text_val):
                     m_start, m_end = match.start(), match.end()
@@ -635,16 +727,17 @@ class PresidioPiiScrubber:
                     _, ent_type, token = resolved_entry
                     out_parts.append(text_val[pos:m_start])
                     out_parts.append(token)
+                    matched_here.append(raw_matched)
                     if record_count:
                         counts[ent_type] += 1
                     pos = m_end
                 if pos == 0:
-                    return text_val
+                    return text_val, []
                 out_parts.append(text_val[pos:])
-                return "".join(out_parts)
+                return "".join(out_parts), matched_here
 
-            scrubbed_title = _sweep_residual(scrubbed_title, record_count=True)
-            scrubbed_source_name = _sweep_residual(
+            scrubbed_title, _ = _sweep_residual(scrubbed_title, record_count=True)
+            scrubbed_source_name, _ = _sweep_residual(
                 scrubbed_source_name,
                 record_count=True,
                 is_filename=True,
@@ -655,11 +748,13 @@ class PresidioPiiScrubber:
                 new_sec: list[str] = []
                 for sec_part in el.section_path:
                     if sec_part not in swept_sections:
-                        swept_sections[sec_part] = _sweep_residual(sec_part, record_count=True)
+                        swept_sec, _ = _sweep_residual(sec_part, record_count=True)
+                        swept_sections[sec_part] = swept_sec
                     new_sec.append(swept_sections[sec_part])
-                swept_text = _sweep_residual(el.text, record_count=True)
+                swept_text, swept_matches = _sweep_residual(el.text, record_count=True)
                 if swept_text != el.text:
                     element_had_body_redaction[idx] = True
+                    element_matched_spans[idx].extend(swept_matches)
                 final_elements.append(
                     ParsedElement(
                         kind=el.kind,
@@ -675,9 +770,12 @@ class PresidioPiiScrubber:
 
         redacted_boxes: list[NormalizedBBox] = []
         seen_boxes: set[NormalizedBBox] = set()
+        ephemeral_element_spans: list[tuple[int, tuple[str, ...]]] = []
         for idx, el in enumerate(scrubbed_elements):
             if not element_had_body_redaction[idx]:
                 continue
+            unique_spans = tuple(dict.fromkeys(s for s in element_matched_spans[idx] if s.strip()))
+            ephemeral_element_spans.append((idx, unique_spans))
             for box in el.bboxes:
                 if box not in seen_boxes:
                     seen_boxes.add(box)
@@ -703,4 +801,5 @@ class PresidioPiiScrubber:
             redaction_counts=dict(sorted(counts.items())),
             policy_version=self._policy_version,
             redaction_bboxes=tuple(redacted_boxes),
+            element_redacted_spans=tuple(ephemeral_element_spans),
         )

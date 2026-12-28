@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
@@ -25,7 +26,13 @@ from backend.app.cache.semantic_cache import SemanticCacheService
 from backend.app.core.config import Settings, get_settings
 from backend.app.db.session import InactiveTenantError
 from backend.app.documents.artifact_store import EncryptedDocumentArtifactStore
+from backend.app.documents.deletion import DocumentDeletionService
+from backend.app.documents.ingestion_trigger import (
+    HatchetIngestionTrigger,
+    IngestionTrigger,
+)
 from backend.app.documents.pdf_renderer import BoundedPdfPageRenderer
+from backend.app.documents.staging import EncryptedStagingStore
 from backend.app.generation.service import AnswerService
 from backend.app.generation.synthesizer import (
     AnswerSynthesizer,
@@ -34,7 +41,7 @@ from backend.app.generation.synthesizer import (
 )
 from backend.app.memory.session_memory import SessionMemoryStore, SessionOwnershipError
 from backend.app.retrieval.expansion import ExpandedCitation
-from backend.app.retrieval.qdrant_store import QdrantHybridStore
+from backend.app.retrieval.qdrant_store import EphemeralQdrantVectorIndexer, QdrantHybridStore
 from backend.app.retrieval.query_service import GroundedQueryService, QuerySaturatedError
 from backend.app.retrieval.reranker import FastEmbedCrossEncoderReranker
 from backend.app.security.context import TenantContext, get_tenant_context
@@ -84,6 +91,9 @@ class QueryServiceRuntime:
         override_authorizer: OpenFgaAuthorizer | None = None,
         override_artifact_store: EncryptedDocumentArtifactStore | None = None,
         override_pdf_renderer: BoundedPdfPageRenderer | None = None,
+        override_staging_store: EncryptedStagingStore | None = None,
+        override_ingestion_trigger: IngestionTrigger | None = None,
+        override_deletion_service: DocumentDeletionService | None = None,
     ) -> None:
         self._settings = settings
         self._service = override_service
@@ -95,6 +105,9 @@ class QueryServiceRuntime:
         self._artifact_store = override_artifact_store
         self._pdf_renderer = override_pdf_renderer
         self._owns_pdf_renderer = override_pdf_renderer is None
+        self._staging_store = override_staging_store
+        self._ingestion_trigger = override_ingestion_trigger
+        self._deletion_service = override_deletion_service
 
         self._lock = asyncio.Lock()
         self._qdrant_store: QdrantHybridStore | None = None
@@ -250,6 +263,49 @@ class QueryServiceRuntime:
                 render_timeout_seconds=active.pdf_render_timeout_seconds,
             )
         return self._pdf_renderer
+
+    def get_or_init_staging_store(self) -> EncryptedStagingStore:
+        """Lazily initialize EncryptedStagingStore from explicit Settings."""
+        if self._staging_store is None:
+            self._staging_store = EncryptedStagingStore.from_settings(self.settings)
+        return self._staging_store
+
+    def get_or_init_ingestion_trigger(self) -> IngestionTrigger:
+        """Lazily initialize HatchetIngestionTrigger from explicit Settings."""
+        if self._ingestion_trigger is None:
+            self._ingestion_trigger = HatchetIngestionTrigger.from_settings(self.settings)
+        return self._ingestion_trigger
+
+    async def get_or_init_deletion_service(self) -> DocumentDeletionService:
+        """Lazily initialize DocumentDeletionService with Qdrant + shared OpenFGA cleanup."""
+        if self._deletion_service is not None:
+            return self._deletion_service
+        authorizer = await self.get_or_init_authorizer()
+        async with self._lock:
+            if self._deletion_service is not None:
+                return self._deletion_service
+            active = self.settings
+            qdrant_settings = active.to_qdrant_settings() if active.qdrant_api_key else None
+            indexer = (
+                EphemeralQdrantVectorIndexer(settings=qdrant_settings)
+                if qdrant_settings is not None
+                else None
+            )
+
+            async def _delete_tuples(tenant_id: UUID, document_id: UUID) -> int:
+                return await authorizer.delete_document_tuples(
+                    tenant_id=tenant_id,
+                    document_id=document_id,
+                )
+
+            self._deletion_service = DocumentDeletionService(
+                purge_after_days=active.tombstone_purge_after_days,
+                staging_dir=active.worker_staging_dir,
+                document_artifact_dir=active.document_artifact_dir,
+                vector_indexer=indexer,
+                document_tuple_deleter=_delete_tuples,
+            )
+            return self._deletion_service
 
     async def aclose(self) -> None:
         """Close all owned network clients and executors during FastAPI lifespan teardown."""

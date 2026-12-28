@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 
 from backend.app.crypto.hkdf_aead import PiiCryptoError
@@ -16,11 +17,41 @@ _IBAN_CANDIDATE_RE = re.compile(
 )
 _TCKN_CANDIDATE_RE = re.compile(r"\b[1-9]\d{10}\b")
 _CC_CANDIDATE_RE = re.compile(r"\b(?:\d[ -]?){13,18}\d\b")
+_IPV4_CANDIDATE_RE = re.compile(
+    r"(?<![\w.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![\w.])"
+)
+_IPV6_CANDIDATE_RE = re.compile(
+    r"(?<![\w:])(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,7}:"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,5}(?::[0-9A-Fa-f]{1,4}){1,2}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,4}(?::[0-9A-Fa-f]{1,4}){1,3}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,3}(?::[0-9A-Fa-f]{1,4}){1,4}"
+    r"|(?:[0-9A-Fa-f]{1,4}:){1,2}(?::[0-9A-Fa-f]{1,4}){1,5}"
+    r"|[0-9A-Fa-f]{1,4}:(?::[0-9A-Fa-f]{1,4}){1,6}"
+    r"|:(?::[0-9A-Fa-f]{1,4}){1,7})(?![\w:]|\.\d)"
+)
 _E164_COMPACT_PHONE_RE = re.compile(r"(?<![\w+])\+[1-9]\d{6,14}\b")
 _INTL_GROUPED_PHONE_RE = re.compile(r"(?<![\w+])\+[1-9]\d{0,2}(?:[-\s]\d{2,4}){2,4}\b")
 _PHONE_CANDIDATE_RE = re.compile(
-    r"(?<!\w)(?:\+\d{1,3}[-.\s]?)?(?:\(\d{2,4}\)|\d{2,4})[-.\s]\d{3,4}[-.\s]\d{3,4}(?!\w)"
+    r"(?<![\w.])(?:\+\d{1,3}[-.\s]?)?(?:\(\d{2,4}\)|\d{2,4})[-.\s]\d{3,4}[-.\s]\d{3,4}(?![\w.])"
 )
+
+
+def _is_valid_ipv4(raw_ip: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(raw_ip)
+    except ValueError:
+        return False
+    return addr.packed[0] != 0
+
+
+def _is_valid_ipv6(raw_ip: str) -> bool:
+    try:
+        ipaddress.IPv6Address(raw_ip)
+    except ValueError:
+        return False
+    return True
 
 
 def _is_valid_tckn(digits_str: str) -> bool:
@@ -138,6 +169,16 @@ def redact_query_pii(text: str) -> str:
         lambda m: "[REDACTED_TR_TCKN]" if _is_valid_tckn(m.group(0)) else m.group(0),
     )
     current = _apply_outside_placeholders(current, _US_SSN_RE, "[REDACTED_US_SSN]")
+    current = _apply_outside_placeholders(
+        current,
+        _IPV4_CANDIDATE_RE,
+        lambda m: "[REDACTED_IP]" if _is_valid_ipv4(m.group(0)) else m.group(0),
+    )
+    current = _apply_outside_placeholders(
+        current,
+        _IPV6_CANDIDATE_RE,
+        lambda m: "[REDACTED_IP]" if _is_valid_ipv6(m.group(0)) else m.group(0),
+    )
     current = _apply_outside_placeholders(current, _E164_COMPACT_PHONE_RE, "[REDACTED_PHONE]")
     current = _apply_outside_placeholders(
         current,
@@ -147,6 +188,10 @@ def redact_query_pii(text: str) -> str:
     current = _apply_outside_placeholders(
         current,
         _PHONE_CANDIDATE_RE,
-        lambda m: "[REDACTED_PHONE]" if sum(ch.isdigit() for ch in m.group(0)) >= 7 else m.group(0),
+        lambda m: (
+            "[REDACTED_PHONE]"
+            if sum(ch.isdigit() for ch in m.group(0)) >= (10 if "." in m.group(0) else 7)
+            else m.group(0)
+        ),
     )
     return current

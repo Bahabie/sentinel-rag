@@ -18,6 +18,12 @@ from worker.app.pii.crypto import (
 )
 
 if TYPE_CHECKING:
+    from worker.app.pii.policy import (
+        DEFAULT_ENTITY_THRESHOLDS,
+        DEFAULT_PERSON_ALLOW_LIST,
+        PiiPolicy,
+        build_default_pii_policy,
+    )
     from worker.app.pii.scrubber import (
         SUPPORTED_PII_ENTITIES,
         PendingVaultEntry,
@@ -41,6 +47,15 @@ if TYPE_CHECKING:
         get_default_document_authorizer,
         persist_vault_entries,
     )
+
+_POLICY_EXPORTS: frozenset[str] = frozenset(
+    {
+        "DEFAULT_ENTITY_THRESHOLDS",
+        "DEFAULT_PERSON_ALLOW_LIST",
+        "PiiPolicy",
+        "build_default_pii_policy",
+    }
+)
 
 _SCRUBBER_EXPORTS: frozenset[str] = frozenset(
     {
@@ -72,6 +87,8 @@ _VAULT_EXPORTS: frozenset[str] = frozenset(
 )
 
 __all__ = [
+    "DEFAULT_ENTITY_THRESHOLDS",
+    "DEFAULT_PERSON_ALLOW_LIST",
     "PII_DETOKENIZE_ROLES",
     "PII_ERASURE_ROLES",
     "PLACEHOLDER_TOKEN_RE",
@@ -81,6 +98,7 @@ __all__ = [
     "PendingVaultEntry",
     "PiiAccessDeniedError",
     "PiiCryptoError",
+    "PiiPolicy",
     "PiiScrubber",
     "PiiScrubbingError",
     "PiiVaultSettings",
@@ -88,6 +106,7 @@ __all__ = [
     "PresidioPiiScrubber",
     "ScrubOutcome",
     "VaultIntegrityError",
+    "build_default_pii_policy",
     "build_offline_analyzer",
     "build_placeholder_token",
     "build_vault_aad",
@@ -106,6 +125,10 @@ __all__ = [
 
 
 def __getattr__(name: str) -> object:
+    if name in _POLICY_EXPORTS:
+        from worker.app.pii import policy
+
+        return cast(object, getattr(policy, name))
     if name in _SCRUBBER_EXPORTS:
         from worker.app.pii import scrubber
 

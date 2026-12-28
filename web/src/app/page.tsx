@@ -2,6 +2,10 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  DocumentLifecycleModal,
+  type DocumentModalState,
+} from "@/components/DocumentLifecycleModal";
+import {
   PdfGroundingViewer,
   type NumberedCitation,
   type SelectedDocumentTarget,
@@ -48,6 +52,8 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
   const [documents, setDocuments] = useState<readonly DocumentRead[]>([]);
   const [documentsLoading, setDocumentsLoading] = useState<boolean>(false);
   const [documentsError, setDocumentsError] = useState<string | null>(null);
+  const [lifecycleModal, setLifecycleModal] =
+    useState<DocumentModalState | null>(null);
 
   // Grounded Q&A & per-persona in-memory multi-turn session thread state
   const [queryText, setQueryText] = useState<string>("");
@@ -174,11 +180,23 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
   }, [loadBootstrap]);
 
   const loadDocumentsForActivePersona = useCallback(
-    async (persona: DemoPersonaBootstrapItem, preserveSelection: boolean) => {
-      setDocumentsLoading(true);
+    async (
+      persona: DemoPersonaBootstrapItem,
+      preserveSelection: boolean,
+      options?: { silent?: boolean; signal?: AbortSignal },
+    ) => {
+      if (!options?.silent) {
+        setDocumentsLoading(true);
+      }
       setDocumentsError(null);
       try {
-        const docs = await fetchAuthorizedDocuments(persona.access_token);
+        const docs = await fetchAuthorizedDocuments(persona.access_token, {
+          includeInProgress: true,
+          signal: options?.signal,
+        });
+        if (options?.signal?.aborted) {
+          return;
+        }
         setDocuments(docs);
         setSelectedDocument((prev) => {
           if (preserveSelection && prev) {
@@ -189,6 +207,10 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
                 title: updated.title,
                 versionNum: updated.active_version_num,
                 pageCount: updated.page_count,
+                mimeType: updated.mime_type,
+                status: updated.status,
+                ingestionStage: updated.ingestion_stage ?? null,
+                failureCode: updated.failure_code ?? null,
               };
             }
             return prev;
@@ -202,17 +224,28 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
             title: first.title,
             versionNum: first.active_version_num,
             pageCount: first.page_count,
+            mimeType: first.mime_type,
+            status: first.status,
+            ingestionStage: first.ingestion_stage ?? null,
+            failureCode: first.failure_code ?? null,
           };
         });
       } catch (err: unknown) {
-        setDocuments([]);
+        if (options?.signal?.aborted) {
+          return;
+        }
+        if (!options?.silent) {
+          setDocuments([]);
+        }
         if (err instanceof ApiClientError) {
           setDocumentsError(err.message);
         } else {
           setDocumentsError("Unable to fetch authorized documents.");
         }
       } finally {
-        setDocumentsLoading(false);
+        if (!options?.silent && !options?.signal?.aborted) {
+          setDocumentsLoading(false);
+        }
       }
     },
     [],
@@ -223,8 +256,46 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     if (!activePersona || bootstrapStatus !== "ready") {
       return;
     }
-    void loadDocumentsForActivePersona(activePersona, false);
+    const controller = new AbortController();
+    void loadDocumentsForActivePersona(activePersona, false, {
+      signal: controller.signal,
+    });
+    return () => controller.abort();
   }, [activePersona, bootstrapStatus, loadDocumentsForActivePersona]);
+
+  // Poll every 1.5s while any authorized document is pending or processing.
+  const hasInProgressDocuments = useMemo(
+    () =>
+      documents.some(
+        (doc) => doc.status === "pending" || doc.status === "processing",
+      ),
+    [documents],
+  );
+  useEffect(() => {
+    if (
+      !activePersona ||
+      bootstrapStatus !== "ready" ||
+      !hasInProgressDocuments
+    ) {
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setInterval(() => {
+      void loadDocumentsForActivePersona(activePersona, true, {
+        silent: true,
+        signal: controller.signal,
+      });
+    }, 1500);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+    };
+  }, [
+    activePersona,
+    bootstrapStatus,
+    hasInProgressDocuments,
+    loadDocumentsForActivePersona,
+  ]);
 
   const handleSelectPersona = (personaKey: string) => {
     if (personaKey === activePersona?.persona_key) {
@@ -237,6 +308,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     setActiveCitationIndex(null);
     setCurrentPage(1);
     setAclStatusNote(null);
+    setLifecycleModal(null);
   };
 
   const handleResetSession = () => {
@@ -452,6 +524,10 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
       title: doc.title,
       versionNum: doc.active_version_num,
       pageCount: doc.page_count,
+      mimeType: doc.mime_type,
+      status: doc.status,
+      ingestionStage: doc.ingestion_stage ?? null,
+      failureCode: doc.failure_code ?? null,
     });
     setCurrentPage(1);
     if (answerResponse) {
@@ -463,6 +539,13 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
       );
     }
   };
+
+  const sameTenantPersonas = useMemo(() => {
+    if (!activePersona) {
+      return [];
+    }
+    return personas.filter((p) => p.tenant_id === activePersona.tenant_id);
+  }, [personas, activePersona]);
 
   const activeCitation =
     answerResponse &&
@@ -525,6 +608,9 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
         }}
         selectedDocumentId={selectedDocument?.id ?? null}
         onInspectDocument={handleInspectDocument}
+        onOpenUploadModal={() => setLifecycleModal({ mode: "upload" })}
+        onOpenShareModal={(doc) => setLifecycleModal({ mode: "share", doc })}
+        onOpenDeleteModal={(doc) => setLifecycleModal({ mode: "delete", doc })}
         showSeedReminder={showSeedReminder}
       />
 
@@ -582,6 +668,47 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
           </div>
         </div>
       </main>
+
+      <DocumentLifecycleModal
+        modal={lifecycleModal}
+        token={activePersona?.access_token ?? null}
+        activePersona={activePersona}
+        sameTenantPersonas={sameTenantPersonas}
+        onClose={() => setLifecycleModal(null)}
+        onUploaded={(created) => {
+          setSelectedDocument({
+            id: created.id,
+            title: created.title,
+            versionNum: null,
+            pageCount: null,
+            mimeType: created.mime_type,
+            status: created.status,
+            ingestionStage: created.ingestion_stage,
+            failureCode: null,
+          });
+          if (activePersona) {
+            void loadDocumentsForActivePersona(activePersona, true);
+          }
+        }}
+        onDeleted={(result) => {
+          if (selectedDocument?.id === result.document_id) {
+            setSelectedDocument(null);
+            setActiveCitationIndex(null);
+          }
+          if (activePersona) {
+            void loadDocumentsForActivePersona(activePersona, true);
+          }
+        }}
+        onSharesChanged={(documentId) => {
+          setPdfRefreshNonce((n) => n + 1);
+          if (bootstrapData?.revocable_document_id === documentId) {
+            void loadBootstrap();
+          }
+          if (activePersona) {
+            void loadDocumentsForActivePersona(activePersona, true);
+          }
+        }}
+      />
     </div>
   );
 }

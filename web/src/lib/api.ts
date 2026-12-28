@@ -13,7 +13,15 @@ import type {
   DemoAclToggleRequest,
   DemoAclToggleResponse,
   DemoBootstrapResponse,
+  DocumentDeleteResponse,
+  DocumentDetail,
   DocumentRead,
+  DocumentShareGrantRequest,
+  DocumentShareListResponse,
+  DocumentShareMutationResponse,
+  DocumentUploadResponse,
+  SharePrincipalType,
+  ShareRelation,
 } from "./types";
 
 const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
@@ -25,6 +33,7 @@ export type ApiErrorCode =
   | "unauthorized"
   | "forbidden"
   | "not_found"
+  | "conflict"
   | "payload_too_large"
   | "validation"
   | "rate_limited"
@@ -137,6 +146,14 @@ async function toApiClientError(response: Response): Promise<ApiClientError> {
         message:
           serverDetail ??
           "Requested endpoint or authorized document artifact was not found (HTTP 404).",
+      });
+    case 409:
+      return new ApiClientError({
+        status,
+        code: "conflict",
+        message:
+          serverDetail ??
+          "Request conflicted with existing document state (HTTP 409).",
       });
     case 413:
       return new ApiClientError({
@@ -261,10 +278,17 @@ export async function toggleDemoAcl(
 
 export async function fetchAuthorizedDocuments(
   token: string,
-  options?: { signal?: AbortSignal },
+  options?: { includeInProgress?: boolean; signal?: AbortSignal },
 ): Promise<DocumentRead[]> {
+  const params = new URLSearchParams({
+    authorized_only: "true",
+    limit: "50",
+  });
+  if (options?.includeInProgress === true) {
+    params.set("include_in_progress", "true");
+  }
   const response = await performRequest(
-    "/api/v1/documents?authorized_only=true&limit=50",
+    `/api/v1/documents?${params.toString()}`,
     {
       method: "GET",
       headers: {
@@ -275,6 +299,193 @@ export async function fetchAuthorizedDocuments(
     },
   );
   return (await response.json()) as DocumentRead[];
+}
+
+export async function uploadDocument(
+  token: string,
+  file: File,
+  options?: { title?: string; signal?: AbortSignal },
+): Promise<DocumentUploadResponse> {
+  const formData = new FormData();
+  formData.append("file", file, file.name);
+  const trimmedTitle = options?.title?.trim();
+  if (trimmedTitle) {
+    formData.append("title", trimmedTitle);
+  }
+  // Never manually set Content-Type for FormData so the browser emits the multipart boundary.
+  const response = await performRequest("/api/v1/documents", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: formData,
+    signal: options?.signal,
+  });
+  return (await response.json()) as DocumentUploadResponse;
+}
+
+export async function fetchDocumentDetail(
+  token: string,
+  documentId: string,
+  options?: { signal?: AbortSignal },
+): Promise<DocumentDetail> {
+  if (
+    !UUID_PATTERN.test(documentId) ||
+    documentId.toLowerCase() === NIL_UUID
+  ) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid document identifier.",
+    });
+  }
+  const response = await performRequest(
+    `/api/v1/documents/${encodeURIComponent(documentId)}`,
+    {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as DocumentDetail;
+}
+
+export async function deleteDocument(
+  token: string,
+  documentId: string,
+  options?: { signal?: AbortSignal },
+): Promise<DocumentDeleteResponse> {
+  if (
+    !UUID_PATTERN.test(documentId) ||
+    documentId.toLowerCase() === NIL_UUID
+  ) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid document identifier.",
+    });
+  }
+  const response = await performRequest(
+    `/api/v1/documents/${encodeURIComponent(documentId)}`,
+    {
+      method: "DELETE",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as DocumentDeleteResponse;
+}
+
+export async function fetchDocumentShares(
+  token: string,
+  documentId: string,
+  options?: { signal?: AbortSignal },
+): Promise<DocumentShareListResponse> {
+  if (
+    !UUID_PATTERN.test(documentId) ||
+    documentId.toLowerCase() === NIL_UUID
+  ) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid document identifier.",
+    });
+  }
+  const response = await performRequest(
+    `/api/v1/documents/${encodeURIComponent(documentId)}/shares`,
+    {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as DocumentShareListResponse;
+}
+
+export async function grantDocumentShare(
+  token: string,
+  documentId: string,
+  payload: DocumentShareGrantRequest,
+  options?: { signal?: AbortSignal },
+): Promise<DocumentShareMutationResponse> {
+  if (
+    !UUID_PATTERN.test(documentId) ||
+    documentId.toLowerCase() === NIL_UUID
+  ) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid document identifier.",
+    });
+  }
+  const strictBody: DocumentShareGrantRequest = {
+    principal_type: payload.principal_type,
+    principal_id: payload.principal_id.trim(),
+    relation: payload.relation,
+  };
+  const response = await performRequest(
+    `/api/v1/documents/${encodeURIComponent(documentId)}/shares`,
+    {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(strictBody),
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as DocumentShareMutationResponse;
+}
+
+export async function revokeDocumentShare(
+  token: string,
+  documentId: string,
+  params: {
+    principal_type: SharePrincipalType;
+    principal_id: string;
+    relation: ShareRelation;
+    signal?: AbortSignal;
+  },
+): Promise<DocumentShareMutationResponse> {
+  if (
+    !UUID_PATTERN.test(documentId) ||
+    documentId.toLowerCase() === NIL_UUID
+  ) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid document identifier.",
+    });
+  }
+  const query = new URLSearchParams({
+    principal_type: params.principal_type,
+    principal_id: params.principal_id,
+    relation: params.relation,
+  });
+  const response = await performRequest(
+    `/api/v1/documents/${encodeURIComponent(documentId)}/shares?${query.toString()}`,
+    {
+      method: "DELETE",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: params.signal,
+    },
+  );
+  return (await response.json()) as DocumentShareMutationResponse;
 }
 
 export async function submitAnswer(

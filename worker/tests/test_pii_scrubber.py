@@ -18,6 +18,13 @@ import worker.app.pii.scrubber as scrubber_mod
 from worker.app.parsers.types import NormalizedBBox, ParsedDocument, ParsedElement, ParsedPageImage
 from worker.app.pii.config import PiiVaultSettings
 from worker.app.pii.crypto import MAX_PII_PLAINTEXT_BYTES, PLACEHOLDER_TOKEN_RE
+from worker.app.pii.pdf_redaction import resolve_pdf_redaction_bboxes
+from worker.app.pii.policy import (
+    DEFAULT_ENTITY_THRESHOLDS,
+    SUPPORTED_PII_ENTITIES,
+    build_default_pii_policy,
+    calibrate_spacy_person_score,
+)
 from worker.app.pii.scrubber import (
     PiiScrubbingError,
     PresidioPiiScrubber,
@@ -289,3 +296,245 @@ def test_scrubber_redacts_multiword_camelcase_all_caps_nfd_filenames_and_oversiz
             oversized_detection,
             score_threshold=0.5,
         )
+
+
+def test_calibrated_policy_suppresses_tech_false_positives_and_keeps_pii_recall() -> None:
+    """Tech terms/frameworks stay unredacted while deterministic PII and IP_ADDRESS scrub."""
+    settings = _test_pii_settings()
+    assert settings.pii_policy_version == "2026-12-presidio-v2"
+    assert DEFAULT_ENTITY_THRESHOLDS["PERSON"] == 0.78
+    assert DEFAULT_ENTITY_THRESHOLDS["IP_ADDRESS"] == 0.60
+    assert "IP_ADDRESS" in SUPPORTED_PII_ENTITIES
+    for disabled in ("DATE_TIME", "LOCATION", "NRP", "ORGANIZATION"):
+        assert disabled not in SUPPORTED_PII_ENTITIES
+
+    policy = build_default_pii_policy(extra_person_allow_list=("CustomFrameworkX",))
+    scrubber = PresidioPiiScrubber(settings, policy=policy)
+
+    lines = (
+        "Frontend: Next.js 15, React 19, Tailwind CSS, Framer Motion, Vercel, Render, "
+        "Cloudflare Workers, Supabase, Prisma, Drizzle ORM, CustomFrameworkX.",
+        "Embedded Systems: Modular C11 State Machine, FreeRTOS, STM32, ESP32, CAN Bus, SPI/I2C.",
+        "Backend & Infra: FastAPI, PostgreSQL, PgBouncer, Qdrant, OpenFGA, Redis, Hatchet, "
+        "Docker, Kubernetes, Terraform, GraphQL, gRPC, Prometheus.",
+        "Software Engineer | San Francisco, CA | 2023 - Present | Turkish national | "
+        "v1.2.3.4 | 0.8.7.1 | Abort Threshold",
+        "Network: IPv4 192.168.1.42, bastion 10.0.0.5, IPv6 2001:db8::1, "
+        "email elena@vercel.com, card 4111 1111 1111 1111, invalid 4111 1111 1111 1112.",
+        "Bahabie — Senior Full-Stack Engineer | bahabie@example.com | github.com/bahabie",
+    )
+    parsed = ParsedDocument(
+        source_name="tech-resume.md",
+        mime_type="text/markdown",
+        parser_name="docling",
+        parser_version="2.x",
+        page_count=1,
+        elements=tuple(
+            ParsedElement(
+                kind="paragraph",
+                text=line,
+                section_path=(),
+                heading_level=None,
+                reading_order=idx,
+                page_no=1,
+                bboxes=(),
+            )
+            for idx, line in enumerate(lines)
+        ),
+        page_images=(),
+    )
+
+    outcome = scrubber.scrub_document(
+        tenant_id=uuid4(),
+        document_id=uuid4(),
+        title="Software Engineering Resume",
+        parsed=parsed,
+    )
+    scrubbed_all = "\n".join(el.text for el in outcome.document.elements)
+
+    # Technical stack, frameworks, dates, locations, NRP, version quads, invalid Luhn preserved.
+    for preserved in (
+        "Next.js 15",
+        "React 19",
+        "Tailwind CSS",
+        "Framer Motion",
+        "Vercel",
+        "Render",
+        "Cloudflare Workers",
+        "Supabase",
+        "Prisma",
+        "Drizzle ORM",
+        "CustomFrameworkX",
+        "Modular C11 State Machine",
+        "FreeRTOS",
+        "STM32",
+        "ESP32",
+        "FastAPI",
+        "PostgreSQL",
+        "PgBouncer",
+        "Qdrant",
+        "OpenFGA",
+        "Redis",
+        "Hatchet",
+        "Prometheus",
+        "San Francisco, CA",
+        "2023 - Present",
+        "Turkish",
+        "v1.2.3.4",
+        "0.8.7.1",
+        "Abort Threshold",
+        "4111 1111 1111 1112",
+    ):
+        assert preserved in scrubbed_all, f"False positive redacted {preserved!r}"
+
+    # Deterministic PII (including email at allow-listed domain vercel.com) MUST be scrubbed.
+    for secret in (
+        "192.168.1.42",
+        "10.0.0.5",
+        "2001:db8::1",
+        "elena@vercel.com",
+        "4111 1111 1111 1111",
+        "bahabie@example.com",
+    ):
+        assert secret not in scrubbed_all, f"Real PII {secret!r} leaked"
+
+    # Single-token header name backed by email local-part affinity MUST be scrubbed.
+    assert "Bahabie" not in outcome.document.elements[5].text
+    assert outcome.redaction_counts.get("IP_ADDRESS") == 3
+    assert outcome.redaction_counts.get("EMAIL_ADDRESS") == 2
+    assert outcome.redaction_counts.get("CREDIT_CARD") == 1
+
+
+def test_unicode_turkish_person_calibration_and_allowlist_isolation() -> None:
+    """Unicode-aware PERSON scoring preserves Turkish/accented names and rejects tech noise."""
+    for text, span in (
+        ("Signed by Mehmet Yorgancıoğlu today.", "Mehmet Yorgancıoğlu"),
+        ("Reviewer Ayşe Yılmaz approved.", "Ayşe Yılmaz"),
+        ("Lead İbrahim Çelik built it.", "İbrahim Çelik"),
+        ("Author José García wrote this.", "José García"),
+        ("Contact: Yorgancıoğlu for details.", "Yorgancıoğlu"),
+        ("Jane Doe, PhD", "Jane Doe"),
+        ("Bahabie | bahabie@example.com", "Bahabie"),
+    ):
+        start = text.index(span)
+        assert calibrate_spacy_person_score(text, start, start + len(span)) >= 0.78, span
+
+    for text, span in (
+        ("Built with Framer Motion.", "Framer Motion"),
+        ("Deployed on Vercel and Render.", "Vercel"),
+        ("Implemented Modular C11 State Machine.", "Modular C11 State Machine"),
+        ("1.1 Telemetry & Abort Threshold Matrix", "Abort Threshold"),
+        ("Using PgBouncer pooling.", "PgBouncer"),
+        ("Cloudflare Workers runtime", "Cloudflare Workers"),
+        ("React 19 release", "React 19"),
+        ("API gateway", "API"),
+    ):
+        start = text.index(span)
+        assert calibrate_spacy_person_score(text, start, start + len(span)) < 0.78, span
+
+    # Allow-list must NEVER suppress deterministic entities even if text matches an entry.
+    sample = "Vercel elena@vercel.com"
+    detections = [
+        RecognizerResult(entity_type="PERSON", start=0, end=6, score=0.90),
+        RecognizerResult(entity_type="EMAIL_ADDRESS", start=7, end=len(sample), score=0.85),
+    ]
+    resolved = resolve_non_overlapping_spans(
+        sample,
+        detections,
+        policy=build_default_pii_policy(),
+    )
+    assert [(r.entity_type, sample[r.start : r.end]) for r in resolved] == [
+        ("EMAIL_ADDRESS", "elena@vercel.com")
+    ]
+
+    # Calibrated analyzer end-to-end preserves Unicode/accented names detected by spaCy.
+    scrubber = PresidioPiiScrubber(_test_pii_settings())
+    unicode_doc = ParsedDocument(
+        source_name="unicode.md",
+        mime_type="text/markdown",
+        parser_name="docling",
+        parser_version="2.x",
+        page_count=1,
+        elements=(
+            ParsedElement(
+                kind="paragraph",
+                text="Signed by Dr. Elena Vance, PhD with José García and İbrahim Çelik.",
+                section_path=(),
+                heading_level=None,
+                reading_order=0,
+                page_no=1,
+                bboxes=(),
+            ),
+        ),
+        page_images=(),
+    )
+    outcome = scrubber.scrub_document(
+        tenant_id=uuid4(),
+        document_id=uuid4(),
+        title="Unicode Test",
+        parsed=unicode_doc,
+    )
+    scrubbed_text = outcome.document.elements[0].text
+    for person_name in ("Elena Vance", "José García", "İbrahim Çelik"):
+        assert person_name not in scrubbed_text
+
+
+def test_pdf_redaction_bboxes_tighten_subspans_and_fail_closed_on_missing_text() -> None:
+    """Seed demo PDF redacts only PII sub-spans (not Abort Threshold); misses fall back."""
+    from scripts.seed_demo import build_falcon_orbital_safety_pdf
+    from worker.app.parsers.docling_parser import DoclingParser
+
+    pdf_bytes = build_falcon_orbital_safety_pdf()
+    parsed = DoclingParser().parse_bytes(
+        pdf_bytes,
+        filename="orbital-safety-v2.pdf",
+        mime_type="application/pdf",
+    )
+    scrubber = PresidioPiiScrubber(_test_pii_settings())
+    outcome = scrubber.scrub_document(
+        tenant_id=uuid4(),
+        document_id=uuid4(),
+        title="Falcon Orbital Launch & Safety Architecture v2",
+        parsed=parsed,
+    )
+
+    # False positive "Abort Threshold" and telemetry table must remain completely unredacted.
+    combined = "\n".join(el.text for el in outcome.document.elements)
+    assert "Abort Threshold" in combined
+    assert "Elena Vance" not in combined
+    assert "elena.vance@falcon.example" not in combined
+    assert "+1-415-555-0194" not in combined
+
+    tight_boxes = resolve_pdf_redaction_bboxes(
+        pdf_bytes=pdf_bytes,
+        elements=outcome.document.elements,
+        element_redacted_spans=outcome.element_redacted_spans,
+        fallback_bboxes=outcome.redaction_bboxes,
+    )
+    assert len(tight_boxes) == 3
+    for box in tight_boxes:
+        assert (box.r - box.l) < 0.28, f"Expected tight sub-span bbox, got {box}"
+    assert all((fb.r - fb.l) > 0.55 for fb in outcome.redaction_bboxes)
+
+    # Fail-closed fallback #1: invalid/empty PDF bytes preserve full element fallback boxes.
+    assert (
+        resolve_pdf_redaction_bboxes(
+            pdf_bytes=b"",
+            elements=outcome.document.elements,
+            element_redacted_spans=outcome.element_redacted_spans,
+            fallback_bboxes=outcome.redaction_bboxes,
+        )
+        == outcome.redaction_bboxes
+    )
+
+    # Fail-closed fallback #2: if ANY span is absent from PDF text layer (e.g. OCR/font mismatch),
+    # that element falls back to its full bounding box rather than leaking visual PII.
+    missing_idx = outcome.element_redacted_spans[0][0]
+    expected_fallback = outcome.document.elements[missing_idx].bboxes
+    fallback_result = resolve_pdf_redaction_bboxes(
+        pdf_bytes=pdf_bytes,
+        elements=outcome.document.elements,
+        element_redacted_spans=((missing_idx, ("Elena Vance", "NONEXISTENT-OCR-SPAN")),),
+        fallback_bboxes=expected_fallback,
+    )
+    assert fallback_result == expected_fallback

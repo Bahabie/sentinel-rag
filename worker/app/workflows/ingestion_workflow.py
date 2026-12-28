@@ -25,6 +25,8 @@ from worker.app.workflows.contracts import IngestionWorkflowInput, PublishOutcom
 from worker.app.workflows.staging import EncryptedStagingStore
 from worker.app.workflows.steps import (
     StepDependencies,
+    classify_failure_code,
+    mark_document_failed,
     parse_document_step,
     persist_and_swap_version_step,
     prepare_and_stage_request,
@@ -109,6 +111,7 @@ async def _guard_non_retryable[T](
     call: Callable[[], Awaitable[T]],
     *,
     on_permanent_error: Callable[[], None] | None = None,
+    on_permanent_exception: Callable[[BaseException], Awaitable[None]] | None = None,
 ) -> T:
     """Convert permanent errors to sanitized NonRetryableException without leaking raw PII."""
     try:
@@ -116,6 +119,8 @@ async def _guard_non_retryable[T](
     except NON_RETRYABLE_STEP_ERRORS as exc:
         if on_permanent_error is not None:
             on_permanent_error()
+        if on_permanent_exception is not None:
+            await on_permanent_exception(exc)
         raise NonRetryableException(
             f"Permanent ingestion failure ({type(exc).__name__})."
         ) from None
@@ -171,7 +176,7 @@ def build_ingestion_workflow(
 
     parse_spec, scrub_spec, persist_spec = INGESTION_DAG_SPEC.tasks
 
-    def _cleanup_failed_run(wf_input: IngestionWorkflowInput) -> None:
+    async def _cleanup_failed_run(wf_input: IngestionWorkflowInput, exc: BaseException) -> None:
         active_deps.staging.delete_run_artifacts(
             tenant_id=wf_input.tenant_id,
             document_id=wf_input.document_id,
@@ -181,6 +186,12 @@ def build_ingestion_workflow(
             tenant_id=wf_input.tenant_id,
             document_id=wf_input.document_id,
             run_id=wf_input.run_id,
+        )
+        await mark_document_failed(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            failure_code=classify_failure_code(exc),
+            session_factory=active_deps.pipeline.session_factory,
         )
 
     @wf.task(
@@ -194,7 +205,7 @@ def build_ingestion_workflow(
     ) -> StepOutcome:
         return await _guard_non_retryable(
             lambda: parse_document_step(wf_input, deps=active_deps),
-            on_permanent_error=lambda: _cleanup_failed_run(wf_input),
+            on_permanent_exception=lambda exc: _cleanup_failed_run(wf_input, exc),
         )
 
     @wf.task(
@@ -210,7 +221,7 @@ def build_ingestion_workflow(
         parent_out = ctx.task_output(parse_document)
         return await _guard_non_retryable(
             lambda: scrub_pii_and_chunk_step(wf_input, parent_out, deps=active_deps),
-            on_permanent_error=lambda: _cleanup_failed_run(wf_input),
+            on_permanent_exception=lambda exc: _cleanup_failed_run(wf_input, exc),
         )
 
     @wf.task(
@@ -228,7 +239,7 @@ def build_ingestion_workflow(
         parent_out = ctx.task_output(scrub_pii_and_chunk)
         return await _guard_non_retryable(
             lambda: persist_and_swap_version_step(wf_input, parent_out, deps=active_deps),
-            on_permanent_error=lambda: _cleanup_failed_run(wf_input),
+            on_permanent_exception=lambda exc: _cleanup_failed_run(wf_input, exc),
         )
 
     return IngestionWorkflowBundle(

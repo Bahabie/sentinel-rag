@@ -34,7 +34,6 @@ jobs:
       - name: Sync lightweight backend & dev dependencies
         run: |
           uv sync --frozen --package sentinel-backend --group dev
-          uv pip install "hatchet-sdk>=1.12.0,<2.0.0"
 
       - name: Enforce sentinel-backend zero-bloat dependency guard
         run: |
@@ -53,6 +52,7 @@ jobs:
         run: |
           uv run --no-sync pytest \
             backend/tests/test_authz_identifiers_and_model.py \
+            backend/tests/test_document_lifecycle_api.py \
             backend/tests/test_embeddings_and_qdrant_contract.py \
             backend/tests/test_phase3b1_hardening.py \
             backend/tests/test_reranker_and_expansion.py \

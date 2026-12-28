@@ -1,6 +1,5 @@
 """Typed worker ingestion, PII scrubbing, lifecycle, and Hatchet settings."""
 
-import shutil
 from functools import lru_cache
 from pathlib import Path
 from uuid import UUID
@@ -8,7 +7,12 @@ from uuid import UUID
 from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from backend.app.security.context import NIL_UUID
+from backend.app.documents.staging import (
+    purge_document_artifact_dir as _purge_document_artifact_dir,
+)
+from backend.app.documents.staging import (
+    purge_staging_document_dir as _purge_staging_document_dir,
+)
 from worker.app.chunking.types import ChunkingConfig
 from worker.app.parsers.types import (
     MAX_ALLOWED_DOCUMENT_TIMEOUT_SECONDS,
@@ -16,6 +20,11 @@ from worker.app.parsers.types import (
     MAX_ALLOWED_PAGE_COUNT,
     MAX_ALLOWED_TOTAL_IMAGE_BYTES,
     ParseOptions,
+)
+from worker.app.pii.policy import (
+    PiiPolicy,
+    build_default_pii_policy,
+    parse_allow_list_csv,
 )
 
 
@@ -59,8 +68,11 @@ class WorkerSettings(BaseSettings):
     child_max_tokens: int = Field(default=256, ge=1)
     child_overlap_tokens: int = Field(default=32, ge=0)
 
-    # Phase 2B: PII score threshold, Delete Circuit Breaker, staging, and Hatchet fair queueing
+    # Phase 2B: PII score thresholds, Delete Circuit Breaker, staging, and Hatchet fair queueing
     pii_score_threshold: float = Field(default=0.5, gt=0.0, le=1.0)
+    pii_person_score_threshold: float = Field(default=0.78, gt=0.0, le=1.0)
+    pii_ip_score_threshold: float = Field(default=0.60, gt=0.0, le=1.0)
+    pii_person_allow_list: str = ""
     delete_breaker_max_fraction: float = Field(default=0.25, gt=0.0, le=1.0)
     delete_breaker_min_corpus: int = Field(default=10, ge=1)
     tombstone_purge_after_days: int = Field(default=30, ge=1, le=3650)
@@ -124,6 +136,15 @@ class WorkerSettings(BaseSettings):
             child_overlap_tokens=self.child_overlap_tokens,
         )
 
+    def to_pii_policy(self) -> PiiPolicy:
+        """Project validated PII thresholds and allow-list additions into PiiPolicy."""
+        return build_default_pii_policy(
+            base_threshold=self.pii_score_threshold,
+            person_threshold=self.pii_person_score_threshold,
+            ip_threshold=self.pii_ip_score_threshold,
+            extra_person_allow_list=parse_allow_list_csv(self.pii_person_allow_list),
+        )
+
 
 @lru_cache(maxsize=1)
 def get_worker_settings() -> WorkerSettings:
@@ -138,25 +159,12 @@ def purge_staging_document_dir(
     root_dir: Path | None = None,
 ) -> None:
     """Purge all staged ciphertext directories for (tenant_id, document_id) and prune empty root."""
-    if not isinstance(tenant_id, UUID) or not isinstance(document_id, UUID):
-        return
-    if tenant_id == NIL_UUID or document_id == NIL_UUID:
-        return
     base_dir = root_dir if root_dir is not None else get_worker_settings().staging_dir
-    resolved_root = base_dir.expanduser().resolve()
-    if not resolved_root.exists():
-        return
-    doc_dir = (resolved_root / tenant_id.hex / document_id.hex).resolve()
-    if not doc_dir.is_relative_to(resolved_root):
-        raise ValueError("Staging document directory escaped staging root.")
-    if doc_dir.exists():
-        shutil.rmtree(doc_dir, ignore_errors=True)
-    tenant_dir = doc_dir.parent
-    if tenant_dir.exists() and tenant_dir.is_relative_to(resolved_root):
-        try:
-            tenant_dir.rmdir()
-        except OSError:
-            pass
+    _purge_staging_document_dir(
+        tenant_id=tenant_id,
+        document_id=document_id,
+        root_dir=base_dir,
+    )
 
 
 def purge_document_artifact_dir(
@@ -166,25 +174,12 @@ def purge_document_artifact_dir(
     root_dir: Path | None = None,
 ) -> None:
     """Purge all encrypted PDF artifacts for (tenant_id, document_id) and prune empty tenant dir."""
-    if not isinstance(tenant_id, UUID) or not isinstance(document_id, UUID):
-        return
-    if tenant_id == NIL_UUID or document_id == NIL_UUID:
-        return
     base_dir = root_dir if root_dir is not None else get_worker_settings().document_artifact_dir
-    resolved_root = base_dir.expanduser().resolve()
-    if not resolved_root.exists():
-        return
-    doc_dir = (resolved_root / tenant_id.hex / document_id.hex).resolve()
-    if not doc_dir.is_relative_to(resolved_root):
-        raise ValueError("Document artifact directory escaped artifact root.")
-    if doc_dir.exists():
-        shutil.rmtree(doc_dir, ignore_errors=True)
-    tenant_dir = doc_dir.parent
-    if tenant_dir.exists() and tenant_dir.is_relative_to(resolved_root):
-        try:
-            tenant_dir.rmdir()
-        except OSError:
-            pass
+    _purge_document_artifact_dir(
+        tenant_id=tenant_id,
+        document_id=document_id,
+        root_dir=base_dir,
+    )
 
 
 def validate_worker_transport_security(

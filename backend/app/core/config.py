@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from backend.app.crypto.hkdf_aead import (
@@ -360,6 +360,31 @@ class Settings(BaseSettings):
 
     enable_local_demo_routes: bool = False
 
+    # Item #2: Document lifecycle upload, shared staging, tombstone retention & Hatchet trigger
+    worker_staging_dir: Path = Field(
+        default=Path(".data/staging"),
+        validation_alias=AliasChoices("WORKER_STAGING_DIR", "STAGING_DIR"),
+    )
+    document_upload_max_bytes: int = Field(
+        default=50 * 1024 * 1024,
+        gt=0,
+        le=100 * 1024 * 1024,
+    )
+    tombstone_purge_after_days: int = Field(
+        default=30,
+        ge=1,
+        le=3650,
+        validation_alias=AliasChoices(
+            "TOMBSTONE_PURGE_AFTER_DAYS",
+            "WORKER_TOMBSTONE_PURGE_AFTER_DAYS",
+        ),
+    )
+    hatchet_client_token: SecretStr | None = None
+    hatchet_token_file: Path | None = None
+    hatchet_client_host_port: str = "127.0.0.1:7077"
+    hatchet_client_server_url: str = "http://127.0.0.1:8888"
+    hatchet_client_tls_strategy: Literal["none", "tls", "mtls"] = "none"
+
     @property
     def resolved_cors_origins(self) -> tuple[str, ...]:
         """Return explicit validated CORS origins, defaulting to localhost:3000 in local only."""
@@ -447,6 +472,33 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("hatchet_client_token", mode="before")
+    @classmethod
+    def normalize_optional_hatchet_token(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("hatchet_token_file", mode="before")
+    @classmethod
+    def normalize_optional_hatchet_token_file(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("hatchet_client_server_url")
+    @classmethod
+    def validate_hatchet_server_url(cls, value: str) -> str:
+        return _validate_http_url(value, field_name="HATCHET_CLIENT_SERVER_URL")
+
+    @field_validator("hatchet_client_host_port")
+    @classmethod
+    def validate_hatchet_host_port(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized or "\x00" in normalized or any(ch.isspace() for ch in normalized):
+            raise ValueError("HATCHET_CLIENT_HOST_PORT must be a non-empty host:port string.")
+        return normalized
 
     @field_validator("llm_model")
     @classmethod
@@ -692,6 +744,21 @@ class Settings(BaseSettings):
                         f"ENVIRONMENT={self.environment!r}."
                     )
                     raise ValueError(msg)
+
+        if self.environment in {"staging", "production"} and (
+            self.hatchet_client_token is not None or self.hatchet_token_file is not None
+        ):
+            if self.hatchet_client_tls_strategy == "none":
+                msg = (
+                    "HATCHET_CLIENT_TLS_STRATEGY='none' is forbidden when "
+                    f"ENVIRONMENT={self.environment!r}."
+                )
+                raise ValueError(msg)
+            _enforce_tls_in_deployed_envs(
+                url=self.hatchet_client_server_url,
+                environment=self.environment,
+                field_name="HATCHET_CLIENT_SERVER_URL",
+            )
 
         return self
 

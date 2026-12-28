@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from uuid import uuid4
+from typing import Literal
+from uuid import UUID, uuid4
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from backend.app.db.models import AuditLog, Document
+from backend.app.db.session import tenant_scoped_session
+from backend.app.documents.deletion import (
+    DocumentTombstonedError,
+    DuplicateContentError,
+    IngestionRejectedError,
+    acquire_document_lock,
+)
 from worker.app.dedup.hashing import compute_bytes_sha256
-from worker.app.ingestion.lifecycle import IngestionRejectedError
 from worker.app.ingestion.pipeline import (
     IngestionRequest,
     TenantIngestionPipeline,
@@ -50,6 +61,120 @@ _PERMANENT_STEP_CLEANUP_ERRORS: tuple[type[BaseException], ...] = (
     ValueError,
     TypeError,
 )
+
+IngestionStage = Literal["parsing", "scrubbing", "indexing", "ready", "failed"]
+FailureCode = Literal[
+    "parse_error",
+    "duplicate_content",
+    "pii_error",
+    "tombstoned",
+    "ingestion_failed",
+]
+
+
+def classify_failure_code(exc: BaseException) -> FailureCode:
+    """Map permanent ingestion exceptions to sanitized allowlisted failure_code enums."""
+    if isinstance(exc, DocumentParseError):
+        return "parse_error"
+    if isinstance(exc, DuplicateContentError):
+        return "duplicate_content"
+    if isinstance(exc, (PiiCryptoError, PiiScrubbingError)):
+        return "pii_error"
+    if isinstance(exc, DocumentTombstonedError):
+        return "tombstoned"
+    return "ingestion_failed"
+
+
+async def update_document_ingestion_stage(
+    *,
+    tenant_id: UUID,
+    document_id: UUID,
+    stage: Literal["parsing", "scrubbing", "indexing"],
+    set_processing: bool = False,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> None:
+    """Update live ingestion_stage (and pending/failed -> processing) under document lock."""
+    try:
+        async with tenant_scoped_session(
+            tenant_id=tenant_id,
+            session_factory=session_factory,
+        ) as session:
+            await acquire_document_lock(
+                session,
+                tenant_id=tenant_id,
+                document_id=document_id,
+            )
+            doc_row = await session.scalar(
+                select(Document)
+                .where(
+                    Document.tenant_id == tenant_id,
+                    Document.id == document_id,
+                )
+                .with_for_update()
+            )
+            if doc_row is None or doc_row.status == "deleted":
+                return
+            if set_processing and doc_row.status in ("pending", "failed"):
+                doc_row.status = "processing"
+            updated_meta = dict(doc_row.metadata_json)
+            updated_meta["ingestion_stage"] = stage
+            doc_row.metadata_json = updated_meta
+            await session.flush()
+    except Exception:
+        # Never block or corrupt ingestion if a pre-existing row does not yet exist
+        return
+
+
+async def mark_document_failed(
+    *,
+    tenant_id: UUID,
+    document_id: UUID,
+    failure_code: FailureCode,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+) -> None:
+    """Persist sanitized failure_code; set status='failed' only when no live version exists."""
+    try:
+        async with tenant_scoped_session(
+            tenant_id=tenant_id,
+            session_factory=session_factory,
+        ) as session:
+            await acquire_document_lock(
+                session,
+                tenant_id=tenant_id,
+                document_id=document_id,
+            )
+            doc_row = await session.scalar(
+                select(Document)
+                .where(
+                    Document.tenant_id == tenant_id,
+                    Document.id == document_id,
+                )
+                .with_for_update()
+            )
+            if doc_row is None or doc_row.status == "deleted":
+                return
+            updated_meta = dict(doc_row.metadata_json)
+            updated_meta["ingestion_stage"] = "failed"
+            updated_meta["failure_code"] = failure_code
+            doc_row.metadata_json = updated_meta
+            if doc_row.active_version_id is None:
+                doc_row.status = "failed"
+            session.add(
+                AuditLog(
+                    tenant_id=tenant_id,
+                    id=uuid4(),
+                    actor_id=doc_row.created_by,
+                    action="document.ingestion.failed",
+                    document_id=doc_row.id,
+                    details_json={
+                        "failure_code": failure_code,
+                        "preserved_active_version": doc_row.active_version_id is not None,
+                    },
+                )
+            )
+            await session.flush()
+    except Exception:
+        return
 
 
 def _verify_ref_matches_input(
@@ -139,6 +264,13 @@ async def parse_document_step(
                 ),
             )
 
+        await update_document_ingestion_stage(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            stage="parsing",
+            set_processing=True,
+            session_factory=deps.pipeline.session_factory,
+        )
         parsed = await deps.pipeline.parse(
             content=request.content,
             filename=request.filename,
@@ -153,11 +285,17 @@ async def parse_document_step(
         )
         deps.staging.stage_bytes(parsed_ref, encode_parsed_envelope(meta, parsed))
         return StepOutcome(skipped=False, artifact_ref=parsed_ref)
-    except _PERMANENT_STEP_CLEANUP_ERRORS:
+    except _PERMANENT_STEP_CLEANUP_ERRORS as exc:
         deps.staging.delete_run_artifacts(
             tenant_id=wf_input.tenant_id,
             document_id=wf_input.document_id,
             run_id=wf_input.run_id,
+        )
+        await mark_document_failed(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            failure_code=classify_failure_code(exc),
+            session_factory=deps.pipeline.session_factory,
         )
         raise
 
@@ -184,7 +322,34 @@ async def scrub_pii_and_chunk_step(
                 "Decrypted parsed envelope mismatched workflow coordinates."
             )
 
-        scrubbed = await deps.pipeline.scrub_and_chunk(meta, raw_parsed)
+        await update_document_ingestion_stage(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            stage="scrubbing",
+            session_factory=deps.pipeline.session_factory,
+        )
+        req_ref = StagedArtifactRef(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            run_id=wf_input.run_id,
+            raw_bytes_sha256=wf_input.raw_bytes_sha256,
+            kind="request",
+        )
+        raw_pdf_bytes: bytes | None = None
+        if raw_parsed.mime_type == "application/pdf":
+            try:
+                raw_req = decode_request_envelope(deps.staging.load_bytes(req_ref))
+            except FileNotFoundError:
+                raw_req = None
+            if raw_req is not None:
+                raw_pdf_bytes = raw_req.content
+                del raw_req
+
+        scrubbed = await deps.pipeline.scrub_and_chunk(
+            meta,
+            raw_parsed,
+            raw_pdf_bytes=raw_pdf_bytes,
+        )
         del raw_parsed
 
         scrubbed_ref = StagedArtifactRef(
@@ -197,33 +362,21 @@ async def scrub_pii_and_chunk_step(
         deps.staging.stage_bytes(scrubbed_ref, encode_scrubbed_envelope(meta, scrubbed))
 
         # Immediately unlink raw-PII request.bin and parsed.bin once scrubbed.bin is durable
-        req_ref = StagedArtifactRef(
-            tenant_id=wf_input.tenant_id,
-            document_id=wf_input.document_id,
-            run_id=wf_input.run_id,
-            raw_bytes_sha256=wf_input.raw_bytes_sha256,
-            kind="request",
-        )
-        if scrubbed.scrubbed_document.mime_type == "application/pdf":
-            try:
-                raw_req = decode_request_envelope(deps.staging.load_bytes(req_ref))
-            except FileNotFoundError:
-                raw_req = None
-            if raw_req is not None:
-                deps.pipeline.artifact_store.stage_pending_run_pdf(
-                    tenant_id=wf_input.tenant_id,
-                    document_id=wf_input.document_id,
-                    run_id=wf_input.run_id,
-                    raw_bytes_sha256=wf_input.raw_bytes_sha256,
-                    pdf_bytes=raw_req.content,
-                    redaction_bboxes=scrubbed.redaction_bboxes,
-                )
-                del raw_req
+        if raw_pdf_bytes is not None and scrubbed.scrubbed_document.mime_type == "application/pdf":
+            deps.pipeline.artifact_store.stage_pending_run_pdf(
+                tenant_id=wf_input.tenant_id,
+                document_id=wf_input.document_id,
+                run_id=wf_input.run_id,
+                raw_bytes_sha256=wf_input.raw_bytes_sha256,
+                pdf_bytes=raw_pdf_bytes,
+                redaction_bboxes=scrubbed.redaction_bboxes,
+            )
+            del raw_pdf_bytes
 
         deps.staging.delete_artifact(req_ref)
         deps.staging.delete_artifact(parsed_ref)
         return StepOutcome(skipped=False, artifact_ref=scrubbed_ref)
-    except _PERMANENT_STEP_CLEANUP_ERRORS:
+    except _PERMANENT_STEP_CLEANUP_ERRORS as exc:
         deps.staging.delete_run_artifacts(
             tenant_id=wf_input.tenant_id,
             document_id=wf_input.document_id,
@@ -233,6 +386,12 @@ async def scrub_pii_and_chunk_step(
             tenant_id=wf_input.tenant_id,
             document_id=wf_input.document_id,
             run_id=wf_input.run_id,
+        )
+        await mark_document_failed(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            failure_code=classify_failure_code(exc),
+            session_factory=deps.pipeline.session_factory,
         )
         raise
 
@@ -285,13 +444,19 @@ async def persist_and_swap_version_step(
                 "Decrypted scrubbed envelope mismatched workflow coordinates."
             )
 
+        await update_document_ingestion_stage(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            stage="indexing",
+            session_factory=deps.pipeline.session_factory,
+        )
         result = await deps.pipeline.persist_and_publish(
             meta,
             raw_bytes_sha256=wf_input.raw_bytes_sha256,
             scrubbed=scrubbed,
             run_id=wf_input.run_id,
         )
-    except _PERMANENT_STEP_CLEANUP_ERRORS:
+    except _PERMANENT_STEP_CLEANUP_ERRORS as exc:
         if cleanup_staging:
             deps.staging.delete_run_artifacts(
                 tenant_id=wf_input.tenant_id,
@@ -303,6 +468,12 @@ async def persist_and_swap_version_step(
                 document_id=wf_input.document_id,
                 run_id=wf_input.run_id,
             )
+        await mark_document_failed(
+            tenant_id=wf_input.tenant_id,
+            document_id=wf_input.document_id,
+            failure_code=classify_failure_code(exc),
+            session_factory=deps.pipeline.session_factory,
+        )
         raise
 
     if cleanup_staging:

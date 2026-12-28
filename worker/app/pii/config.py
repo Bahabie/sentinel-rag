@@ -35,7 +35,7 @@ class PiiVaultSettings(BaseSettings):
     environment: Literal["local", "test", "staging", "production"] = "local"
     pii_vault_encryption_key: SecretStr
     pii_vault_key_version: int = Field(default=1, ge=1, le=32767)
-    pii_policy_version: str = "2026-12-presidio-v1"
+    pii_policy_version: str = "2026-12-presidio-v2"
     hatchet_client_tls_strategy: str | None = None
 
     @model_validator(mode="after")

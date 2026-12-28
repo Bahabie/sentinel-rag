@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from uuid import UUID, uuid4
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from backend.app.db.models import Document, DocumentChunk, DocumentVersion
@@ -31,6 +32,7 @@ from worker.app.dedup.hashing import (
     compute_deterministic_version_id,
 )
 from worker.app.ingestion.lifecycle import (
+    DuplicateContentError,
     VersionPublishError,
     acquire_document_lock,
     assert_not_tombstoned,
@@ -40,6 +42,7 @@ from worker.app.parsers.base import DocumentParseError, DocumentParser
 from worker.app.parsers.docling_parser import DoclingParser
 from worker.app.parsers.types import NormalizedBBox, ParsedDocument, ParseOptions
 from worker.app.pii.config import get_pii_vault_settings
+from worker.app.pii.pdf_redaction import resolve_pdf_redaction_bboxes
 from worker.app.pii.scrubber import PendingVaultEntry, PiiScrubber, PresidioPiiScrubber
 from worker.app.pii.vault import persist_vault_entries
 
@@ -384,7 +387,7 @@ class TenantIngestionPipeline:
         self._context_enricher = context_enricher or NoOpContextEnricher()
         self._pii_scrubber = pii_scrubber or PresidioPiiScrubber(
             pii_settings,
-            score_threshold=settings.pii_score_threshold,
+            policy=settings.to_pii_policy(),
         )
         self._vector_indexer = vector_indexer
         self._artifact_store = artifact_store or EncryptedDocumentArtifactStore(
@@ -412,6 +415,11 @@ class TenantIngestionPipeline:
     def artifact_store(self) -> EncryptedDocumentArtifactStore:
         """Encrypted local document artifact store for PDF page rendering."""
         return self._artifact_store
+
+    @property
+    def session_factory(self) -> async_sessionmaker[AsyncSession] | None:
+        """Optional SQLAlchemy session factory override (used by unit/integration tests)."""
+        return self._session_factory
 
     async def precheck(
         self,
@@ -505,6 +513,8 @@ class TenantIngestionPipeline:
         self,
         meta: IngestionMetadata,
         parsed: ParsedDocument,
+        *,
+        raw_pdf_bytes: bytes | None = None,
     ) -> ScrubbedChunkSet:
         """Scrub PII before chunking and ContextEnricher so raw PII never leaves memory."""
         validate_ingestion_metadata(meta)
@@ -515,6 +525,19 @@ class TenantIngestionPipeline:
             title=meta.title,
             parsed=parsed,
         )
+        effective_redaction_bboxes = scrub_outcome.redaction_bboxes
+        if (
+            raw_pdf_bytes is not None
+            and scrub_outcome.document.mime_type == "application/pdf"
+            and scrub_outcome.element_redacted_spans
+        ):
+            effective_redaction_bboxes = await asyncio.to_thread(
+                resolve_pdf_redaction_bboxes,
+                pdf_bytes=raw_pdf_bytes,
+                elements=scrub_outcome.document.elements,
+                element_redacted_spans=scrub_outcome.element_redacted_spans,
+                fallback_bboxes=scrub_outcome.redaction_bboxes,
+            )
         canonical_doc_sha256 = compute_document_text_sha256(scrub_outcome.document)
         drafts = self._chunker.chunk(scrub_outcome.document)
         prefixes = await self._context_enricher.enrich_chunks(
@@ -531,7 +554,7 @@ class TenantIngestionPipeline:
             vault_entries=scrub_outcome.vault_entries,
             redaction_counts=scrub_outcome.redaction_counts,
             pii_policy_version=scrub_outcome.policy_version,
-            redaction_bboxes=scrub_outcome.redaction_bboxes,
+            redaction_bboxes=effective_redaction_bboxes,
         )
 
     async def _can_safely_delete_rollback_points(
@@ -828,6 +851,8 @@ class TenantIngestionPipeline:
                     )
                     if meta.connector_id is not None:
                         doc_metadata["connector_id"] = meta.connector_id
+                    doc_metadata["ingestion_stage"] = "ready"
+                    doc_metadata.pop("failure_code", None)
 
                     if doc_row is None:
                         doc_row = Document(
@@ -908,7 +933,15 @@ class TenantIngestionPipeline:
                         parse_metadata_json=parse_meta,
                     )
                     write_session.add(version_row)
-                    await write_session.flush()
+                    try:
+                        await write_session.flush()
+                    except IntegrityError as exc:
+                        if "uq_documents_tenant_sha256_live" in str(exc.orig or exc):
+                            raise DuplicateContentError(
+                                "A document with identical canonical content already exists "
+                                "in this tenant."
+                            ) from None
+                        raise
 
                     parent_rows = [
                         DocumentChunk(
@@ -1002,6 +1035,12 @@ class TenantIngestionPipeline:
                         pii_redaction_count=total_redactions,
                         pii_redactions_by_type=dict(scrubbed.redaction_counts),
                     )
+        except IntegrityError as exc:
+            if "uq_documents_tenant_sha256_live" in str(exc.orig or exc):
+                raise DuplicateContentError(
+                    "A document with identical canonical content already exists in this tenant."
+                ) from None
+            raise
         except BaseException:
             if self._vector_indexer is not None and staged_by_version:
                 for rollback_vid, (rollback_token, rollback_pids) in staged_by_version.items():
@@ -1125,11 +1164,9 @@ class TenantIngestionPipeline:
             filename=request.filename,
             mime_type=request.mime_type,
         )
-        scrubbed = await self.scrub_and_chunk(meta, raw_parsed)
+        raw_pdf = request.content if raw_parsed.mime_type == "application/pdf" else None
+        scrubbed = await self.scrub_and_chunk(meta, raw_parsed, raw_pdf_bytes=raw_pdf)
         del raw_parsed
-        raw_pdf = (
-            request.content if scrubbed.scrubbed_document.mime_type == "application/pdf" else None
-        )
         return await self.persist_and_publish(
             meta,
             raw_bytes_sha256=raw_bytes_sha256,

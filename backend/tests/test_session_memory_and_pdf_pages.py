@@ -137,19 +137,30 @@ def test_query_pii_redactor_and_session_memory_tls_parity() -> None:
     raw = (
         "Check [PERSON_0123456789abcdef] email jane.doe@falcon.example, "
         "TCKN 10000000146, SSN 453-29-8174, phone +1-415-555-0194, "
-        "mobile +905551234567, IBAN DE89370400440532013000, "
+        "dotted 415.555.0194, mobile +905551234567, "
+        "IPs 192.168.100.200 10.0.0.5 2001:db8::1, "
+        "versions v1.2.3.4 Release 10.123.456 0.8.7.1, "
+        "IBAN DE89370400440532013000, "
         "spaced TR33 0006 1005 1978 6457 8413 26 in TRY, "
         "lowercase de89 3704 0044 0532 0130 00, Bearer secretTokenValue1234567890"
     )
     scrubbed = redact_query_pii(raw)
     assert "[PERSON_0123456789abcdef]" in scrubbed
     assert " in TRY" in scrubbed
+    assert "v1.2.3.4" in scrubbed
+    assert "Release 10.123.456" in scrubbed
+    assert "0.8.7.1" in scrubbed
+    assert scrubbed.count("[REDACTED_IP]") == 3
     for leaked in (
         "jane.doe@falcon.example",
         "10000000146",
         "453-29-8174",
         "415-555-0194",
+        "415.555.0194",
         "905551234567",
+        "192.168.100.200",
+        "10.0.0.5",
+        "2001:db8::1",
         "DE89370400440532013000",
         "TR33 0006",
         "6457 8413",
@@ -599,6 +610,12 @@ async def test_authorized_pdf_page_rendering_visual_pii_mask_hatchet_and_demo_ro
                 ]
                 assert all(px == (0, 0, 0) for px in cropped_redacted)
                 assert any(px != (0, 0, 0) for px in cropped_unredacted)
+
+                # Sub-span tightening leaves non-PII prefix ("Signed by") unmasked on the same line
+                assert any(
+                    redacted_img.getpixel((px_x, cy)) != (0, 0, 0)
+                    for px_x in range(int(0.118 * rw), int(0.18 * rw))
+                )
 
                 async with tenant_scoped_session(tenant_a) as audit_sess:
                     unredacted_audits = list(

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import math
 import unicodedata
+from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from backend.app.authz.identifiers import AuthzIdentifierError, validate_actor_id, validate_group_id
 from backend.app.security.context import NIL_UUID
 
 MAX_QUERY_LENGTH = 4096
@@ -154,3 +157,111 @@ class AnswerResponse(BaseModel):
     spotlighting_applied: bool
     synthesizer_model: str
     session_id: UUID | None = None
+
+
+class DocumentUploadResponse(BaseModel):
+    """Sanitized 202 Accepted response for async document ingestion upload."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: UUID
+    tenant_id: UUID
+    title: str
+    mime_type: str
+    status: str
+    ingestion_stage: str
+    hatchet_run_id: str | None = None
+    created_at: datetime
+
+
+class DocumentDetailResponse(BaseModel):
+    """Detailed authorized document status, version metadata, and caller permissions."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: UUID
+    tenant_id: UUID
+    title: str
+    source_uri: str
+    mime_type: str
+    status: str
+    ingestion_stage: str | None = None
+    failure_code: str | None = None
+    active_version_num: int | None = None
+    page_count: int | None = None
+    pii_redaction_count: int | None = None
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+    can_share: bool
+    can_delete: bool
+
+
+class DocumentDeleteResponse(BaseModel):
+    """Outcome of tombstoning a document and purging vault, artifacts, vectors, and ACLs."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    document_id: UUID
+    tenant_id: UUID
+    tombstone_id: UUID
+    status: Literal["deleted"] = "deleted"
+    deleted_version: int | None = None
+    already_tombstoned: bool
+    vault_entries_erased: int = Field(ge=0)
+    external_cleanup_complete: bool
+    purge_after: datetime
+
+
+class DocumentShareEntry(BaseModel):
+    """Direct same-tenant user or group relation entry on a document."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    principal_type: Literal["user", "group"]
+    principal_id: str
+    relation: Literal["owner", "editor", "viewer"]
+
+
+class DocumentShareListResponse(BaseModel):
+    """Active direct shares on an authorized document."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    document_id: UUID
+    tenant_id: UUID
+    shares: list[DocumentShareEntry]
+
+
+class DocumentShareGrantRequest(BaseModel):
+    """Validated intra-tenant share grant request forbidding Zanzibar wildcards."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    principal_type: Literal["user", "group"]
+    principal_id: str = Field(..., min_length=1, max_length=128)
+    relation: Literal["viewer", "editor", "owner"] = "viewer"
+
+    @model_validator(mode="after")
+    def validate_principal_identifier(self) -> DocumentShareGrantRequest:
+        try:
+            if self.principal_type == "user":
+                validate_actor_id(self.principal_id, field_name="principal_id")
+            else:
+                validate_group_id(self.principal_id, field_name="principal_id")
+        except AuthzIdentifierError as exc:
+            raise ValueError(str(exc)) from exc
+        return self
+
+
+class DocumentShareMutationResponse(BaseModel):
+    """Outcome of granting or revoking an OpenFGA document share tuple."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    document_id: UUID
+    tenant_id: UUID
+    principal_type: Literal["user", "group"]
+    principal_id: str
+    relation: Literal["viewer", "editor", "owner"]
+    action: Literal["granted", "revoked"]

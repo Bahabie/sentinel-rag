@@ -14,6 +14,10 @@ export interface SelectedDocumentTarget {
   readonly title: string;
   readonly versionNum: number | null;
   readonly pageCount: number | null;
+  readonly mimeType?: string;
+  readonly status?: string;
+  readonly ingestionStage?: string | null;
+  readonly failureCode?: string | null;
 }
 
 export interface NumberedCitation {
@@ -90,6 +94,9 @@ export function PdfGroundingViewer({
     : false;
   const effectiveUnredacted = canViewUnredacted && unredacted;
   const documentId = selectedDocument?.id ?? null;
+  const docStatus = selectedDocument?.status ?? "ready";
+  const docMimeType = selectedDocument?.mimeType ?? "application/pdf";
+  const isPdfReady = docStatus === "ready" && docMimeType === "application/pdf";
 
   // Close Grounding popover whenever persona changes.
   useEffect(() => {
@@ -130,7 +137,7 @@ export function PdfGroundingViewer({
   }, [groundingPopoverOpen]);
 
   useEffect(() => {
-    if (!token || !documentId) {
+    if (!token || !documentId || !isPdfReady) {
       setBlobUrl(null);
       setRenderError(null);
       setIsLoadingPage(false);
@@ -182,6 +189,7 @@ export function PdfGroundingViewer({
   }, [
     token,
     documentId,
+    isPdfReady,
     currentPage,
     dpi,
     effectiveUnredacted,
@@ -476,6 +484,23 @@ export function PdfGroundingViewer({
             <p className="mt-1.5 text-xs leading-relaxed text-[var(--text-muted)]">
               Click any inline [1] citation badge or choose a document from the
               Docs popover in the top bar to render its authenticated PDF page.
+            </p>
+          </div>
+        ) : !isPdfReady ? (
+          <div className="glass-popover my-auto max-w-md rounded-2xl p-5 text-center">
+            <p className="text-sm font-semibold text-[var(--text-primary)]">
+              {docStatus === "pending" || docStatus === "processing"
+                ? `Ingestion In Progress (${selectedDocument.ingestionStage ?? docStatus})`
+                : docStatus === "failed"
+                  ? "Ingestion Failed"
+                  : "Visual PDF Preview Unavailable"}
+            </p>
+            <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+              {docStatus === "pending" || docStatus === "processing"
+                ? "Hatchet is running Docling parsing, local Presidio PII scrubbing, chunking, and Qdrant indexing. This view updates automatically when ready."
+                : docStatus === "failed"
+                  ? `Processing stopped cleanly (${selectedDocument.failureCode ?? "ingestion_failed"}). Delete this entry to retry uploading.`
+                  : "Visual page rasterization applies only to application/pdf documents. Markdown and plain-text documents remain searchable in Grounded Q&A."}
             </p>
           </div>
         ) : renderError ? (

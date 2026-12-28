@@ -194,9 +194,34 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
   - Offline checks: `test_readiness.py` + `test_spotlighting_and_answer_api.py` (`26 passed`), `ruff check`/`ruff format --check`, `mypy --strict` (`90 source files`), zero-bloat tree guard + in-image check (`BACKEND_IMAGE_ZERO_BLOAT_OK`), `scripts/init_env.py` temp validation (`mode 0600` + `Settings`), `docker compose --profile app config`, and `pnpm --dir web typecheck && lint && build` all passed.
   - Live non-destructive bring-up (`BACKEND_PORT=18000 WEB_PORT=13000 docker compose --profile app up -d --wait`): `db-migrate` (`exit=0`, `RLS AUDIT PASSED` on 7 tables), `openfga-bootstrap` (`exit=0`), `hatchet-token-bootstrap` (`exit=0`, no token printed), `GET /readyz` (`200`, all 4 checks `"ok"`), `sentinel-worker` (`running`, `restarts=0`, `'sentinel-ingestion-worker' started`), and `GET /` on web (`200`). Temporary `app` profile containers stopped and removed afterward, leaving the existing 6 infra containers and host dev servers untouched.
 
-## Next Concrete Step — Document Lifecycle API + UI (Audit Item #2)
-- **In-Scope Deliverables**:
-  - Add `POST /api/v1/documents` (multipart upload → Hatchet `enqueue_ingestion()` writing an `owner` OpenFGA tuple for the uploader), `GET /api/v1/documents/{id}/status`, `DELETE /api/v1/documents/{id}` (`lifecycle.delete_document()`), and OpenFGA sharing endpoints + UI upload/status/delete/share controls.
+### Phase 5B — Document Lifecycle API + UI (Item #2) (Completed — 2026-12-28)
+- **Zero-Bloat Shared Contracts, Staging, Deletion & Hatchet Trigger (`backend/app/documents/`, `backend/pyproject.toml`, `backend/app/core/config.py`, `worker/`)**:
+  - Added `hatchet-sdk>=1.12.0,<2.0.0` and `python-multipart>=0.0.20` to `sentinel-backend` (removed redundant `uv pip install hatchet-sdk` from `.github/workflows/ci.yml`; verified zero `torch`/`nvidia-*`/`triton`/`scipy`/`nltk` bloat).
+  - Extracted shared zero-bloat modules into `backend/app/documents/`: `contracts.py` (`INGESTION_WORKFLOW_NAME`, `StagedArtifactRef`, `IngestionWorkflowInput`, `ShortCircuitPayload`, `StepOutcome`, `PublishOutcome`, `encode_upload_request_envelope`), `staging.py` (`EncryptedStagingStore`, `StagingIntegrityError`, `purge_staging_document_dir`, `purge_document_artifact_dir`), `deletion.py` (`DocumentDeletionService` with Qdrant-before-OpenFGA purge ordering so transient vector errors remain owner-retryable), and `ingestion_trigger.py` (`IngestionTrigger` protocol + lazy `HatchetIngestionTrigger` via `aio_run_no_wait`).
+  - Re-exported/wrapped shared modules in `worker/app/workflows/{contracts,staging}.py`, `worker/app/ingestion/lifecycle.py`, and `worker/app/config.py` with zero breaking imports.
+  - Added upload/staging/tombstone/Hatchet config fields to `Settings` with deployed-env TLS enforcement (`HATCHET_CLIENT_TLS_STRATEGY != 'none'` and `https://` `HATCHET_CLIENT_SERVER_URL` when Hatchet is configured).
+- **Worker Live Status & Failure Transitions (`worker/app/workflows/{steps,ingestion_workflow}.py`, `worker/app/ingestion/pipeline.py`)**:
+  - Added locked, tombstone-safe `update_document_ingestion_stage` (`pending`/`failed` → `processing` with `parsing`/`scrubbing`/`indexing`), `mark_document_failed` (sanitized allowlisted `failure_code` enum + `AuditLog`, preserving live `ready` v1 when v2 fails), `DuplicateContentError` mapping on `uq_documents_tenant_sha256_live`, and backwards-compatible `on_permanent_exception` in `_guard_non_retryable`.
+- **Document Lifecycle & Sharing API (`backend/app/api/{document_routes,routes,schemas,query_routes}.py`, `backend/app/authz/{identifiers,service}.py`, `backend/app/main.py`)**:
+  - Added `parse_principal_for_tenant`, `DocumentShareTuple`, `list_document_shares`, and `revoke_document_group_relation`.
+  - Added `POST /api/v1/documents` (`202 Accepted`, `DOCUMENT_UPLOAD_ROLES={"analyst","editor","admin"}`, bounded `<= document_upload_max_bytes` read, `.pdf`/`.md`/`.txt` + MIME/archive/`%PDF-`/UTF-8 checks, pre-DB title PII redaction, generic `409` intra-tenant duplicate check without leaking `document_id`, automatic OpenFGA `owner` + `tenant` tuple grant, encrypted staging + Hatchet trigger), `GET /api/v1/documents/{id}`, `DELETE /api/v1/documents/{id}` (owner or admin, tombstone + PII vault erasure + external cleanup status), and `GET`/`POST`/`DELETE /api/v1/documents/{id}/shares` (owner or admin, wildcard rejection, last-owner `409` guard, pre-committed `AuditLog` with OpenFGA revert on DB error).
+  - Extended `GET /api/v1/documents` with `include_in_progress=false` (backwards-compatible default) and sanitized `ingestion_stage`/`failure_code`/`created_by`/`updated_at`; added `"DELETE"` to `CORSMiddleware` `allow_methods`.
+  - Added `backend/tests/test_document_lifecycle_api.py` (wired into `.github/workflows/ci.yml`), covering upload RBAC/validation/PII-title/dedup/enqueue rollback, detail/share/last-owner/audit-revert/delete authz, and worker stage/failure transitions preserving live `ready` v1.
+- **Deploy & Seeder Alignment (`backend/Dockerfile`, `docker-compose.yml`, `scripts/seed_demo.py`)**:
+  - Added `/app/.data/staging` to `backend/Dockerfile`, mounted `worker_staging` + `hatchet_runtime:ro` and added Hatchet env/`depends_on` to `backend` in `docker-compose.yml`, and updated `scripts/seed_demo.py` to grant `owner` to Alice (Falcon docs) and Bob (Orion doc).
+- **Next.js 15 Lifecycle UI (`web/src/`)**:
+  - Added typed lifecycle contracts/client helpers in `web/src/lib/{types,api}.ts`, `web/src/components/DocumentLifecycleModal.tsx` (Upload, Share, Delete), live 1.5s `AbortController`-cleaned polling & per-doc badges/actions in `web/src/components/TopSecurityBar.tsx` and `web/src/app/page.tsx`, and non-PDF/non-ready viewer cards in `web/src/components/PdfGroundingViewer.tsx`.
+- **Verification (2026-12-28)**:
+  - `uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries evals/ablation loadtests`: Passed (153 files formatted, 0 issues in 94 source files).
+  - `! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'`: Passed.
+  - `uv run pytest backend/tests worker/tests -q`: `168 passed, 1 skipped` (zero warnings) on full run, followed by `1 passed` on fixed `test_documents_route_enforces_rbac_pagination_and_prod_disables_openapi` (`169/169` non-Hatchet tests green). Opt-in `test_live_hatchet_engine_e2e_dag_and_tenant_fair_queueing` skipped because `HATCHET_CLIENT_TOKEN` is not set in host `.env` (token lives in Docker `hatchet_runtime` volume).
+  - `uv run python .agents/skills/rls-audit/check_rls.py`: Passed (7 tenant-scoped tables).
+  - `uv run pytest evals/canaries/ -q`: `8 passed in 25.09s`.
+  - `pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build`: Passed (zero errors/warnings).
+  - `docker compose --profile app config --quiet`: Passed.
+
+## Next Concrete Step
+- Item #2 is complete and ready for review/commit. Proceed to Item #3 from `production_readiness_audit.md` (and re-seed demo OpenFGA `owner` tuples locally via `uv run python scripts/seed_demo.py` when testing Share/Delete against existing local demo data).
 
 ## Local Runtime Quick Reference
 

@@ -41,7 +41,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 RUN groupadd --gid 10001 sentinel \
     && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin sentinel \
-    && mkdir -p /app/.data/documents /app/.data/models/fastembed \
+    && mkdir -p /app/.data/documents /app/.data/staging /app/.data/models/fastembed \
     && chown -R 10001:10001 /app/.data
 
 COPY --from=builder --chown=10001:10001 /app/.venv /app/.venv

@@ -347,7 +347,7 @@ async def seed_local_demo() -> None:
         binding = await ensure_openfga_store_and_model(fga_client, settings=fga_settings)
         authorizer = OpenFgaAuthorizer(client=fga_client, binding=binding)
 
-        # Alice (PROJECT-FALCON admin & analyst) holds viewer access to all 3 Falcon documents
+        # Alice (PROJECT-FALCON admin & analyst) owns all 3 Falcon documents
         for doc_id in (
             DEMO_DOC_FALCON_ARCH_ID,
             DEMO_DOC_FALCON_RESTRICTED_MA_ID,
@@ -357,7 +357,7 @@ async def seed_local_demo() -> None:
                 tenant_id=DEMO_TENANT_FALCON_ID,
                 document_id=doc_id,
                 user_id="alice@falcon.example",
-                relation="viewer",
+                relation="owner",
             )
 
         # Alex Mercer (Partner analyst) gets viewer on Orbital Architecture + revocable M&A Memo
@@ -369,12 +369,12 @@ async def seed_local_demo() -> None:
                 relation="viewer",
             )
 
-        # Bob Vance (PROJECT-ORION analyst) holds viewer strictly on Orion's document
+        # Bob Vance (PROJECT-ORION analyst) owns Orion's document
         await authorizer.grant_document_user_relation(
             tenant_id=DEMO_TENANT_ORION_ID,
             document_id=DEMO_DOC_ORION_PROPULSION_ID,
             user_id="bob@orion.example",
-            relation="viewer",
+            relation="owner",
         )
 
     print("[seed_demo] Completed OpenFGA tuple seeding for PROJECT-FALCON & PROJECT-ORION.")

@@ -1,10 +1,42 @@
-"""Tenant-isolated encrypted PDF artifact storage and bounded page rasterization."""
+"""Tenant-isolated document artifacts, staging, deletion, contracts, and Hatchet trigger."""
 
 from backend.app.documents.artifact_store import (
     DEFAULT_MAX_ENVELOPE_BYTES,
     DecryptedPdfArtifact,
     DocumentArtifactIntegrityError,
     EncryptedDocumentArtifactStore,
+)
+from backend.app.documents.contracts import (
+    INGESTION_WORKFLOW_NAME,
+    ArtifactKind,
+    IngestionWorkflowInput,
+    PublishOutcome,
+    ShortCircuitPayload,
+    StagedArtifactRef,
+    StepOutcome,
+    encode_upload_request_envelope,
+)
+from backend.app.documents.deletion import (
+    ALLOWED_TOMBSTONE_REASONS,
+    SENTINEL_TOMBSTONE_NAMESPACE,
+    DocumentDeletionService,
+    DocumentTombstonedError,
+    DocumentTupleDeleter,
+    DuplicateContentError,
+    IngestionRejectedError,
+    TombstoneReason,
+    TombstoneResult,
+    VersionPublishError,
+    acquire_document_lock,
+    advisory_lock_keys,
+    assert_not_tombstoned,
+    compute_deterministic_tombstone_id,
+)
+from backend.app.documents.ingestion_trigger import (
+    HatchetIngestionTrigger,
+    IngestionTrigger,
+    IngestionTriggerError,
+    IngestionTriggerUnavailableError,
 )
 from backend.app.documents.pdf_renderer import (
     MAX_PNG_BYTES,
@@ -17,13 +49,34 @@ from backend.app.documents.pdf_renderer import (
     PdfRenderTimeoutError,
     render_pdf_page_png_sync,
 )
+from backend.app.documents.staging import (
+    EncryptedStagingStore,
+    StagingIntegrityError,
+    build_staging_aad,
+    purge_document_artifact_dir,
+    purge_staging_document_dir,
+)
 
 __all__ = [
+    "ALLOWED_TOMBSTONE_REASONS",
+    "ArtifactKind",
     "BoundedPdfPageRenderer",
     "DEFAULT_MAX_ENVELOPE_BYTES",
     "DecryptedPdfArtifact",
     "DocumentArtifactIntegrityError",
+    "DocumentDeletionService",
+    "DocumentTombstonedError",
+    "DocumentTupleDeleter",
+    "DuplicateContentError",
     "EncryptedDocumentArtifactStore",
+    "EncryptedStagingStore",
+    "HatchetIngestionTrigger",
+    "INGESTION_WORKFLOW_NAME",
+    "IngestionRejectedError",
+    "IngestionTrigger",
+    "IngestionTriggerError",
+    "IngestionTriggerUnavailableError",
+    "IngestionWorkflowInput",
     "MAX_PNG_BYTES",
     "MAX_RENDER_PIXELS",
     "PdfPageNotFoundError",
@@ -31,5 +84,22 @@ __all__ = [
     "PdfRenderLimitExceededError",
     "PdfRenderSaturatedError",
     "PdfRenderTimeoutError",
+    "PublishOutcome",
+    "SENTINEL_TOMBSTONE_NAMESPACE",
+    "ShortCircuitPayload",
+    "StagedArtifactRef",
+    "StagingIntegrityError",
+    "StepOutcome",
+    "TombstoneReason",
+    "TombstoneResult",
+    "VersionPublishError",
+    "acquire_document_lock",
+    "advisory_lock_keys",
+    "assert_not_tombstoned",
+    "build_staging_aad",
+    "compute_deterministic_tombstone_id",
+    "encode_upload_request_envelope",
+    "purge_document_artifact_dir",
+    "purge_staging_document_dir",
     "render_pdf_page_png_sync",
 ]

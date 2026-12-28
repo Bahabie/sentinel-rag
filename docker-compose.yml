@@ -287,9 +287,13 @@ services:
         condition: service_completed_successfully
       openfga-bootstrap:
         condition: service_completed_successfully
+      hatchet-token-bootstrap:
+        condition: service_completed_successfully
       qdrant:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      hatchet-lite:
         condition: service_healthy
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-local}
@@ -341,6 +345,13 @@ services:
       PII_VAULT_ENCRYPTION_KEY: ${PII_VAULT_ENCRYPTION_KEY:?PII_VAULT_ENCRYPTION_KEY is required}
       PII_VAULT_KEY_VERSION: ${PII_VAULT_KEY_VERSION:-1}
       DOCUMENT_ARTIFACT_DIR: /app/.data/documents
+      WORKER_STAGING_DIR: /app/.data/staging
+      TOMBSTONE_PURGE_AFTER_DAYS: ${WORKER_TOMBSTONE_PURGE_AFTER_DAYS:-30}
+      HATCHET_CLIENT_HOST_PORT: "hatchet-lite:7077"
+      HATCHET_CLIENT_SERVER_URL: "http://hatchet-lite:8888"
+      HATCHET_CLIENT_TLS_STRATEGY: ${HATCHET_CLIENT_TLS_STRATEGY:-none}
+      HATCHET_CLIENT_TOKEN: ${HATCHET_CLIENT_TOKEN:-}
+      HATCHET_TOKEN_FILE: /run/hatchet/worker.token
       PDF_RENDER_DEFAULT_DPI: ${PDF_RENDER_DEFAULT_DPI:-144}
       PDF_RENDER_MAX_DPI: ${PDF_RENDER_MAX_DPI:-216}
       PDF_RENDER_MAX_CONCURRENCY: ${PDF_RENDER_MAX_CONCURRENCY:-4}
@@ -350,7 +361,9 @@ services:
       - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
     volumes:
       - document_artifacts:/app/.data/documents
+      - worker_staging:/app/.data/staging
       - model_cache:/app/.data/models
+      - hatchet_runtime:/run/hatchet:ro
     healthcheck:
       test:
         - "CMD"

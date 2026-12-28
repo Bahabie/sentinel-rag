@@ -207,8 +207,261 @@ services:
       retries: 30
       start_period: 20s
 
+  db-migrate:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        PREWARM_MODELS: "${PREWARM_MODELS:-false}"
+    image: sentinel-rag-backend:local
+    container_name: sentinel-db-migrate
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-local}
+      MIGRATION_DATABASE_URL: "postgresql+asyncpg://${MIGRATION_DB_USER:-migration_owner}:${MIGRATION_DB_PASSWORD:?MIGRATION_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sentinel}"
+      DATABASE_URL: "postgresql+asyncpg://${APP_DB_USER:-app_user}:${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}@pgbouncer:6432/${POSTGRES_DB:-sentinel}"
+      EXPECTED_APP_DB_USER: ${EXPECTED_APP_DB_USER:-app_user}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      QDRANT_URL: "http://qdrant:6333"
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      OPENFGA_API_URL: "http://openfga:8080"
+      OPENFGA_API_TOKEN: ${OPENFGA_API_TOKEN:-}
+      OPENFGA_STORE_ID: ${OPENFGA_STORE_ID:-}
+      OPENFGA_MODEL_ID: ${OPENFGA_MODEL_ID:-}
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0"
+    command:
+      - "sh"
+      - "-c"
+      - "alembic -c backend/alembic.ini upgrade head && python .agents/skills/rls-audit/check_rls.py"
+
+  openfga-bootstrap:
+    profiles: ["app"]
+    image: sentinel-rag-backend:local
+    container_name: sentinel-openfga-bootstrap
+    restart: "no"
+    depends_on:
+      openfga:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-local}
+      OPENFGA_API_URL: "http://openfga:8080"
+      OPENFGA_API_TOKEN: ${OPENFGA_API_TOKEN:?OPENFGA_API_TOKEN is required}
+      OPENFGA_STORE_NAME: ${OPENFGA_STORE_NAME:-sentinel-rag}
+      OPENFGA_STORE_ID: ${OPENFGA_STORE_ID:-}
+      OPENFGA_MODEL_ID: ${OPENFGA_MODEL_ID:-}
+      OPENFGA_TIMEOUT_SECONDS: ${OPENFGA_TIMEOUT_SECONDS:-3.0}
+    command: ["python", "-m", "backend.app.authz.bootstrap"]
+
+  hatchet-token-bootstrap:
+    profiles: ["app"]
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:v0.116.5@sha256:de8a5caabc4657f64022ca284301a0cceb9167e6fc71e7aaaa1331a562e68a78
+    container_name: sentinel-hatchet-token-bootstrap
+    restart: "no"
+    depends_on:
+      hatchet-lite:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgresql://${HATCHET_DB_USER:-hatchet_user}:${HATCHET_DB_PASSWORD:?HATCHET_DB_PASSWORD is required}@postgres:5432/hatchet?sslmode=disable"
+      PGPASSWORD: ${HATCHET_DB_PASSWORD:?HATCHET_DB_PASSWORD is required}
+      HATCHET_DB_USER: ${HATCHET_DB_USER:-hatchet_user}
+      HATCHET_CLIENT_TOKEN: ${HATCHET_CLIENT_TOKEN:-}
+    volumes:
+      - hatchet_config:/config:ro
+      - hatchet_runtime:/run/hatchet
+      - ./deploy/hatchet/bootstrap-worker-token.sh:/bootstrap/bootstrap-worker-token.sh:ro
+    entrypoint: ["/bin/sh", "/bootstrap/bootstrap-worker-token.sh"]
+
+  backend:
+    profiles: ["app"]
+    image: sentinel-rag-backend:local
+    container_name: sentinel-backend
+    restart: unless-stopped
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+      openfga-bootstrap:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-local}
+      DATABASE_URL: "postgresql+asyncpg://${APP_DB_USER:-app_user}:${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}@pgbouncer:6432/${POSTGRES_DB:-sentinel}"
+      MIGRATION_DATABASE_URL: "postgresql+asyncpg://${MIGRATION_DB_USER:-migration_owner}:${MIGRATION_DB_PASSWORD:?MIGRATION_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sentinel}"
+      EXPECTED_APP_DB_USER: ${EXPECTED_APP_DB_USER:-app_user}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      JWT_ISSUER: ${JWT_ISSUER:-sentinel-rag}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-sentinel-api}
+      QDRANT_URL: "http://qdrant:6333"
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY is required}
+      QDRANT_COLLECTION_NAME: ${QDRANT_COLLECTION_NAME:-sentinel_chunks_bge_small_en_v1_5_v1}
+      QDRANT_TIMEOUT_SECONDS: ${QDRANT_TIMEOUT_SECONDS:-5.0}
+      EMBEDDING_DENSE_MODEL: ${EMBEDDING_DENSE_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBEDDING_SPARSE_MODEL: ${EMBEDDING_SPARSE_MODEL:-Qdrant/bm25}
+      EMBEDDING_CACHE_DIR: /app/.data/models/fastembed
+      EMBEDDING_LOCAL_FILES_ONLY: ${EMBEDDING_LOCAL_FILES_ONLY:-false}
+      RERANKER_MODEL: ${RERANKER_MODEL:-Xenova/ms-marco-MiniLM-L-6-v2}
+      RERANKER_MIN_SCORE: ${RERANKER_MIN_SCORE:-0.05}
+      OPENFGA_API_URL: "http://openfga:8080"
+      OPENFGA_API_TOKEN: ${OPENFGA_API_TOKEN:?OPENFGA_API_TOKEN is required}
+      OPENFGA_STORE_NAME: ${OPENFGA_STORE_NAME:-sentinel-rag}
+      OPENFGA_STORE_ID: ${OPENFGA_STORE_ID:-}
+      OPENFGA_MODEL_ID: ${OPENFGA_MODEL_ID:-}
+      OPENFGA_TIMEOUT_SECONDS: ${OPENFGA_TIMEOUT_SECONDS:-3.0}
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0"
+      REDIS_CACHE_INDEX_NAME: ${REDIS_CACHE_INDEX_NAME:-sentinel_semantic_cache_v1}
+      REDIS_CACHE_KEY_PREFIX: ${REDIS_CACHE_KEY_PREFIX:-sentinel:semcache:v1:}
+      REDIS_CACHE_TTL_SECONDS: ${REDIS_CACHE_TTL_SECONDS:-900}
+      REDIS_CACHE_DISTANCE_THRESHOLD: ${REDIS_CACHE_DISTANCE_THRESHOLD:-0.08}
+      REDIS_CACHE_TIMEOUT_SECONDS: ${REDIS_CACHE_TIMEOUT_SECONDS:-0.75}
+      REDIS_CACHE_MAX_ACL_DOCS: ${REDIS_CACHE_MAX_ACL_DOCS:-500}
+      CACHE_PROMPT_VERSION: ${CACHE_PROMPT_VERSION:-phase3b-grounded-retrieval-v1}
+      REDIS_SESSION_KEY_PREFIX: ${REDIS_SESSION_KEY_PREFIX:-sentinel:sessmem:v1:}
+      REDIS_SESSION_TTL_SECONDS: ${REDIS_SESSION_TTL_SECONDS:-1800}
+      REDIS_SESSION_MAX_TURNS: ${REDIS_SESSION_MAX_TURNS:-6}
+      ONNX_INTRA_OP_THREADS: ${ONNX_INTRA_OP_THREADS:-2}
+      QUERY_MAX_CONCURRENCY: ${QUERY_MAX_CONCURRENCY:-8}
+      QUERY_TENANT_MAX_CONCURRENCY: ${QUERY_TENANT_MAX_CONCURRENCY:-2}
+      QUERY_ACQUIRE_TIMEOUT_SECONDS: ${QUERY_ACQUIRE_TIMEOUT_SECONDS:-2.0}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+      SYNTHESIZER_BACKEND: ${SYNTHESIZER_BACKEND:-extractive}
+      LLM_API_BASE_URL: ${LLM_API_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-15.0}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-512}
+      PII_VAULT_ENCRYPTION_KEY: ${PII_VAULT_ENCRYPTION_KEY:?PII_VAULT_ENCRYPTION_KEY is required}
+      PII_VAULT_KEY_VERSION: ${PII_VAULT_KEY_VERSION:-1}
+      DOCUMENT_ARTIFACT_DIR: /app/.data/documents
+      PDF_RENDER_DEFAULT_DPI: ${PDF_RENDER_DEFAULT_DPI:-144}
+      PDF_RENDER_MAX_DPI: ${PDF_RENDER_MAX_DPI:-216}
+      PDF_RENDER_MAX_CONCURRENCY: ${PDF_RENDER_MAX_CONCURRENCY:-4}
+      PDF_RENDER_TENANT_MAX_CONCURRENCY: ${PDF_RENDER_TENANT_MAX_CONCURRENCY:-2}
+      ENABLE_LOCAL_DEMO_ROUTES: ${ENABLE_LOCAL_DEMO_ROUTES:-false}
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    volumes:
+      - document_artifacts:/app/.data/documents
+      - model_cache:/app/.data/models
+    healthcheck:
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3).read()"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  worker:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+      args:
+        PREWARM_MODELS: "${PREWARM_MODELS:-false}"
+    image: sentinel-rag-worker:local
+    container_name: sentinel-worker
+    restart: unless-stopped
+    depends_on:
+      db-migrate:
+        condition: service_completed_successfully
+      openfga-bootstrap:
+        condition: service_completed_successfully
+      hatchet-token-bootstrap:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      hatchet-lite:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-local}
+      DATABASE_URL: "postgresql+asyncpg://${APP_DB_USER:-app_user}:${APP_DB_PASSWORD:?APP_DB_PASSWORD is required}@pgbouncer:6432/${POSTGRES_DB:-sentinel}"
+      MIGRATION_DATABASE_URL: "postgresql+asyncpg://${MIGRATION_DB_USER:-migration_owner}:${MIGRATION_DB_PASSWORD:?MIGRATION_DB_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sentinel}"
+      EXPECTED_APP_DB_USER: ${EXPECTED_APP_DB_USER:-app_user}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      QDRANT_URL: "http://qdrant:6333"
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY is required}
+      QDRANT_COLLECTION_NAME: ${QDRANT_COLLECTION_NAME:-sentinel_chunks_bge_small_en_v1_5_v1}
+      QDRANT_TIMEOUT_SECONDS: ${QDRANT_TIMEOUT_SECONDS:-5.0}
+      EMBEDDING_DENSE_MODEL: ${EMBEDDING_DENSE_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBEDDING_SPARSE_MODEL: ${EMBEDDING_SPARSE_MODEL:-Qdrant/bm25}
+      EMBEDDING_CACHE_DIR: /app/.data/models/fastembed
+      EMBEDDING_LOCAL_FILES_ONLY: ${EMBEDDING_LOCAL_FILES_ONLY:-false}
+      OPENFGA_API_URL: "http://openfga:8080"
+      OPENFGA_API_TOKEN: ${OPENFGA_API_TOKEN:?OPENFGA_API_TOKEN is required}
+      OPENFGA_STORE_NAME: ${OPENFGA_STORE_NAME:-sentinel-rag}
+      OPENFGA_STORE_ID: ${OPENFGA_STORE_ID:-}
+      OPENFGA_MODEL_ID: ${OPENFGA_MODEL_ID:-}
+      OPENFGA_TIMEOUT_SECONDS: ${OPENFGA_TIMEOUT_SECONDS:-3.0}
+      REDIS_URL: "redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0"
+      PII_VAULT_ENCRYPTION_KEY: ${PII_VAULT_ENCRYPTION_KEY:?PII_VAULT_ENCRYPTION_KEY is required}
+      PII_VAULT_KEY_VERSION: ${PII_VAULT_KEY_VERSION:-1}
+      DOCUMENT_ARTIFACT_DIR: /app/.data/documents
+      WORKER_PII_SCORE_THRESHOLD: ${WORKER_PII_SCORE_THRESHOLD:-0.5}
+      WORKER_DELETE_BREAKER_MAX_FRACTION: ${WORKER_DELETE_BREAKER_MAX_FRACTION:-0.25}
+      WORKER_DELETE_BREAKER_MIN_CORPUS: ${WORKER_DELETE_BREAKER_MIN_CORPUS:-10}
+      WORKER_TOMBSTONE_PURGE_AFTER_DAYS: ${WORKER_TOMBSTONE_PURGE_AFTER_DAYS:-30}
+      WORKER_STAGING_DIR: /app/.data/staging
+      WORKER_STAGING_MAX_AGE_SECONDS: ${WORKER_STAGING_MAX_AGE_SECONDS:-86400}
+      WORKER_HATCHET_MAX_RUNS_PER_TENANT: ${WORKER_HATCHET_MAX_RUNS_PER_TENANT:-2}
+      WORKER_HATCHET_WORKER_SLOTS: ${WORKER_HATCHET_WORKER_SLOTS:-4}
+      WORKER_QDRANT_CUTOVER_TIMEOUT_SECONDS: ${WORKER_QDRANT_CUTOVER_TIMEOUT_SECONDS:-3.0}
+      WORKER_QDRANT_UPSERT_BATCH_SIZE: ${WORKER_QDRANT_UPSERT_BATCH_SIZE:-64}
+      HATCHET_CLIENT_HOST_PORT: "hatchet-lite:7077"
+      HATCHET_CLIENT_SERVER_URL: "http://hatchet-lite:8888"
+      HATCHET_CLIENT_TLS_STRATEGY: ${HATCHET_CLIENT_TLS_STRATEGY:-none}
+      HATCHET_CLIENT_TOKEN: ${HATCHET_CLIENT_TOKEN:-}
+      HATCHET_TOKEN_FILE: /run/hatchet/worker.token
+    volumes:
+      - document_artifacts:/app/.data/documents
+      - worker_staging:/app/.data/staging
+      - model_cache:/app/.data/models
+      - hatchet_runtime:/run/hatchet:ro
+
+  web:
+    profiles: ["app"]
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: "${NEXT_PUBLIC_API_BASE_URL:-http://127.0.0.1:8000}"
+    image: sentinel-rag-web:local
+    container_name: sentinel-web
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "node"
+        - "-e"
+        - "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
 volumes:
   postgres_data:
   qdrant_data:
   redis_data:
   hatchet_config:
+  hatchet_runtime:
+  document_artifacts:
+  worker_staging:
+  model_cache:

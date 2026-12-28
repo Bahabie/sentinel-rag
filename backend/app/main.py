@@ -1,6 +1,6 @@
 """Sentinel RAG FastAPI application entrypoint with zero-trust JWT and strict CORS middleware."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from backend.app.api.demo_routes import demo_router
 from backend.app.api.document_routes import document_router
 from backend.app.api.query_routes import QueryServiceRuntime, query_router
+from backend.app.api.readiness import ReadinessResponse, check_readiness
 from backend.app.api.routes import router
 from backend.app.authz.service import OpenFgaAuthorizer
 from backend.app.core.config import Settings, get_settings
@@ -40,6 +41,7 @@ def create_app(
     authorizer: OpenFgaAuthorizer | None = None,
     artifact_store: EncryptedDocumentArtifactStore | None = None,
     pdf_renderer: BoundedPdfPageRenderer | None = None,
+    readiness_checker: Callable[[Settings], Awaitable[ReadinessResponse]] | None = None,
 ) -> FastAPI:
     """Construct FastAPI application wrapped with ZeroTrustJWTMiddleware and outermost CORS."""
     active_settings = settings or get_settings()
@@ -61,6 +63,7 @@ def create_app(
         override_artifact_store=artifact_store,
         override_pdf_renderer=pdf_renderer,
     )
+    application.state.readiness_checker = readiness_checker or check_readiness
 
     @application.exception_handler(InactiveTenantError)
     async def _handle_inactive_tenant(

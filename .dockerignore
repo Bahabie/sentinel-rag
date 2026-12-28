@@ -1,0 +1,32 @@
+# VCS & local environments
+.git
+.gitignore
+.venv
+.env
+.env.*
+!.env.example
+
+# Local runtime state & caches
+.data
+**/__pycache__
+**/*.py[cod]
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.DS_Store
+*.log
+
+# Non-Python app & docs
+web
+docs
+evals
+loadtests
+*.md
+
+# Exclude .agents except the RLS catalog audit script used by db-migrate
+.agents/*
+!.agents/skills
+.agents/skills/*
+!.agents/skills/rls-audit
+.agents/skills/rls-audit/*
+!.agents/skills/rls-audit/check_rls.py

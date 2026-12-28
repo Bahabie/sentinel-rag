@@ -293,7 +293,7 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     jwt_issuer: str = "sentinel-rag"
     jwt_audience: str = "sentinel-api"
-    public_paths: frozenset[str] = frozenset({"/healthz"})
+    public_paths: frozenset[str] = frozenset({"/healthz", "/readyz"})
 
     # Phase 3A & 3B: Qdrant tiered vector engine, hybrid ONNX embeddings & Cross-Encoder reranker
     qdrant_url: str = "http://127.0.0.1:6333"

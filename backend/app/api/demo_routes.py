@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -73,6 +74,11 @@ DEMO_PERSONAS: tuple[DemoPersonaSpec, ...] = (
 )
 
 _ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
+_ALLOWED_RFC1918_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
 _REQUIRED_DEMO_HEADER = "X-Sentinel-Demo"
 
 logger = logging.getLogger(__name__)
@@ -80,15 +86,37 @@ logger = logging.getLogger(__name__)
 demo_router = APIRouter()
 
 
+def _is_allowed_local_demo_client_host(client_host: str) -> bool:
+    """Allow loopback hosts and strict RFC1918 Docker bridge IPv4 peers in local demo mode."""
+    normalized = client_host.strip().lower()
+    if not normalized:
+        return False
+    if normalized in _ALLOWED_LOOPBACK_HOSTS:
+        return True
+    try:
+        addr = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback:
+        return True
+    if addr.is_unspecified or addr.is_link_local:
+        return False
+    return isinstance(addr, ipaddress.IPv4Address) and any(
+        addr in network for network in _ALLOWED_RFC1918_IPV4_NETWORKS
+    )
+
+
 def require_local_demo_guard(request: Request) -> None:
-    """Double-verify ENVIRONMENT=local, opt-in flag, and loopback client host (else 404)."""
+    """Double-verify ENVIRONMENT=local, opt-in flag, and loopback/RFC1918 client host (else 404)."""
     runtime = get_query_runtime(request)
     settings = runtime.settings
     if settings.environment != "local" or not settings.enable_local_demo_routes:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
 
-    client_host = (request.client.host if request.client is not None else "").strip().lower()
-    if client_host not in _ALLOWED_LOOPBACK_HOSTS:
+    client_host = request.client.host if request.client is not None else ""
+    if not _is_allowed_local_demo_client_host(client_host):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
 
 

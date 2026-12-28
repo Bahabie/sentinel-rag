@@ -154,6 +154,23 @@ pnpm --dir web install && pnpm --dir web dev
 
 Open **`http://localhost:3000`** to enter the workbench.
 
+### One-Command Deploy (Docker Compose `app` Profile)
+
+To run the entire stack (init jobs + `backend`, `worker`, and `web`) in containers instead of host processes:
+
+```bash
+# Generate .env with fresh CSPRNG secrets (mode 0600; never prints secret values)
+python3 scripts/init_env.py
+
+# Build images, run migrations + RLS audit + OpenFGA/Hatchet bootstrap, and start all services
+docker compose --profile app up -d --build --wait
+
+# Verify dependency readiness (Postgres/PgBouncer, Qdrant, OpenFGA, Redis)
+curl -fsS http://127.0.0.1:8000/readyz
+```
+
+For air-gapped deployments, bake FastEmbed and Docling models into the images at build time with `PREWARM_MODELS=true docker compose --profile app build` (by default `PREWARM_MODELS=false` caches models in the persistent `model_cache` Docker volume). Default `docker compose up -d --wait` continues to start only the 6 infrastructure services for host development.
+
 ### 3. 60-Second Guided Security Tour
 
 Use the **Persona Switcher** in the top bar and the **`Probes · 5`** menu in the Grounded Q&A header to verify every guarantee live:
@@ -271,12 +288,13 @@ Interactive OpenAPI documentation is served at `http://127.0.0.1:8000/docs` in n
 | Method & Path | Auth & Guards | Purpose |
 | :--- | :--- | :--- |
 | `GET /healthz` | Public | Container liveness probe. |
+| `GET /readyz` | Public | Concurrent bounded-timeout dependency readiness probe (`200`/`503` with sanitized `ok`/`unavailable`/`skipped` statuses for Postgres, Qdrant, OpenFGA, Redis). |
 | `GET /api/v1/context` | Bearer JWT | Returns immutable `ContextVar` identity (`tenant_id`, `user_id`, `roles`). |
 | `GET /api/v1/documents` | Bearer JWT + Read Role | Paginated corpus listing filtered by live OpenFGA `ListObjects` (`authorized_only=true` default; `false` restricted to `admin`). |
 | `POST /api/v1/query` | Bearer JWT + Query Role | Grounded retrieval returning expanded Parent-Child `citations`, `[0, 1]` `bboxes`, `cache_hit`, `acl_scope_hash_prefix`, and `confidence_refused`. |
 | `POST /api/v1/answer` | Bearer JWT + Query Role | Spotlighting-fenced answer synthesis with `citation_map`, `spotlighting_applied`, and optional pure-hex Redis `session_id` memory. |
 | `GET /api/v1/documents/{id}/pages/{page_no}` | Bearer JWT + OpenFGA `viewer` | Renders bounded PDF page PNG with solid black PII `redaction_bboxes` by default (`?unredacted=true` gated by `PII_DETOKENIZE_ROLES` + pre-committed `AuditLog`). |
-| `GET /api/v1/demo/bootstrap` | `ENVIRONMENT=local` + `ENABLE_LOCAL_DEMO_ROUTES=true` + Loopback + `X-Sentinel-Demo: 1` | Mints short-lived (15 min) in-memory JWTs strictly for the 3 hardcoded demo personas (`404` everywhere else). |
+| `GET /api/v1/demo/bootstrap` | `ENVIRONMENT=local` + `ENABLE_LOCAL_DEMO_ROUTES=true` + `TrustedHost` + Loopback/RFC1918 Bridge + `X-Sentinel-Demo: 1` | Mints short-lived (15 min) in-memory JWTs strictly for the 3 hardcoded demo personas (`404` everywhere else). |
 | `POST /api/v1/demo/acl/toggle` | Local Demo Guard + Bearer `admin` JWT | Grants or revokes a live OpenFGA `viewer` tuple with transactional `AuditLog` rollback safety. |
 
 #### Local Loopback Service Ports

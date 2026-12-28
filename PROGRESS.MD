@@ -181,9 +181,22 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
 - **Async Latency & Backpressure Benchmark (`loadtests/`)**:
   - Added dependency-free `loadtests/bench_query_and_answer.py` (`httpx.AsyncClient` + `evals.ablation.metrics.percentile_ms`) and `loadtests/README.md` measuring cold `POST /api/v1/query` (`use_cache=False`) `p50`/`p95`, warm `@acl_scope_hash` semantic cache `p50`/`p95` + hit ratio + speedup factor, and single-tenant concurrency burst `200`/`429`/`503` backpressure (`Retry-After` verification, zero `500`s) with optional Markdown/JSON `--output` and graceful offline diagnostics.
 
-## Next Concrete Step — Read-Only Optimization Audit & Release Readiness
+### Phase 5A — One-Command Deploy & `/readyz` Readiness Probe (Completed — 2026-12-28)
+- **Dependency Readiness Probe & Demo Guard (`backend/app/api/readiness.py`, `backend/app/api/routes.py`, `backend/app/core/config.py`, `backend/app/main.py`, `backend/app/api/demo_routes.py`, `backend/tests/test_readiness.py`)**:
+  - Added public `GET /readyz` probing Postgres (via PgBouncer `SELECT 1`), Qdrant (`/readyz`), OpenFGA (`get_store`/`list_stores`), and Redis (`PING` with strict `rediss://` TLS verification; `"skipped"` when unset in `local`/`test`) concurrently under bounded timeouts without initializing ONNX models, returning `200`/`503` with sanitized enum statuses and logging exception types only.
+  - Updated `require_local_demo_guard` to accept loopback hosts and strict RFC1918 IPv4 Docker bridge peers (rejecting link-local, unspecified, and public IPs) strictly when `ENVIRONMENT=local`, `ENABLE_LOCAL_DEMO_ROUTES=true`, `TrustedHostMiddleware` (`localhost`/`127.0.0.1`/`[::1]`/`testserver`), and `X-Sentinel-Demo: 1` (on bootstrap) / admin JWT (on toggle) all pass.
+- **Pinned Multi-Stage Dockerfiles & Init Jobs (`backend/Dockerfile`, `worker/Dockerfile`, `web/Dockerfile`, `docker-compose.yml`, `deploy/`, `scripts/init_env.py`)**:
+  - Added `.dockerignore`, `web/.dockerignore`, `output: "standalone"` in `web/next.config.ts`, and non-root pinned images (`python:3.12.10-slim-bookworm`, `ghcr.io/astral-sh/uv:0.13.15`, `node:22.14.0-alpine3.21`): `sentinel-rag-backend:local` (`694MB`, inline zero-bloat guard verified), `sentinel-rag-web:local` (`307MB`), and `sentinel-rag-worker:local` (`3.18GB` via `deploy/worker/filter_cpu_deps.py` substituting `torch==2.15.0+cpu` and `torchvision==0.29.2+cpu` — zero CUDA bloat, with build-time import verification).
+  - Kept default `PREWARM_MODELS=false` (persistent `model_cache` volume, opt-in build arg for air-gapped images).
+  - Added backwards-compatible Compose `app` profile (`db-migrate` running Alembic + `check_rls.py`, `openfga-bootstrap`, `hatchet-token-bootstrap` passing `DATABASE_URL` and never printing tokens, `backend`, `worker`, `web`, plus `document_artifacts`, `worker_staging`, `model_cache`, `hatchet_runtime` volumes).
+  - Added stdlib-only `scripts/init_env.py` generating mode `0600` `.env` with CSPRNG secrets without printing values, and documented one-command deploy in `README.md`.
+- **Verification (2026-12-28)**:
+  - Offline checks: `test_readiness.py` + `test_spotlighting_and_answer_api.py` (`26 passed`), `ruff check`/`ruff format --check`, `mypy --strict` (`90 source files`), zero-bloat tree guard + in-image check (`BACKEND_IMAGE_ZERO_BLOAT_OK`), `scripts/init_env.py` temp validation (`mode 0600` + `Settings`), `docker compose --profile app config`, and `pnpm --dir web typecheck && lint && build` all passed.
+  - Live non-destructive bring-up (`BACKEND_PORT=18000 WEB_PORT=13000 docker compose --profile app up -d --wait`): `db-migrate` (`exit=0`, `RLS AUDIT PASSED` on 7 tables), `openfga-bootstrap` (`exit=0`), `hatchet-token-bootstrap` (`exit=0`, no token printed), `GET /readyz` (`200`, all 4 checks `"ok"`), `sentinel-worker` (`running`, `restarts=0`, `'sentinel-ingestion-worker' started`), and `GET /` on web (`200`). Temporary `app` profile containers stopped and removed afterward, leaving the existing 6 infra containers and host dev servers untouched.
+
+## Next Concrete Step — Document Lifecycle API + UI (Audit Item #2)
 - **In-Scope Deliverables**:
-  - Execute read-only `optimization-audit` recording performance, scalability, cost, and dead-code findings in `OPTIMIZATIONS.md`.
+  - Add `POST /api/v1/documents` (multipart upload → Hatchet `enqueue_ingestion()` writing an `owner` OpenFGA tuple for the uploader), `GET /api/v1/documents/{id}/status`, `DELETE /api/v1/documents/{id}` (`lifecycle.delete_document()`), and OpenFGA sharing endpoints + UI upload/status/delete/share controls.
 
 ## Local Runtime Quick Reference
 

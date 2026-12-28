@@ -1,15 +1,19 @@
 """Phase 1 & 4A zero-trust health, context, and tenant-bound document listing endpoints."""
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.query_routes import DOCUMENT_READ_ROLES, get_openfga_authorizer
+from backend.app.api.readiness import ReadinessResponse, check_readiness
+from backend.app.core.config import Settings, get_settings
 from backend.app.db.models import Document, DocumentTombstone, DocumentVersion
 from backend.app.db.session import get_tenant_db_session
 from backend.app.security.context import TenantContext, get_tenant_context
@@ -64,6 +68,27 @@ class DocumentRead(BaseModel):
 async def healthz() -> HealthResponse:
     """Unauthenticated container liveness probe."""
     return HealthResponse(status="ok")
+
+
+@router.get(
+    "/readyz",
+    response_model=ReadinessResponse,
+    responses={503: {"model": ReadinessResponse}},
+)
+async def readyz(request: Request) -> JSONResponse:
+    """Unauthenticated dependency readiness probe returning 200 or 503 with sanitized statuses."""
+    runtime = getattr(request.app.state, "query_runtime", None)
+    active_settings: Settings = runtime.settings if runtime is not None else get_settings()
+    checker: Callable[[Settings], Awaitable[ReadinessResponse]] = getattr(
+        request.app.state,
+        "readiness_checker",
+        check_readiness,
+    )
+    result = await checker(active_settings)
+    status_code = (
+        status.HTTP_200_OK if result.status == "ready" else status.HTTP_503_SERVICE_UNAVAILABLE
+    )
+    return JSONResponse(status_code=status_code, content=result.model_dump())
 
 
 @router.get("/api/v1/context", response_model=ContextResponse)

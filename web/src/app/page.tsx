@@ -21,9 +21,14 @@ import type {
   DemoBootstrapResponse,
   DemoPersonaBootstrapItem,
   DocumentRead,
+  SessionTurnItem,
+  WorkbenchTheme,
 } from "@/lib/types";
 
 export default function SentinelWorkbenchPage(): React.JSX.Element {
+  // Ephemeral in-memory UI theme state (Daylight Porcelain default; zero web storage).
+  const [theme, setTheme] = useState<WorkbenchTheme>("porcelain");
+
   // All demo JWTs reside strictly in ephemeral React memory.
   const [bootstrapStatus, setBootstrapStatus] = useState<
     "loading" | "ready" | "error"
@@ -44,7 +49,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
   const [documentsLoading, setDocumentsLoading] = useState<boolean>(false);
   const [documentsError, setDocumentsError] = useState<string | null>(null);
 
-  // Grounded Q&A & per-persona Redis session memory state
+  // Grounded Q&A & per-persona in-memory multi-turn session thread state
   const [queryText, setQueryText] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [useCache, setUseCache] = useState<boolean>(true);
@@ -52,9 +57,12 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
   const [sessionMap, setSessionMap] = useState<
     Record<string, { id: string; turns: number }>
   >({});
-  const [answerResponse, setAnswerResponse] = useState<AnswerResponse | null>(
-    null,
-  );
+  const [sessionThreads, setSessionThreads] = useState<
+    Record<string, readonly SessionTurnItem[]>
+  >({});
+  const [focusedTurnMap, setFocusedTurnMap] = useState<
+    Record<string, string | null>
+  >({});
   const [answerError, setAnswerError] = useState<string | null>(null);
   const [activeCitationIndex, setActiveCitationIndex] = useState<number | null>(
     null,
@@ -66,6 +74,11 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [unredacted, setUnredacted] = useState<boolean>(false);
   const [pdfRefreshNonce, setPdfRefreshNonce] = useState<number>(0);
+
+  // Synchronize active theme onto <html data-theme="..."> without touching Web Storage.
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
 
   const personas = useMemo(
     () => bootstrapData?.personas ?? [],
@@ -95,6 +108,28 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
   const activeSession = useMemo(() => {
     return sessionMap[activePersonaSessionKey] ?? { id: "", turns: 0 };
   }, [activePersonaSessionKey, sessionMap]);
+
+  const activeSessionTurns: readonly SessionTurnItem[] = useMemo(() => {
+    return sessionThreads[activePersonaSessionKey] ?? [];
+  }, [activePersonaSessionKey, sessionThreads]);
+
+  const activeTurn: SessionTurnItem | null = useMemo(() => {
+    if (activeSessionTurns.length === 0) {
+      return null;
+    }
+    const desiredTurnId = focusedTurnMap[activePersonaSessionKey] ?? null;
+    if (desiredTurnId !== null) {
+      const matched = activeSessionTurns.find(
+        (turn) => turn.turnId === desiredTurnId,
+      );
+      if (matched) {
+        return matched;
+      }
+    }
+    return activeSessionTurns[activeSessionTurns.length - 1] ?? null;
+  }, [activePersonaSessionKey, activeSessionTurns, focusedTurnMap]);
+
+  const answerResponse: AnswerResponse | null = activeTurn?.response ?? null;
 
   // Populate CSPRNG session UUID strictly on the client after mount / persona switch.
   useEffect(() => {
@@ -195,9 +230,8 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
       return;
     }
     setActivePersonaKey(personaKey);
-    // Reset cross-persona UI state so unredacted mode or prior tenant answers never bleed across views.
+    // Reset cross-persona UI view state so unredacted mode or active PDF overlays never bleed across views.
     setUnredacted(false);
-    setAnswerResponse(null);
     setAnswerError(null);
     setActiveCitationIndex(null);
     setCurrentPage(1);
@@ -209,6 +243,16 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
       ...prev,
       [activePersonaSessionKey]: { id: createSessionUuid(), turns: 0 },
     }));
+    setSessionThreads((prev) => ({
+      ...prev,
+      [activePersonaSessionKey]: [],
+    }));
+    setFocusedTurnMap((prev) => ({
+      ...prev,
+      [activePersonaSessionKey]: null,
+    }));
+    setActiveCitationIndex(null);
+    setAnswerError(null);
   };
 
   const handleTogglePartnerAcl = async () => {
@@ -270,6 +314,55 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     [documents],
   );
 
+  const handleFocusTurn = useCallback(
+    (turnId: string) => {
+      const target = activeSessionTurns.find((t) => t.turnId === turnId);
+      if (!target) {
+        return;
+      }
+      setFocusedTurnMap((prev) => ({
+        ...prev,
+        [activePersonaSessionKey]: turnId,
+      }));
+      if (target.response.citations.length > 0) {
+        const firstMapped = target.response.citation_map["1"];
+        const firstIdx =
+          firstMapped &&
+          firstMapped.citation_index >= 1 &&
+          firstMapped.citation_index <= target.response.citations.length
+            ? firstMapped.citation_index - 1
+            : 0;
+        focusCitationOnViewer(
+          target.response,
+          firstIdx,
+          firstMapped?.page_no ?? null,
+        );
+      } else {
+        setActiveCitationIndex(null);
+      }
+    },
+    [activePersonaSessionKey, activeSessionTurns, focusCitationOnViewer],
+  );
+
+  const handleSelectTurnCitation = useCallback(
+    (
+      turnId: string,
+      citationIdx: number,
+      explicitPageNo?: number | null,
+    ) => {
+      const target = activeSessionTurns.find((t) => t.turnId === turnId);
+      if (!target) {
+        return;
+      }
+      setFocusedTurnMap((prev) => ({
+        ...prev,
+        [activePersonaSessionKey]: turnId,
+      }));
+      focusCitationOnViewer(target.response, citationIdx, explicitPageNo);
+    },
+    [activePersonaSessionKey, activeSessionTurns, focusCitationOnViewer],
+  );
+
   const handleSubmitQuery = async (overrideQuery?: string) => {
     if (!activePersona) {
       return;
@@ -282,6 +375,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     setIsSubmitting(true);
     setAnswerError(null);
 
+    const personaKey = activePersona.persona_key;
     const effectiveSessionId = sessionEnabled
       ? activeSession.id || createSessionUuid()
       : null;
@@ -294,18 +388,35 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
         use_cache: useCache,
         session_id: effectiveSessionId,
       });
-      setAnswerResponse(response);
+
+      const turnId = createSessionUuid();
+      setSessionThreads((prev) => {
+        const existing = sessionEnabled ? (prev[personaKey] ?? []) : [];
+        const nextTurn: SessionTurnItem = {
+          turnId,
+          turnNumber: existing.length + 1,
+          query: rawQuery,
+          response,
+        };
+        return {
+          ...prev,
+          [personaKey]: [...existing, nextTurn],
+        };
+      });
+      setFocusedTurnMap((prev) => ({
+        ...prev,
+        [personaKey]: turnId,
+      }));
+      setQueryText("");
 
       if (sessionEnabled && (response.session_id || effectiveSessionId)) {
         const resolvedId =
           response.session_id ?? effectiveSessionId ?? createSessionUuid();
         setSessionMap((prev) => ({
           ...prev,
-          [activePersona.persona_key]: {
+          [personaKey]: {
             id: resolvedId,
-            turns:
-              (prev[activePersona.persona_key]?.turns ?? activeSession.turns) +
-              1,
+            turns: (prev[personaKey]?.turns ?? activeSession.turns) + 1,
           },
         }));
       }
@@ -379,8 +490,10 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     documents.length === 0;
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#090d16]">
+    <div className="sentinel-canvas flex min-h-screen flex-col">
       <TopSecurityBar
+        theme={theme}
+        onToggleTheme={setTheme}
         bootstrapStatus={bootstrapStatus}
         bootstrapError={bootstrapError}
         personas={personas}
@@ -404,7 +517,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
       />
 
       {/* Responsive 2-Pane Security Workbench */}
-      <main className="mx-auto grid w-full max-w-[1720px] flex-1 grid-cols-1 gap-4 p-4 lg:grid-cols-12">
+      <main className="mx-auto grid w-full max-w-[1720px] flex-1 grid-cols-1 gap-5 p-4 lg:grid-cols-12 lg:p-5">
         <div className="lg:col-span-6 xl:col-span-6">
           <QueryAndCorpusPane
             activePersona={activePersona}
@@ -421,6 +534,10 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
             onResetSession={handleResetSession}
             useCache={useCache}
             onToggleUseCache={setUseCache}
+            sessionTurns={activeSessionTurns}
+            focusedTurnId={activeTurn?.turnId ?? null}
+            onFocusTurn={handleFocusTurn}
+            onSelectTurnCitation={handleSelectTurnCitation}
             answerResponse={answerResponse}
             answerError={answerError}
             activeCitationIndex={activeCitationIndex}
@@ -443,7 +560,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
         </div>
 
         <div className="lg:col-span-6 xl:col-span-6">
-          <div className="lg:sticky lg:top-4">
+          <div className="lg:sticky lg:top-28">
             <PdfGroundingViewer
               token={activePersona?.access_token ?? null}
               activePersona={activePersona}

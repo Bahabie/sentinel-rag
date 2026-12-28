@@ -106,6 +106,15 @@ export interface DemoAclToggleResponse {
   readonly granted: boolean;
 }
 
+export type WorkbenchTheme = "porcelain" | "midnight";
+
+export interface SessionTurnItem {
+  readonly turnId: string;
+  readonly turnNumber: number;
+  readonly query: string;
+  readonly response: AnswerResponse;
+}
+
 export interface DemoProbeScenario {
   readonly id: string;
   readonly label: string;

@@ -221,7 +221,7 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
   - `docker compose --profile app config --quiet`: Passed.
 
 ## Next Concrete Step
-- Item #3 is complete and ready for review/commit. Proceed to Item #4 from `production_readiness_audit.md`: **LLM-first answers with streaming (SSE)**, query condensation, private-LLM-host allowlist, persisted conversation history, and feedback.
+- Item #4 is complete and ready for review/commit. Proceed to Item #5 from `production_readiness_audit.md`: **Formats + observability baseline** (Docling DOCX/PPTX/HTML/XLSX + OCR toggle, OpenTelemetry tracing, Prometheus `/metrics`, structured JSON logging, and real public-corpus faithfulness/relevance eval).
 
 ### Phase 5C — Real Authentication (OIDC/JWKS) + Tenant & Member Management (Item #3) (Completed — 2026-12-29)
 - **Strict `AUTH_MODE=static|oidc`, Async JWKS Verifier & Claim Mapping (`backend/app/core/config.py`, `backend/app/security/{oidc,auth}.py`, `backend/app/api/{routes,schemas,demo_routes}.py`, `backend/app/main.py`, `backend/tests/test_oidc_auth.py`)**:
@@ -252,6 +252,33 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
   - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest backend/tests worker/tests -q`: `195 passed, 1 skipped` (opt-in live Hatchet E2E). Note: local `.env` sets `ENABLE_LOCAL_DEMO_ROUTES=true`, so full suite runs with `ENABLE_LOCAL_DEMO_ROUTES=false`.
   - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest evals/canaries/ -q`: `8 passed`.
   - `uv run python scripts/seed_demo.py`: Exited `0` (all 4 demo PDFs, members, `falcon-engineering` group, and OpenFGA tuples seeded).
+  - `pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build`: Passed (zero errors/warnings).
+
+### Phase 5D — LLM-First Streaming, Private-LLM Allowlist, Query Condensation & RLS Conversations (Item #4) (Completed — 2026-12-29)
+- **LLM-First `auto` Backend & Private-LLM Host Allowlist (`backend/app/core/config.py`, `backend/app/generation/synthesizer.py`, `.env.example`, `docker-compose.yml`)**:
+  - Switched `SYNTHESIZER_BACKEND` default to `"auto"` (`Settings.resolved_synthesizer_backend` picks `openai_compatible` when `LLM_API_BASE_URL` is set, otherwise deterministic `extractive`).
+  - Added `LLM_ALLOWED_PRIVATE_HOSTS` (exact hostnames or RFC1918/ULA IPs/CIDRs; wildcards `*` forbidden) and `LLM_ALLOW_INSECURE_PRIVATE_HTTP=false` so in-VPC vLLM/Ollama work in `staging`/`production` (keyless allowed only for allowlisted private hosts). Cloud metadata and link-local/unspecified/multicast ranges (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `metadata.google.internal`, `0.0.0.0`, `::`) remain unconditionally blocked.
+- **Sentence-Buffered Spotlighting SSE Streaming & LLM Query Condensation (`backend/app/generation/{streaming,condenser,synthesizer,service,__init__}.py`)**:
+  - Added `SentenceStreamVerifier` (rolling leak checks across token boundaries, uncited prose grounding hold, per-sentence datamark/exfiltration/`[1..N]` sanitization, immediate abort with `CANONICAL_REFUSAL_TEXT` on canary/nonce/injection) and `synthesize_stream` on both synthesizers.
+  - Added `QueryCondenser` (`FallbackConcatQueryCondenser` + Spotlighting-guarded `OpenAICompatibleQueryCondenser` with `<untrusted_history_{nonce}>` fences, `<= 5s` timeout, and fail-safe concat fallback on any error/guard trip).
+  - Added `prepare_answer_stream` + `stream_prepared` on `AnswerService` so ownership, OpenFGA authz, retrieval, and backpressure run before opening `text/event-stream`.
+- **13-Table `FORCE RLS` Conversation & Feedback Schema (`0005`) (`backend/app/db/models.py`, `backend/alembic/versions/0005_conversations_and_feedback_rls.py`, `.agents/skills/rls-audit/check_rls.py`, `evals/canaries/conftest.py`)**:
+  - Added `conversations` (CRUD), `conversation_turns` (`SELECT, INSERT, DELETE` — immutable), and `turn_feedback` (CRUD, `rating IN (-1, 1)`) with composite `(tenant_id, id)` keys, `ON DELETE RESTRICT` composite FKs, `ENABLE` + `FORCE ROW LEVEL SECURITY`, owner policies, and canonical fail-closed `app_user` policies. Expanded `check_rls.py` from 10 to 13 tables.
+- **Conversation Store, SSE Route & Feedback API (`backend/app/memory/{conversation_store,session_memory,__init__}.py`, `backend/app/api/{conversation_routes,query_routes,schemas}.py`, `backend/app/main.py`)**:
+  - Added `ConversationStore` unifying `session_id` as `Conversation.id`, scrubbing all queries/condensed queries/answers/titles/comments with `redact_query_pii`, enforcing strict `user_id` ownership under advisory lock, and re-verifying historical `cited_document_ids` via live OpenFGA `BatchCheck` + `FORCE RLS` (withholding revoked turns as `access_revoked=true`).
+  - Added `POST /api/v1/answer/stream` (`meta` → verified `delta` → `done`/`error`), `GET/DELETE /api/v1/conversations[/{id}]`, and `POST/DELETE /api/v1/conversations/{id}/turns/{turn_id}/feedback`. Added optional `turn_id` to `AnswerResponse`.
+- **Next.js 15 Streaming, History & Feedback UI (`web/src/lib/{types,api}.ts`, `web/src/app/page.tsx`, `web/src/components/QueryAndCorpusPane.tsx`)**:
+  - Implemented `fetch()` + `ReadableStream` SSE client (`streamAnswer`, zero `EventSource`, tokens strictly in memory), progressive React text-node streaming with Stop/Cancel control, reloadable `History` popover backed by `/api/v1/conversations` with revocation badges, and per-turn thumbs up/down + PII-scrubbed comment feedback.
+- **Tests, CI & ADR-011 (`backend/tests/test_streaming_and_llm_config.py`, `backend/tests/test_conversations_and_feedback_api.py`, `.github/workflows/ci.yml`, `docs/decisions/ADR-011-llm-first-streaming-and-rls-conversations.md`, `README.md`)**:
+  - Registered both new test suites in CI offline pytest, documented `auto`/allowlist in `README.md`, and authored MADR v4 `ADR-011`.
+- **Verification (2026-12-29)**:
+  - `uv run alembic -c backend/alembic.ini upgrade head && downgrade 0004_tenant_members_groups_rls && upgrade head`: Passed.
+  - `uv run python .agents/skills/rls-audit/check_rls.py`: Passed (`13` tenant-scoped tables).
+  - `uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries evals/ablation loadtests`: Passed (`0` issues in `104` source files).
+  - `! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'`: Passed.
+  - `docker compose --profile app config --quiet`: Passed.
+  - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest backend/tests worker/tests -q`: `200 passed, 1 skipped` (opt-in live Hatchet E2E).
+  - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest evals/canaries/ -q`: `8 passed in 19.82s`.
   - `pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build`: Passed (zero errors/warnings).
 
 ### Phase 5B — Automatic Fail-Closed Compose Demo Seeding (Completed — 2026-12-29)

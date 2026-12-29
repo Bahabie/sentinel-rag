@@ -10,8 +10,14 @@
 import type {
   AnswerRequest,
   AnswerResponse,
+  AnswerStreamDeltaEvent,
+  AnswerStreamErrorEvent,
+  AnswerStreamMetaEvent,
   AuthConfigResponse,
   ContextResponse,
+  ConversationDeleteResponse,
+  ConversationDetailResponse,
+  ConversationSummary,
   DemoAclToggleRequest,
   DemoAclToggleResponse,
   DemoBootstrapResponse,
@@ -33,6 +39,9 @@ import type {
   TenantMemberRead,
   TenantMemberUpdateRequest,
   TenantSummary,
+  TurnFeedbackDeleteResponse,
+  TurnFeedbackRating,
+  TurnFeedbackRead,
 } from "./types";
 
 const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
@@ -812,6 +821,304 @@ export async function submitAnswer(
     signal: options?.signal,
   });
   return (await response.json()) as AnswerResponse;
+}
+
+export interface StreamAnswerCallbacks {
+  readonly onMeta?: (event: AnswerStreamMetaEvent) => void;
+  readonly onDelta?: (event: AnswerStreamDeltaEvent) => void;
+  readonly onDone?: (event: AnswerResponse) => void;
+  readonly onError?: (event: AnswerStreamErrorEvent) => void;
+}
+
+/**
+ * Zero-trust SSE streaming client using fetch() + ReadableStream (never EventSource,
+ * keeping bearer JWTs strictly in Authorization headers and React memory).
+ */
+export async function streamAnswer(
+  token: string,
+  payload: AnswerRequest,
+  callbacks: StreamAnswerCallbacks,
+  options?: { signal?: AbortSignal },
+): Promise<AnswerResponse | null> {
+  const trimmedQuery = payload.query.normalize("NFC").trim();
+  if (!trimmedQuery) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Query must be non-empty.",
+    });
+  }
+
+  const strictBody: {
+    query: string;
+    top_k: number;
+    rerank_top_n: number;
+    use_cache: boolean;
+    session_id?: string | null;
+  } = {
+    query: trimmedQuery,
+    top_k: payload.top_k ?? 20,
+    rerank_top_n: payload.rerank_top_n ?? 5,
+    use_cache: payload.use_cache ?? true,
+  };
+  if (payload.session_id !== undefined && payload.session_id !== null) {
+    if (
+      !UUID_PATTERN.test(payload.session_id) ||
+      payload.session_id.toLowerCase() === NIL_UUID
+    ) {
+      throw new ApiClientError({
+        status: 422,
+        code: "validation",
+        message: "session_id must be a valid non-nil UUID.",
+      });
+    }
+    strictBody.session_id = payload.session_id;
+  }
+
+  const response = await performRequest("/api/v1/answer/stream", {
+    method: "POST",
+    headers: {
+      Accept: "text/event-stream",
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(strictBody),
+    signal: options?.signal,
+  });
+
+  if (!response.body) {
+    throw new ApiClientError({
+      status: 503,
+      code: "unavailable",
+      message: "Streaming response body is unavailable.",
+    });
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let finalAnswer: AnswerResponse | null = null;
+
+  const dispatchFrame = (rawFrame: string) => {
+    const lines = rawFrame.split("\n");
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const rawLine of lines) {
+      const line = rawLine.replace(/\r$/, "");
+      if (!line || line.startsWith(":")) {
+        continue;
+      }
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) {
+      return;
+    }
+    const rawData = dataLines.join("\n");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      return;
+    }
+
+    if (eventName === "meta" && callbacks.onMeta) {
+      callbacks.onMeta(parsed as AnswerStreamMetaEvent);
+    } else if (eventName === "delta" && callbacks.onDelta) {
+      callbacks.onDelta(parsed as AnswerStreamDeltaEvent);
+    } else if (eventName === "done") {
+      const doneEvent = parsed as AnswerResponse;
+      finalAnswer = doneEvent;
+      callbacks.onDone?.(doneEvent);
+    } else if (eventName === "error") {
+      const errEvent = parsed as AnswerStreamErrorEvent;
+      const safeDetail =
+        sanitizeServerDetail(errEvent?.detail) ??
+        "Grounded answer synthesis service is temporarily unavailable.";
+      callbacks.onError?.({ detail: safeDetail });
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() ?? "";
+      for (const frame of frames) {
+        if (frame.trim()) {
+          dispatchFrame(frame);
+        }
+      }
+    }
+    if (buffer.trim()) {
+      dispatchFrame(buffer);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return finalAnswer;
+}
+
+export async function fetchConversations(
+  token: string,
+  options?: { limit?: number; offset?: number; signal?: AbortSignal },
+): Promise<ConversationSummary[]> {
+  const params = new URLSearchParams({
+    limit: String(options?.limit ?? 50),
+    offset: String(options?.offset ?? 0),
+  });
+  const response = await performRequest(
+    `/api/v1/conversations?${params.toString()}`,
+    {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as ConversationSummary[];
+}
+
+export async function fetchConversationDetail(
+  token: string,
+  conversationId: string,
+  options?: { signal?: AbortSignal },
+): Promise<ConversationDetailResponse> {
+  if (
+    !UUID_PATTERN.test(conversationId) ||
+    conversationId.toLowerCase() === NIL_UUID
+  ) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid conversation identifier.",
+    });
+  }
+  const response = await performRequest(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+    {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as ConversationDetailResponse;
+}
+
+export async function deleteConversation(
+  token: string,
+  conversationId: string,
+  options?: { signal?: AbortSignal },
+): Promise<ConversationDeleteResponse> {
+  if (
+    !UUID_PATTERN.test(conversationId) ||
+    conversationId.toLowerCase() === NIL_UUID
+  ) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid conversation identifier.",
+    });
+  }
+  const response = await performRequest(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}`,
+    {
+      method: "DELETE",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as ConversationDeleteResponse;
+}
+
+export async function submitTurnFeedback(
+  token: string,
+  conversationId: string,
+  turnId: string,
+  payload: { rating: TurnFeedbackRating; comment?: string | null },
+  options?: { signal?: AbortSignal },
+): Promise<TurnFeedbackRead> {
+  if (
+    !UUID_PATTERN.test(conversationId) ||
+    conversationId.toLowerCase() === NIL_UUID ||
+    !UUID_PATTERN.test(turnId) ||
+    turnId.toLowerCase() === NIL_UUID
+  ) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid conversation or turn identifier.",
+    });
+  }
+  const body: { rating: TurnFeedbackRating; comment?: string | null } = {
+    rating: payload.rating,
+  };
+  if (payload.comment !== undefined) {
+    body.comment = payload.comment?.trim() || null;
+  }
+  const response = await performRequest(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/feedback`,
+    {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(body),
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as TurnFeedbackRead;
+}
+
+export async function deleteTurnFeedback(
+  token: string,
+  conversationId: string,
+  turnId: string,
+  options?: { signal?: AbortSignal },
+): Promise<TurnFeedbackDeleteResponse> {
+  if (
+    !UUID_PATTERN.test(conversationId) ||
+    conversationId.toLowerCase() === NIL_UUID ||
+    !UUID_PATTERN.test(turnId) ||
+    turnId.toLowerCase() === NIL_UUID
+  ) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid conversation or turn identifier.",
+    });
+  }
+  const response = await performRequest(
+    `/api/v1/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/feedback`,
+    {
+      method: "DELETE",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as TurnFeedbackDeleteResponse;
 }
 
 export async function fetchDocumentPageBlobUrl(

@@ -4,20 +4,23 @@ import React, { useEffect, useRef, useState } from "react";
 import { parseFormattedAnswerLines, type AnswerSegment } from "@/lib/api";
 import {
   DEMO_PROBE_SCENARIOS,
+  type ActiveIdentity,
   type AnswerResponse,
   type CitationMapEntry,
-  type ActiveIdentity,
+  type ConversationSummary,
   type GroundedCitation,
   type SessionTurnItem,
+  type TurnFeedbackRating,
 } from "@/lib/types";
 
-type LeftPopoverId = "probes" | "settings";
+type LeftPopoverId = "probes" | "history" | "settings";
 
 export interface QueryAndCorpusPaneProps {
   readonly activePersona: ActiveIdentity | null;
   readonly queryText: string;
   readonly onQueryTextChange: (value: string) => void;
   readonly onSubmitQuery: (overrideQuery?: string) => void;
+  readonly onCancelStream: () => void;
   readonly isSubmitting: boolean;
   readonly sessionEnabled: boolean;
   readonly onToggleSessionEnabled: (enabled: boolean) => void;
@@ -26,6 +29,16 @@ export interface QueryAndCorpusPaneProps {
   readonly onResetSession: () => void;
   readonly useCache: boolean;
   readonly onToggleUseCache: (enabled: boolean) => void;
+  readonly conversations: readonly ConversationSummary[];
+  readonly conversationsLoading: boolean;
+  readonly onRefreshConversations: () => void;
+  readonly onSelectConversation: (conversationId: string) => void;
+  readonly onDeleteConversation: (conversationId: string) => void;
+  readonly onSubmitFeedback: (
+    turnId: string,
+    rating: TurnFeedbackRating | null,
+    comment?: string | null,
+  ) => void;
   readonly sessionTurns: readonly SessionTurnItem[];
   readonly focusedTurnId: string | null;
   readonly onFocusTurn: (turnId: string) => void;
@@ -83,6 +96,7 @@ export function QueryAndCorpusPane({
   queryText,
   onQueryTextChange,
   onSubmitQuery,
+  onCancelStream,
   isSubmitting,
   sessionEnabled,
   onToggleSessionEnabled,
@@ -91,6 +105,12 @@ export function QueryAndCorpusPane({
   onResetSession,
   useCache,
   onToggleUseCache,
+  conversations,
+  conversationsLoading,
+  onRefreshConversations,
+  onSelectConversation,
+  onDeleteConversation,
+  onSubmitFeedback,
   sessionTurns,
   focusedTurnId,
   onFocusTurn,
@@ -105,6 +125,10 @@ export function QueryAndCorpusPane({
   const [expandedChunks, setExpandedChunks] = useState<Record<string, boolean>>(
     {},
   );
+  const [openCommentTurnId, setOpenCommentTurnId] = useState<string | null>(
+    null,
+  );
+  const [commentDraft, setCommentDraft] = useState<string>("");
   const headerControlsRef = useRef<HTMLDivElement | null>(null);
 
   const togglePopover = (id: LeftPopoverId) => {
@@ -310,7 +334,107 @@ export function QueryAndCorpusPane({
             ) : null}
           </div>
 
-          {/* 2. Session Memory & Semantic Cache Popover */}
+          {/* 2. Persisted Conversation History Popover */}
+          <div className="relative">
+            <button
+              type="button"
+              aria-expanded={openPopover === "history"}
+              data-open={openPopover === "history" ? "true" : "false"}
+              onClick={() => {
+                const opening = openPopover !== "history";
+                togglePopover("history");
+                if (opening) {
+                  onRefreshConversations();
+                }
+              }}
+              title="Open persisted conversation history"
+              className="icon-trigger inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+            >
+              <svg
+                className="h-3.5 w-3.5 shrink-0 text-[var(--icon-ink)]"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                <path d="M3 3v5h5" />
+                <path d="M12 7v5l4 2" />
+              </svg>
+              <span className="hidden sm:inline">History</span>
+              <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                · {conversations.length}
+              </span>
+            </button>
+
+            {openPopover === "history" ? (
+              <div className="glass-popover absolute right-0 top-full z-30 mt-2 w-[min(92vw,380px)] rounded-2xl p-2.5">
+                <div className="flex items-center justify-between gap-2 border-b border-[var(--divider-subtle)] px-2 pb-2">
+                  <div>
+                    <p className="text-xs font-semibold text-[var(--text-primary)]">
+                      Conversation History
+                    </p>
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      FORCE RLS persisted threads · live ACL re-check on load
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onRefreshConversations}
+                    className="rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--text-muted)] transition hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)]"
+                  >
+                    {conversationsLoading ? "…" : "Refresh"}
+                  </button>
+                </div>
+
+                <div className="mt-1.5 max-h-72 divide-y divide-[var(--divider-subtle)] overflow-y-auto">
+                  {conversations.length === 0 ? (
+                    <p className="px-2 py-4 text-center text-xs text-[var(--text-muted)]">
+                      No saved conversations yet for this user.
+                    </p>
+                  ) : (
+                    conversations.map((conv) => (
+                      <div
+                        key={conv.id}
+                        className="flex items-center justify-between gap-2 rounded-xl px-2 py-2 transition hover:bg-[var(--hover-surface)]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenPopover(null);
+                            onSelectConversation(conv.id);
+                          }}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <p className="truncate text-xs font-medium text-[var(--text-primary)]">
+                            {conv.title}
+                          </p>
+                          <p className="font-mono text-[10px] text-[var(--text-muted)]">
+                            {conv.turn_count}{" "}
+                            {conv.turn_count === 1 ? "turn" : "turns"} ·{" "}
+                            {conv.id.slice(0, 8)}
+                            {conv.id === sessionId ? " · Active" : ""}
+                          </p>
+                        </button>
+                        <button
+                          type="button"
+                          title="Delete conversation"
+                          onClick={() => onDeleteConversation(conv.id)}
+                          className="shrink-0 rounded-lg px-2 py-1 text-[11px] font-medium text-[var(--text-muted)] transition hover:bg-rose-500/10 hover:text-rose-600"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          {/* 3. Session Memory & Semantic Cache Popover */}
           <div className="relative">
             <button
               type="button"
@@ -604,7 +728,17 @@ export function QueryAndCorpusPane({
                   </p>
 
                   {/* Fail-Closed Grounding Refusal (Restrained Amber Only When Refused) */}
-                  {turnResp.confidence_refused ? (
+                  {turn.accessRevoked ? (
+                    <div className="mt-3 flex flex-wrap items-center gap-2.5">
+                      <span className="g-capsule g-pill-warning inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold">
+                        Access Revoked
+                      </span>
+                      <span className="text-xs text-[var(--text-muted)]">
+                        Historical answer withheld by live OpenFGA &amp; FORCE
+                        RLS check.
+                      </span>
+                    </div>
+                  ) : turnResp.confidence_refused ? (
                     <div className="mt-3 flex flex-wrap items-center gap-2.5">
                       <span className="g-capsule g-pill-warning inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-semibold">
                         Fail-Closed Refusal
@@ -618,6 +752,11 @@ export function QueryAndCorpusPane({
 
                   {/* Synthesized Answer Body: Clean Prose + Structured Extractive Table Lines + Flush [1]. Badges */}
                   <div className="mt-3 space-y-2 text-sm leading-relaxed text-[var(--text-primary)]">
+                    {turn.isStreaming && !turnResp.answer ? (
+                      <p className="font-mono text-xs text-[var(--text-muted)]">
+                        Streaming Spotlighting-verified response…
+                      </p>
+                    ) : null}
                     {formattedLines.map((lineItem, lineIdx) => {
                       if (lineItem.segments.length === 0) {
                         return null;
@@ -646,7 +785,113 @@ export function QueryAndCorpusPane({
                         </p>
                       );
                     })}
+                    {turn.isStreaming && turnResp.answer ? (
+                      <span
+                        aria-hidden="true"
+                        className="inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-[#2563EB] align-middle"
+                      />
+                    ) : null}
                   </div>
+
+                  {/* Per-Turn Feedback (Thumbs Up / Down + Optional PII-Scrubbed Comment) */}
+                  {turn.persistedTurnId && !turn.isStreaming ? (
+                    <div className="mt-3 flex flex-col gap-2">
+                      <div className="flex items-center gap-1.5 text-[11px]">
+                        <button
+                          type="button"
+                          aria-label="Helpful answer"
+                          onClick={() => {
+                            const next: TurnFeedbackRating | null =
+                              turn.feedbackRating === 1 ? null : 1;
+                            onSubmitFeedback(
+                              turn.persistedTurnId ?? "",
+                              next,
+                              next === null ? null : turn.feedbackComment,
+                            );
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 transition ${
+                            turn.feedbackRating === 1
+                              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700"
+                              : "border-[var(--divider-subtle)] text-[var(--text-muted)] hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <span aria-hidden="true">▲</span>
+                          <span>Helpful</span>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="Needs improvement"
+                          onClick={() => {
+                            const next: TurnFeedbackRating | null =
+                              turn.feedbackRating === -1 ? null : -1;
+                            onSubmitFeedback(
+                              turn.persistedTurnId ?? "",
+                              next,
+                              next === null ? null : turn.feedbackComment,
+                            );
+                            if (next === -1) {
+                              setOpenCommentTurnId(turn.persistedTurnId ?? null);
+                              setCommentDraft(turn.feedbackComment ?? "");
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 transition ${
+                            turn.feedbackRating === -1
+                              ? "border-rose-500/40 bg-rose-500/10 text-rose-700"
+                              : "border-[var(--divider-subtle)] text-[var(--text-muted)] hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <span aria-hidden="true">▼</span>
+                          <span>Issue</span>
+                        </button>
+                        {turn.feedbackRating !== null &&
+                        turn.feedbackRating !== undefined ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const targetId = turn.persistedTurnId ?? "";
+                              if (openCommentTurnId === targetId) {
+                                setOpenCommentTurnId(null);
+                              } else {
+                                setOpenCommentTurnId(targetId);
+                                setCommentDraft(turn.feedbackComment ?? "");
+                              }
+                            }}
+                            className="ml-1 text-[11px] text-[var(--text-muted)] underline-offset-2 hover:underline"
+                          >
+                            {turn.feedbackComment ? "Edit note" : "Add note"}
+                          </button>
+                        ) : null}
+                      </div>
+
+                      {openCommentTurnId === turn.persistedTurnId &&
+                      turn.feedbackRating ? (
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            maxLength={1000}
+                            value={commentDraft}
+                            onChange={(e) => setCommentDraft(e.target.value)}
+                            placeholder="Optional note (PII scrubbed before saving)…"
+                            className="min-w-0 flex-1 rounded-lg border border-[var(--input-border)] bg-[var(--input-bg)] px-2.5 py-1 text-xs text-[var(--text-primary)] focus:border-[var(--input-focus-border)] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSubmitFeedback(
+                                turn.persistedTurnId ?? "",
+                                turn.feedbackRating ?? 1,
+                                commentDraft,
+                              );
+                              setOpenCommentTurnId(null);
+                            }}
+                            className="primary-cta rounded-full px-3 py-1 text-[11px] font-semibold"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                 </article>
               );
             })}
@@ -818,16 +1063,27 @@ export function QueryAndCorpusPane({
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
           <span className="font-mono text-[11px] text-[var(--text-muted)]">
             {sessionEnabled && sessionTurnCount > 0
-              ? "Follow-up turn · shared cache auto-bypassed · ⌘↵"
-              : "POST /api/v1/answer · ⌘↵ to execute"}
+              ? "Follow-up turn · shared cache auto-bypassed · SSE · ⌘↵"
+              : "POST /api/v1/answer/stream · ⌘↵ to execute"}
           </span>
-          <button
-            type="submit"
-            disabled={!activePersona || isSubmitting || !queryText.trim()}
-            className="primary-cta inline-flex items-center rounded-full px-4 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            {isSubmitting ? "Synthesizing…" : "Execute Query"}
-          </button>
+          <div className="flex items-center gap-2">
+            {isSubmitting ? (
+              <button
+                type="button"
+                onClick={onCancelStream}
+                className="rounded-full border border-[var(--divider-strong)] px-3.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] transition hover:bg-[var(--hover-surface)]"
+              >
+                Stop
+              </button>
+            ) : null}
+            <button
+              type="submit"
+              disabled={!activePersona || isSubmitting || !queryText.trim()}
+              className="primary-cta inline-flex items-center rounded-full px-4 py-1.5 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {isSubmitting ? "Streaming…" : "Execute Query"}
+            </button>
+          </div>
         </div>
       </form>
     </section>

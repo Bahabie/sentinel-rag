@@ -224,16 +224,25 @@ Use the **Persona Switcher** in the top bar and the **`Probes · 5`** menu in th
 <details>
 <summary><strong>Optional: Connect an OpenAI-Compatible LLM (OpenAI, vLLM, Ollama, LiteLLM)</strong></summary>
 
-Update `.env` and restart `uvicorn`—all Spotlighting datamarking, 128-bit hex XML evidence fences, citation index checks, and Markdown/URL exfiltration guards remain strictly enforced:
+Update `.env` and restart `uvicorn`—when `LLM_API_BASE_URL` is configured, `SYNTHESIZER_BACKEND=auto` automatically switches to `openai_compatible` with sentence-buffered Spotlighting SSE streaming (`POST /api/v1/answer/stream`), Spotlighting-guarded follow-up query condensation, citation index checks, and Markdown/URL exfiltration guards:
 
 ```dotenv
-SYNTHESIZER_BACKEND=openai_compatible
+SYNTHESIZER_BACKEND=auto
 LLM_API_BASE_URL=https://api.openai.com/v1
 LLM_API_KEY=sk-...
 LLM_MODEL=gpt-4o-mini
 ```
 
-*(Note: `staging` and `production` enforce `https://`, non-loopback/non-private hosts, and credential-free base URLs to prevent SSRF.)*
+For self-hosted **in-VPC vLLM or Ollama** in `staging`/`production`, explicitly allowlist exact hostnames or RFC1918/ULA IPs/CIDRs (wildcards `*` and cloud metadata/link-local ranges stay unconditionally blocked):
+
+```dotenv
+LLM_API_BASE_URL=https://vllm.internal:8000/v1
+LLM_ALLOWED_PRIVATE_HOSTS=vllm.internal,10.20.0.0/16
+# Set true only when serving plain HTTP inside a trusted private network:
+LLM_ALLOW_INSECURE_PRIVATE_HTTP=false
+```
+
+*(Persisted `FORCE RLS` conversation history and turn feedback are exposed at `/api/v1/conversations`, with live OpenFGA `BatchCheck` re-verification on every load.)*
 
 </details>
 

@@ -352,7 +352,160 @@ def _parse_jwt_role_mapping_input(value: object) -> dict[str, str]:
     return result
 
 
-def _validate_and_enforce_llm_base_url(*, raw_url: str, environment: str) -> str:
+_FORBIDDEN_PRIVATE_ALLOWLIST_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("ff00::/8"),
+)
+_FORBIDDEN_METADATA_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+    }
+)
+_PRIVATE_HOST_LABEL_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _validate_private_host_entry(raw_entry: str) -> str:
+    cleaned = raw_entry.strip().lower().rstrip(".")
+    if not cleaned:
+        raise ValueError("LLM_ALLOWED_PRIVATE_HOSTS entries must be non-empty.")
+    if "*" in cleaned:
+        raise ValueError("Wildcard '*' is forbidden in LLM_ALLOWED_PRIVATE_HOSTS.")
+    if "://" in cleaned or "/" in cleaned:
+        # Allow CIDR notation only when parsing strictly as an IPv4/IPv6 network.
+        if "://" in cleaned:
+            raise ValueError(
+                f"LLM_ALLOWED_PRIVATE_HOSTS entry must not include a URL scheme: {raw_entry!r}."
+            )
+    if any(ch.isspace() for ch in cleaned) or "\x00" in cleaned:
+        raise ValueError("LLM_ALLOWED_PRIVATE_HOSTS entries must not contain whitespace or nulls.")
+    if "?" in cleaned or "#" in cleaned or "@" in cleaned:
+        raise ValueError(
+            f"LLM_ALLOWED_PRIVATE_HOSTS entry contains forbidden URL characters: {raw_entry!r}."
+        )
+
+    if "/" in cleaned:
+        try:
+            network = ipaddress.ip_network(cleaned, strict=False)
+        except ValueError as exc:
+            msg = f"Invalid CIDR entry in LLM_ALLOWED_PRIVATE_HOSTS: {raw_entry!r}."
+            raise ValueError(msg) from exc
+        if network.prefixlen == 0:
+            raise ValueError("Global /0 CIDR is forbidden in LLM_ALLOWED_PRIVATE_HOSTS.")
+        for forbidden in _FORBIDDEN_PRIVATE_ALLOWLIST_NETWORKS:
+            if network.version == forbidden.version and network.overlaps(forbidden):
+                msg = (
+                    f"LLM_ALLOWED_PRIVATE_HOSTS CIDR {raw_entry!r} overlaps forbidden "
+                    f"metadata/link-local/unspecified/multicast range {forbidden}."
+                )
+                raise ValueError(msg)
+        return str(network)
+
+    # Reject host:port syntax for non-IP hostnames (IPv6 literals contain colons).
+    try:
+        ip_obj = ipaddress.ip_address(cleaned)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        for forbidden in _FORBIDDEN_PRIVATE_ALLOWLIST_NETWORKS:
+            if ip_obj.version == forbidden.version and ip_obj in forbidden:
+                msg = (
+                    f"LLM_ALLOWED_PRIVATE_HOSTS IP {raw_entry!r} lies in forbidden "
+                    f"metadata/link-local/unspecified/multicast range {forbidden}."
+                )
+                raise ValueError(msg)
+        if ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_link_local:
+            msg = f"LLM_ALLOWED_PRIVATE_HOSTS IP {raw_entry!r} is forbidden."
+            raise ValueError(msg)
+        return str(ip_obj)
+
+    if ":" in cleaned:
+        msg = f"LLM_ALLOWED_PRIVATE_HOSTS entry must not include a port: {raw_entry!r}."
+        raise ValueError(msg)
+    if cleaned in _FORBIDDEN_METADATA_HOSTNAMES:
+        msg = f"Metadata hostname {raw_entry!r} is forbidden in LLM_ALLOWED_PRIVATE_HOSTS."
+        raise ValueError(msg)
+    if len(cleaned) > 253 or not all(
+        _PRIVATE_HOST_LABEL_PATTERN.fullmatch(label) for label in cleaned.split(".")
+    ):
+        msg = f"Invalid hostname in LLM_ALLOWED_PRIVATE_HOSTS: {raw_entry!r}."
+        raise ValueError(msg)
+    return cleaned
+
+
+def _parse_llm_allowed_private_hosts_input(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    raw_items: list[str]
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return ()
+        if stripped.startswith("["):
+            try:
+                decoded = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError("Malformed JSON array in LLM_ALLOWED_PRIVATE_HOSTS.") from exc
+            if not isinstance(decoded, list) or not all(isinstance(x, str) for x in decoded):
+                raise ValueError("LLM_ALLOWED_PRIVATE_HOSTS JSON array must contain strings.")
+            raw_items = [x.strip() for x in decoded if x.strip()]
+        else:
+            raw_items = [part.strip() for part in stripped.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        if not all(isinstance(x, str) for x in value):
+            raise ValueError("LLM_ALLOWED_PRIVATE_HOSTS sequence items must be strings.")
+        raw_items = [x.strip() for x in value if x.strip()]
+    else:
+        raise ValueError(
+            "LLM_ALLOWED_PRIVATE_HOSTS must be a comma-separated string, JSON array, or sequence."
+        )
+    return tuple(dict.fromkeys(_validate_private_host_entry(item) for item in raw_items))
+
+
+def _is_host_in_private_allowlist(hostname: str, allowlist: tuple[str, ...]) -> bool:
+    if not allowlist:
+        return False
+    host_lower = hostname.strip().lower().rstrip(".")
+    try:
+        ip_obj = ipaddress.ip_address(host_lower)
+    except ValueError:
+        ip_obj = None
+
+    for entry in allowlist:
+        if ip_obj is not None:
+            if "/" in entry:
+                try:
+                    network = ipaddress.ip_network(entry, strict=False)
+                except ValueError:
+                    continue
+                if ip_obj.version == network.version and ip_obj in network:
+                    return True
+            else:
+                try:
+                    entry_ip = ipaddress.ip_address(entry)
+                except ValueError:
+                    continue
+                if ip_obj == entry_ip:
+                    return True
+        elif host_lower == entry:
+            return True
+    return False
+
+
+def _validate_and_enforce_llm_base_url(
+    *,
+    raw_url: str,
+    environment: str,
+    allowed_private_hosts: tuple[str, ...] = (),
+    allow_insecure_private_http: bool = False,
+) -> str:
     cleaned = _validate_http_url(raw_url, field_name="LLM_API_BASE_URL")
     parsed = urlsplit(cleaned)
     if not parsed.hostname:
@@ -363,32 +516,54 @@ def _validate_and_enforce_llm_base_url(*, raw_url: str, environment: str) -> str
         raise ValueError("LLM_API_BASE_URL must not contain query parameters or URL fragments.")
 
     if environment in {"staging", "production"}:
-        _enforce_tls_in_deployed_envs(
-            url=cleaned,
-            environment=environment,
-            field_name="LLM_API_BASE_URL",
-        )
-        host_lower = parsed.hostname.strip().lower()
-        if host_lower in {"localhost", "metadata.google.internal"} or host_lower.endswith(
-            ".localhost"
-        ):
+        host_lower = parsed.hostname.strip().lower().rstrip(".")
+        if host_lower in _FORBIDDEN_METADATA_HOSTNAMES:
             msg = f"LLM_API_BASE_URL host {parsed.hostname!r} is forbidden in {environment!r}."
             raise ValueError(msg)
+
         try:
             ip_obj = ipaddress.ip_address(host_lower)
         except ValueError:
             ip_obj = None
-        if ip_obj is not None and (
-            ip_obj.is_loopback
-            or ip_obj.is_private
-            or ip_obj.is_link_local
-            or ip_obj.is_unspecified
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-        ):
+
+        if ip_obj is not None:
+            if (
+                ip_obj.is_link_local
+                or ip_obj.is_unspecified
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or any(
+                    ip_obj.version == forbidden.version and ip_obj in forbidden
+                    for forbidden in _FORBIDDEN_PRIVATE_ALLOWLIST_NETWORKS
+                )
+            ):
+                msg = (
+                    f"LLM_API_BASE_URL forbidden IP literal {parsed.hostname!r} is blocked "
+                    f"when ENVIRONMENT={environment!r}."
+                )
+                raise ValueError(msg)
+
+        host_allowlisted = _is_host_in_private_allowlist(host_lower, allowed_private_hosts)
+        if not host_allowlisted:
+            _enforce_tls_in_deployed_envs(
+                url=cleaned,
+                environment=environment,
+                field_name="LLM_API_BASE_URL",
+            )
+            if host_lower == "localhost" or host_lower.endswith(".localhost"):
+                msg = f"LLM_API_BASE_URL host {parsed.hostname!r} is forbidden in {environment!r}."
+                raise ValueError(msg)
+            if ip_obj is not None and (ip_obj.is_loopback or ip_obj.is_private):
+                msg = (
+                    f"LLM_API_BASE_URL non-public IP literal {parsed.hostname!r} is forbidden "
+                    f"when ENVIRONMENT={environment!r}."
+                )
+                raise ValueError(msg)
+        elif not cleaned.startswith("https://") and not allow_insecure_private_http:
             msg = (
-                f"LLM_API_BASE_URL non-public IP literal {parsed.hostname!r} is forbidden "
-                f"when ENVIRONMENT={environment!r}."
+                "LLM_API_BASE_URL must use https:// in "
+                f"{environment!r} unless LLM_ALLOW_INSECURE_PRIVATE_HTTP=true "
+                "is explicitly set for an allowlisted private host."
             )
             raise ValueError(msg)
 
@@ -473,14 +648,17 @@ class Settings(BaseSettings):
     query_tenant_max_concurrency: int = Field(default=2, ge=1, le=64)
     query_acquire_timeout_seconds: float = Field(default=2.0, gt=0.0, le=30.0)
 
-    # Phase 4A: Spotlighting answer synthesis, Redis session memory, PDF rendering & CORS
+    # Phase 4A / Item #4: LLM-first Spotlighting answer synthesis, private host allowlist,
+    # session memory, PDF rendering & CORS
     cors_allowed_origins: Annotated[tuple[str, ...] | None, NoDecode] = None
-    synthesizer_backend: Literal["extractive", "openai_compatible"] = "extractive"
+    synthesizer_backend: Literal["auto", "extractive", "openai_compatible"] = "auto"
     llm_api_base_url: str | None = None
     llm_api_key: SecretStr | None = None
     llm_model: str = "gpt-4o-mini"
     llm_timeout_seconds: float = Field(default=15.0, gt=0.0, le=60.0)
     llm_max_tokens: int = Field(default=512, ge=32, le=4096)
+    llm_allowed_private_hosts: Annotated[tuple[str, ...], NoDecode] = ()
+    llm_allow_insecure_private_http: bool = False
 
     redis_session_key_prefix: str = "sentinel:sessmem:v1:"
     redis_session_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
@@ -541,6 +719,13 @@ class Settings(BaseSettings):
         if self.jwt_secret_key is None or not self.jwt_secret_key.strip():
             raise ValueError("JWT_SECRET_KEY is required when AUTH_MODE='static'.")
         return self.jwt_secret_key
+
+    @property
+    def resolved_synthesizer_backend(self) -> Literal["extractive", "openai_compatible"]:
+        """Resolve 'auto' to openai_compatible when LLM_API_BASE_URL is configured."""
+        if self.synthesizer_backend == "auto":
+            return "openai_compatible" if self.llm_api_base_url is not None else "extractive"
+        return self.synthesizer_backend
 
     @property
     def effective_public_paths(self) -> frozenset[str]:
@@ -665,6 +850,11 @@ class Settings(BaseSettings):
         if "\x00" in value or any(ch.isspace() for ch in value) or len(value) > 256:
             raise ValueError("OIDC_CLIENT_ID must not contain whitespace or null bytes.")
         return value
+
+    @field_validator("llm_allowed_private_hosts", mode="before")
+    @classmethod
+    def validate_llm_allowed_private_hosts_before(cls, value: object) -> tuple[str, ...]:
+        return _parse_llm_allowed_private_hosts_input(value)
 
     @field_validator("llm_api_base_url", mode="before")
     @classmethod
@@ -936,26 +1126,40 @@ class Settings(BaseSettings):
             _validate_and_enforce_llm_base_url(
                 raw_url=self.llm_api_base_url,
                 environment=self.environment,
+                allowed_private_hosts=self.llm_allowed_private_hosts,
+                allow_insecure_private_http=self.llm_allow_insecure_private_http,
             )
 
-        if self.synthesizer_backend == "openai_compatible":
+        llm_host_allowlisted = False
+        if self.llm_api_base_url is not None:
+            parsed_llm = urlsplit(self.llm_api_base_url)
+            if parsed_llm.hostname:
+                llm_host_allowlisted = _is_host_in_private_allowlist(
+                    parsed_llm.hostname,
+                    self.llm_allowed_private_hosts,
+                )
+
+        if self.resolved_synthesizer_backend == "openai_compatible":
             if self.llm_api_base_url is None:
                 raise ValueError(
                     "LLM_API_BASE_URL is required when SYNTHESIZER_BACKEND='openai_compatible'."
                 )
             if self.environment in {"staging", "production"}:
                 if self.llm_api_key is None:
-                    msg = (
-                        "LLM_API_KEY is mandatory for openai_compatible synthesizer when "
-                        f"ENVIRONMENT={self.environment!r}."
+                    if not llm_host_allowlisted:
+                        msg = (
+                            "LLM_API_KEY is mandatory for openai_compatible synthesizer when "
+                            f"ENVIRONMENT={self.environment!r} unless the host is explicitly "
+                            "allowlisted via LLM_ALLOWED_PRIVATE_HOSTS."
+                        )
+                        raise ValueError(msg)
+                else:
+                    _validate_secret_strength(
+                        self.llm_api_key.get_secret_value(),
+                        field_name="LLM_API_KEY",
+                        environment=self.environment,
+                        min_bytes=20,
                     )
-                    raise ValueError(msg)
-                _validate_secret_strength(
-                    self.llm_api_key.get_secret_value(),
-                    field_name="LLM_API_KEY",
-                    environment=self.environment,
-                    min_bytes=20,
-                )
         elif self.llm_api_key is not None and self.environment in {"staging", "production"}:
             _validate_secret_strength(
                 self.llm_api_key.get_secret_value(),

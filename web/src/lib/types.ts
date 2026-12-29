@@ -60,6 +60,79 @@ export interface AnswerResponse {
   readonly spotlighting_applied: boolean;
   readonly synthesizer_model: string;
   readonly session_id: string | null;
+  readonly turn_id?: string | null;
+}
+
+export type TurnFeedbackRating = 1 | -1;
+
+export interface TurnFeedbackRead {
+  readonly turn_id: string;
+  readonly rating: TurnFeedbackRating;
+  readonly comment: string | null;
+  readonly updated_at: string;
+}
+
+export interface ConversationSummary {
+  readonly id: string;
+  readonly title: string;
+  readonly turn_count: number;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface ConversationTurnRead {
+  readonly id: string;
+  readonly turn_index: number;
+  readonly redacted_query: string;
+  readonly condensed_query: string | null;
+  readonly scrubbed_answer: string;
+  readonly citations: readonly GroundedCitation[];
+  readonly citation_map: Readonly<Record<string, CitationMapEntry>>;
+  readonly cache_hit: boolean;
+  readonly acl_scope_hash_prefix: string | null;
+  readonly confidence_refused: boolean;
+  readonly spotlighting_applied: boolean;
+  readonly synthesizer_model: string;
+  readonly access_revoked: boolean;
+  readonly feedback: TurnFeedbackRead | null;
+  readonly created_at: string;
+}
+
+export interface ConversationDetailResponse {
+  readonly id: string;
+  readonly title: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly turns: readonly ConversationTurnRead[];
+}
+
+export interface ConversationDeleteResponse {
+  readonly deleted: true;
+  readonly conversation_id: string;
+}
+
+export interface TurnFeedbackDeleteResponse {
+  readonly deleted: true;
+  readonly turn_id: string;
+}
+
+export interface AnswerStreamMetaEvent {
+  readonly citations: readonly GroundedCitation[];
+  readonly cache_hit: boolean;
+  readonly acl_scope_hash_prefix: string | null;
+  readonly confidence_refused: boolean;
+  readonly spotlighting_applied: boolean;
+  readonly synthesizer_model: string;
+  readonly session_id: string | null;
+}
+
+export interface AnswerStreamDeltaEvent {
+  readonly text: string;
+  readonly cited_indices: readonly number[];
+}
+
+export interface AnswerStreamErrorEvent {
+  readonly detail: string;
 }
 
 export interface DocumentRead {
@@ -314,6 +387,11 @@ export interface SessionTurnItem {
   readonly turnNumber: number;
   readonly query: string;
   readonly response: AnswerResponse;
+  readonly persistedTurnId?: string | null;
+  readonly isStreaming?: boolean;
+  readonly accessRevoked?: boolean;
+  readonly feedbackRating?: TurnFeedbackRating | null;
+  readonly feedbackComment?: string | null;
 }
 
 export interface DemoProbeScenario {

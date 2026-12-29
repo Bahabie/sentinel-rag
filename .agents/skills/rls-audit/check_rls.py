@@ -3,7 +3,7 @@
 
 Queries pg_class, pg_policies, pg_constraint, pg_index, pg_proc, pg_roles, and privilege
 functions to prove:
-  1. Every non-allowlisted relation is present in the exact 7-table tenant privilege matrix
+  1. Every non-allowlisted relation is present in the exact 13-table tenant privilege matrix
      and enforces tenant_id UUID NOT NULL, ENABLE RLS, and FORCE RLS.
   2. Every PRIMARY KEY, UNIQUE constraint, unique/partial-unique index, multi-column index,
      and non-anchor FOREIGN KEY is composite and leads with tenant_id.
@@ -39,6 +39,9 @@ EXPECTED_TENANT_PRIVILEGES: dict[str, frozenset[str]] = {
     "public.tenant_members": frozenset({"SELECT", "INSERT", "UPDATE", "DELETE"}),
     "public.tenant_groups": frozenset({"SELECT", "INSERT", "UPDATE", "DELETE"}),
     "public.tenant_group_members": frozenset({"SELECT", "INSERT", "DELETE"}),
+    "public.conversations": frozenset({"SELECT", "INSERT", "UPDATE", "DELETE"}),
+    "public.conversation_turns": frozenset({"SELECT", "INSERT", "DELETE"}),
+    "public.turn_feedback": frozenset({"SELECT", "INSERT", "UPDATE", "DELETE"}),
 }
 
 ALLOWED_SECURITY_DEFINER_FUNCTIONS: frozenset[str] = frozenset(

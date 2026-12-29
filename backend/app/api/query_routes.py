@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from typing import Annotated
+from collections.abc import AsyncIterator
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
 
 from backend.app.api.schemas import (
     AnswerRequest,
@@ -33,12 +36,19 @@ from backend.app.documents.ingestion_trigger import (
 )
 from backend.app.documents.pdf_renderer import BoundedPdfPageRenderer
 from backend.app.documents.staging import EncryptedStagingStore
-from backend.app.generation.service import AnswerService
+from backend.app.generation.condenser import QueryCondenser, build_query_condenser_from_settings
+from backend.app.generation.service import (
+    AnswerService,
+    AnswerStreamDelta,
+    AnswerStreamDone,
+    AnswerStreamMeta,
+)
 from backend.app.generation.synthesizer import (
     AnswerSynthesizer,
     SynthesisError,
     build_synthesizer_from_settings,
 )
+from backend.app.memory.conversation_store import ConversationStore
 from backend.app.memory.session_memory import SessionMemoryStore, SessionOwnershipError
 from backend.app.retrieval.expansion import ExpandedCitation
 from backend.app.retrieval.qdrant_store import EphemeralQdrantVectorIndexer, QdrantHybridStore
@@ -94,6 +104,7 @@ class QueryServiceRuntime:
         override_staging_store: EncryptedStagingStore | None = None,
         override_ingestion_trigger: IngestionTrigger | None = None,
         override_deletion_service: DocumentDeletionService | None = None,
+        override_conversation_store: ConversationStore | None = None,
     ) -> None:
         self._settings = settings
         self._service = override_service
@@ -108,6 +119,7 @@ class QueryServiceRuntime:
         self._staging_store = override_staging_store
         self._ingestion_trigger = override_ingestion_trigger
         self._deletion_service = override_deletion_service
+        self._conversation_store = override_conversation_store
 
         self._lock = asyncio.Lock()
         self._qdrant_store: QdrantHybridStore | None = None
@@ -115,6 +127,7 @@ class QueryServiceRuntime:
         self._semantic_cache: SemanticCacheService | None = None
         self._session_memory: SessionMemoryStore | None = None
         self._synthesizer: AnswerSynthesizer | None = None
+        self._query_condenser: QueryCondenser | None = None
 
     @property
     def settings(self) -> Settings:
@@ -210,8 +223,23 @@ class QueryServiceRuntime:
             self._service = service
             return service
 
+    async def get_or_init_conversation_store(self) -> ConversationStore:
+        """Lazily initialize or return the shared RLS-enforced ConversationStore."""
+        if self._conversation_store is not None:
+            return self._conversation_store
+        if self._answer_service is not None:
+            existing = self._answer_service.conversation_store
+            if isinstance(existing, ConversationStore):
+                self._conversation_store = existing
+                return existing
+        authorizer = await self.get_or_init_authorizer()
+        async with self._lock:
+            if self._conversation_store is None:
+                self._conversation_store = ConversationStore(authorizer=authorizer)
+            return self._conversation_store
+
     async def get_or_init_answer_service(self) -> AnswerService:
-        """Lazily initialize AnswerService wrapping GroundedQueryService, Spotlighting & Memory."""
+        """Lazily initialize AnswerService wrapping Retrieval, Spotlighting, Condenser & Memory."""
         if self._answer_service is not None:
             return self._answer_service
 
@@ -222,26 +250,33 @@ class QueryServiceRuntime:
 
             active = self.settings
             synthesizer: AnswerSynthesizer | None = None
+            query_condenser: QueryCondenser | None = None
             session_memory: SessionMemoryStore | None = None
             try:
                 synthesizer = build_synthesizer_from_settings(active)
+                query_condenser = build_query_condenser_from_settings(active)
+                svc_authz = self._authorizer or getattr(query_service, "_authorizer", None)
+                resolved_authz = svc_authz if isinstance(svc_authz, OpenFgaAuthorizer) else None
                 if active.redis_url is not None:
-                    svc_authz = self._authorizer or getattr(query_service, "_authorizer", None)
-                    resolved_authz = svc_authz if isinstance(svc_authz, OpenFgaAuthorizer) else None
                     session_memory = SessionMemoryStore.from_settings(
                         active.to_redis_settings(),
                         authorizer=resolved_authz,
                     )
+                if self._conversation_store is None:
+                    self._conversation_store = ConversationStore(authorizer=resolved_authz)
                 answer_service = AnswerService(
                     query_service=query_service,
                     synthesizer=synthesizer,
                     session_memory=session_memory,
+                    conversation_store=self._conversation_store,
+                    query_condenser=query_condenser,
                 )
             except BaseException:
-                await _close_all(synthesizer, session_memory)
+                await _close_all(synthesizer, query_condenser, session_memory)
                 raise
 
             self._synthesizer = synthesizer
+            self._query_condenser = query_condenser
             self._session_memory = session_memory
             self._answer_service = answer_service
             return answer_service
@@ -311,9 +346,17 @@ class QueryServiceRuntime:
         """Close all owned network clients and executors during FastAPI lifespan teardown."""
         to_close: list[object] = []
         if self._owns_answer_service:
-            to_close.extend([self._answer_service, self._synthesizer, self._session_memory])
+            to_close.extend(
+                [
+                    self._answer_service,
+                    self._synthesizer,
+                    self._query_condenser,
+                    self._session_memory,
+                ]
+            )
             self._answer_service = None
             self._synthesizer = None
+            self._query_condenser = None
             self._session_memory = None
         if self._owns_pdf_renderer and self._pdf_renderer is not None:
             to_close.append(self._pdf_renderer)
@@ -516,8 +559,30 @@ async def execute_grounded_answer(
         ) from None
 
     citation_models = [_to_citation_model(item) for item in outcome.citations]
+    return AnswerResponse(
+        answer=outcome.answer,
+        citations=citation_models,
+        citation_map=_build_citation_map(citation_models, outcome.cited_indices),
+        cache_hit=outcome.cache_hit,
+        acl_scope_hash_prefix=outcome.acl_scope_hash_prefix,
+        confidence_refused=outcome.confidence_refused,
+        spotlighting_applied=outcome.spotlighting_applied,
+        synthesizer_model=outcome.synthesizer_model,
+        session_id=outcome.session_id,
+        turn_id=outcome.turn_id,
+    )
+
+
+def _format_sse_event(event_name: str, payload: dict[str, Any]) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
+
+
+def _build_citation_map(
+    citation_models: list[GroundedCitation],
+    cited_indices: tuple[int, ...],
+) -> dict[str, CitationMapEntry]:
     citation_map: dict[str, CitationMapEntry] = {}
-    for idx in outcome.cited_indices:
+    for idx in cited_indices:
         if 1 <= idx <= len(citation_models):
             cit = citation_models[idx - 1]
             citation_map[str(idx)] = CitationMapEntry(
@@ -531,15 +596,120 @@ async def execute_grounded_answer(
                 bboxes=cit.bboxes,
                 rerank_score=cit.rerank_score,
             )
+    return citation_map
 
-    return AnswerResponse(
-        answer=outcome.answer,
-        citations=citation_models,
-        citation_map=citation_map,
-        cache_hit=outcome.cache_hit,
-        acl_scope_hash_prefix=outcome.acl_scope_hash_prefix,
-        confidence_refused=outcome.confidence_refused,
-        spotlighting_applied=outcome.spotlighting_applied,
-        synthesizer_model=outcome.synthesizer_model,
-        session_id=outcome.session_id,
+
+@query_router.post("/api/v1/answer/stream")
+async def stream_grounded_answer(
+    payload: AnswerRequest,
+    request: Request,
+    actor: Annotated[TenantContext, Depends(require_query_role)],
+    service: Annotated[AnswerService, Depends(get_answer_service)],
+) -> StreamingResponse:
+    """Stream sentence-buffered Spotlighting-verified grounded answers over SSE."""
+    raw_host = request.client.host if request.client is not None else None
+    client_ip = raw_host[:64] if isinstance(raw_host, str) and raw_host else None
+
+    # Pre-stream phase: run ownership, authz, retrieval & backpressure BEFORE returning 200 SSE.
+    try:
+        prepared = await service.prepare_answer_stream(
+            actor=actor,
+            query=payload.query,
+            top_k=payload.top_k,
+            rerank_top_n=payload.rerank_top_n,
+            use_cache=payload.use_cache,
+            session_id=payload.session_id,
+            ip_address=client_ip,
+        )
+    except InactiveTenantError:
+        raise
+    except SessionOwnershipError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Caller is not authorized to access the requested conversation session.",
+        ) from None
+    except QuerySaturatedError as exc:
+        logger.warning("Grounded answer stream rejected: concurrency gate saturated.")
+        raise HTTPException(
+            status_code=(
+                status.HTTP_429_TOO_MANY_REQUESTS
+                if exc.tenant_scoped
+                else status.HTTP_503_SERVICE_UNAVAILABLE
+            ),
+            detail="Grounded retrieval service is busy; retry shortly.",
+            headers={"Retry-After": "1"},
+        ) from None
+    except Exception as exc:
+        logger.error("Grounded answer stream preparation failed (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Grounded answer synthesis service is temporarily unavailable.",
+        ) from None
+
+    async def _event_generator() -> AsyncIterator[str]:
+        try:
+            async for event in service.stream_prepared(prepared):
+                if isinstance(event, AnswerStreamMeta):
+                    citation_models = [_to_citation_model(item) for item in event.citations]
+                    yield _format_sse_event(
+                        "meta",
+                        {
+                            "citations": [c.model_dump(mode="json") for c in citation_models],
+                            "cache_hit": event.cache_hit,
+                            "acl_scope_hash_prefix": event.acl_scope_hash_prefix,
+                            "confidence_refused": event.confidence_refused,
+                            "spotlighting_applied": event.spotlighting_applied,
+                            "synthesizer_model": event.synthesizer_model,
+                            "session_id": str(event.session_id) if event.session_id else None,
+                        },
+                    )
+                elif isinstance(event, AnswerStreamDelta):
+                    yield _format_sse_event(
+                        "delta",
+                        {
+                            "text": event.text,
+                            "cited_indices": list(event.cited_indices),
+                        },
+                    )
+                elif isinstance(event, AnswerStreamDone):
+                    outcome = event.outcome
+                    citation_models = [_to_citation_model(item) for item in outcome.citations]
+                    done_model = AnswerResponse(
+                        answer=outcome.answer,
+                        citations=citation_models,
+                        citation_map=_build_citation_map(citation_models, outcome.cited_indices),
+                        cache_hit=outcome.cache_hit,
+                        acl_scope_hash_prefix=outcome.acl_scope_hash_prefix,
+                        confidence_refused=outcome.confidence_refused,
+                        spotlighting_applied=outcome.spotlighting_applied,
+                        synthesizer_model=outcome.synthesizer_model,
+                        session_id=outcome.session_id,
+                        turn_id=outcome.turn_id,
+                    )
+                    yield _format_sse_event("done", done_model.model_dump(mode="json"))
+        except SessionOwnershipError:
+            yield _format_sse_event(
+                "error",
+                {"detail": "Caller is not authorized to access the requested session."},
+            )
+        except SynthesisError as exc:
+            logger.error("Grounded answer stream synthesis failed (%s).", type(exc).__name__)
+            yield _format_sse_event(
+                "error",
+                {"detail": "Grounded answer synthesis service is temporarily unavailable."},
+            )
+        except Exception as exc:
+            logger.error("Grounded answer stream failed (%s).", type(exc).__name__)
+            yield _format_sse_event(
+                "error",
+                {"detail": "Grounded answer synthesis service is temporarily unavailable."},
+            )
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
     )

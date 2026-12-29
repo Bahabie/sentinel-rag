@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/components/AuthProvider";
 import {
   DocumentLifecycleModal,
@@ -18,19 +18,26 @@ import { TopSecurityBar } from "@/components/TopSecurityBar";
 import {
   ApiClientError,
   createSessionUuid,
+  deleteConversation,
+  deleteTurnFeedback,
   fetchAuthorizedDocuments,
+  fetchConversationDetail,
+  fetchConversations,
   fetchTenantGroups,
   fetchTenantMembers,
-  submitAnswer,
+  streamAnswer,
+  submitTurnFeedback,
   toggleDemoAcl,
 } from "@/lib/api";
 import type {
   ActiveIdentity,
   AnswerResponse,
+  ConversationSummary,
   DocumentRead,
   SessionTurnItem,
   TenantGroupRead,
   TenantMemberRead,
+  TurnFeedbackRating,
   WorkbenchTheme,
 } from "@/lib/types";
 
@@ -79,9 +86,15 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
   const [lifecycleModal, setLifecycleModal] =
     useState<DocumentModalState | null>(null);
 
-  // Grounded Q&A & per-identity in-memory multi-turn session thread state
+  // Grounded Q&A, streaming abort control, persisted history & per-identity session state
   const [queryText, setQueryText] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const [conversations, setConversations] = useState<
+    readonly ConversationSummary[]
+  >([]);
+  const [conversationsLoading, setConversationsLoading] =
+    useState<boolean>(false);
   const [useCache, setUseCache] = useState<boolean>(true);
   const [sessionEnabled, setSessionEnabled] = useState<boolean>(true);
   const [sessionMap, setSessionMap] = useState<
@@ -249,7 +262,38 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     [],
   );
 
-  // Refresh authorized documents & tenant directory when active identity changes.
+  const loadConversationsForIdentity = useCallback(
+    async (identity: ActiveIdentity, options?: { signal?: AbortSignal }) => {
+      setConversationsLoading(true);
+      try {
+        const items = await fetchConversations(identity.access_token, {
+          limit: 50,
+          signal: options?.signal,
+        });
+        if (!options?.signal?.aborted) {
+          setConversations(items);
+        }
+      } catch {
+        if (!options?.signal?.aborted) {
+          setConversations([]);
+        }
+      } finally {
+        if (!options?.signal?.aborted) {
+          setConversationsLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  // Abort any in-flight SSE stream on unmount.
+  useEffect(() => {
+    return () => {
+      streamAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Refresh authorized documents, tenant directory & persisted history when identity changes.
   useEffect(() => {
     if (!activePersona || authStatus !== "ready") {
       return;
@@ -259,12 +303,16 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
       signal: controller.signal,
     });
     void loadTenantDirectory(activePersona);
+    void loadConversationsForIdentity(activePersona, {
+      signal: controller.signal,
+    });
     return () => controller.abort();
   }, [
     activePersona,
     authStatus,
     loadDocumentsForActivePersona,
     loadTenantDirectory,
+    loadConversationsForIdentity,
   ]);
 
   // Poll every 1.5s while any authorized document is pending or processing.
@@ -305,6 +353,9 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     if (personaKey === activePersona?.persona_key) {
       return;
     }
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    setIsSubmitting(false);
     selectDemoPersona(personaKey);
     // Reset cross-persona UI view state so unredacted mode or active PDF overlays never bleed across views.
     setUnredacted(false);
@@ -314,9 +365,13 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     setAclStatusNote(null);
     setLifecycleModal(null);
     setTenantModalOpen(false);
+    setConversations([]);
   };
 
   const handleResetSession = () => {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    setIsSubmitting(false);
     setSessionMap((prev) => ({
       ...prev,
       [activePersonaSessionKey]: { id: createSessionUuid(), turns: 0 },
@@ -331,6 +386,158 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     }));
     setActiveCitationIndex(null);
     setAnswerError(null);
+  };
+
+  const handleCancelStream = () => {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    setIsSubmitting(false);
+  };
+
+  const handleSelectConversation = async (conversationId: string) => {
+    if (!activePersona) {
+      return;
+    }
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    setIsSubmitting(false);
+    setAnswerError(null);
+    try {
+      const detail = await fetchConversationDetail(
+        activePersona.access_token,
+        conversationId,
+      );
+      const loadedTurns: SessionTurnItem[] = detail.turns.map((turn) => ({
+        turnId: turn.id,
+        persistedTurnId: turn.id,
+        turnNumber: turn.turn_index,
+        query: turn.redacted_query,
+        accessRevoked: turn.access_revoked,
+        feedbackRating: turn.feedback?.rating ?? null,
+        feedbackComment: turn.feedback?.comment ?? null,
+        response: {
+          answer: turn.scrubbed_answer,
+          citations: turn.citations,
+          citation_map: turn.citation_map,
+          cache_hit: turn.cache_hit,
+          acl_scope_hash_prefix: turn.acl_scope_hash_prefix,
+          confidence_refused: turn.confidence_refused,
+          spotlighting_applied: turn.spotlighting_applied,
+          synthesizer_model: turn.synthesizer_model,
+          session_id: detail.id,
+          turn_id: turn.id,
+        },
+      }));
+      const personaKey = activePersona.persona_key;
+      setSessionMap((prev) => ({
+        ...prev,
+        [personaKey]: { id: detail.id, turns: loadedTurns.length },
+      }));
+      setSessionThreads((prev) => ({
+        ...prev,
+        [personaKey]: loadedTurns,
+      }));
+      const lastTurn = loadedTurns[loadedTurns.length - 1] ?? null;
+      setFocusedTurnMap((prev) => ({
+        ...prev,
+        [personaKey]: lastTurn?.turnId ?? null,
+      }));
+      setSessionEnabled(true);
+      if (lastTurn && !lastTurn.accessRevoked && lastTurn.response.citations.length > 0) {
+        const firstMapped = lastTurn.response.citation_map["1"];
+        const firstIdx =
+          firstMapped &&
+          firstMapped.citation_index >= 1 &&
+          firstMapped.citation_index <= lastTurn.response.citations.length
+            ? firstMapped.citation_index - 1
+            : 0;
+        focusCitationOnViewer(
+          lastTurn.response,
+          firstIdx,
+          firstMapped?.page_no ?? null,
+        );
+      } else {
+        setActiveCitationIndex(null);
+      }
+    } catch (err: unknown) {
+      setAnswerError(
+        err instanceof ApiClientError
+          ? err.message
+          : "Unable to load selected conversation.",
+      );
+    }
+  };
+
+  const handleDeleteConversation = async (conversationId: string) => {
+    if (!activePersona) {
+      return;
+    }
+    try {
+      await deleteConversation(activePersona.access_token, conversationId);
+      setConversations((prev) => prev.filter((c) => c.id !== conversationId));
+      if (activeSession.id === conversationId) {
+        handleResetSession();
+      }
+    } catch (err: unknown) {
+      setAnswerError(
+        err instanceof ApiClientError
+          ? err.message
+          : "Unable to delete conversation.",
+      );
+    }
+  };
+
+  const handleSubmitFeedback = async (
+    persistedTurnId: string,
+    rating: TurnFeedbackRating | null,
+    comment?: string | null,
+  ) => {
+    if (!activePersona || !persistedTurnId || !activeSession.id) {
+      return;
+    }
+    const personaKey = activePersona.persona_key;
+    try {
+      if (rating === null) {
+        await deleteTurnFeedback(
+          activePersona.access_token,
+          activeSession.id,
+          persistedTurnId,
+        );
+        setSessionThreads((prev) => ({
+          ...prev,
+          [personaKey]: (prev[personaKey] ?? []).map((t) =>
+            t.persistedTurnId === persistedTurnId
+              ? { ...t, feedbackRating: null, feedbackComment: null }
+              : t,
+          ),
+        }));
+      } else {
+        const saved = await submitTurnFeedback(
+          activePersona.access_token,
+          activeSession.id,
+          persistedTurnId,
+          { rating, comment },
+        );
+        setSessionThreads((prev) => ({
+          ...prev,
+          [personaKey]: (prev[personaKey] ?? []).map((t) =>
+            t.persistedTurnId === persistedTurnId
+              ? {
+                  ...t,
+                  feedbackRating: saved.rating,
+                  feedbackComment: saved.comment,
+                }
+              : t,
+          ),
+        }));
+      }
+    } catch (err: unknown) {
+      setAnswerError(
+        err instanceof ApiClientError
+          ? err.message
+          : "Unable to save turn feedback.",
+      );
+    }
   };
 
   const handleTogglePartnerAcl = async () => {
@@ -451,6 +658,10 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
       return;
     }
 
+    streamAbortRef.current?.abort();
+    const abortController = new AbortController();
+    streamAbortRef.current = abortController;
+
     setIsSubmitting(true);
     setAnswerError(null);
 
@@ -458,68 +669,168 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     const effectiveSessionId = sessionEnabled
       ? activeSession.id || createSessionUuid()
       : null;
+    const localTurnId = createSessionUuid();
+    let placeholderInserted = false;
+
+    const upsertTurn = (updater: (existing: SessionTurnItem) => SessionTurnItem) => {
+      setSessionThreads((prev) => ({
+        ...prev,
+        [personaKey]: (prev[personaKey] ?? []).map((t) =>
+          t.turnId === localTurnId ? updater(t) : t,
+        ),
+      }));
+    };
 
     try {
-      const response = await submitAnswer(activePersona.access_token, {
-        query: rawQuery,
-        top_k: 20,
-        rerank_top_n: 5,
-        use_cache: useCache,
-        session_id: effectiveSessionId,
-      });
-
-      const turnId = createSessionUuid();
-      setSessionThreads((prev) => {
-        const existing = sessionEnabled ? (prev[personaKey] ?? []) : [];
-        const nextTurn: SessionTurnItem = {
-          turnId,
-          turnNumber: existing.length + 1,
+      let receivedDone = false;
+      await streamAnswer(
+        activePersona.access_token,
+        {
           query: rawQuery,
-          response,
-        };
-        return {
-          ...prev,
-          [personaKey]: [...existing, nextTurn],
-        };
-      });
-      setFocusedTurnMap((prev) => ({
-        ...prev,
-        [personaKey]: turnId,
-      }));
-      setQueryText("");
-
-      if (sessionEnabled && (response.session_id || effectiveSessionId)) {
-        const resolvedId =
-          response.session_id ?? effectiveSessionId ?? createSessionUuid();
-        setSessionMap((prev) => ({
-          ...prev,
-          [personaKey]: {
-            id: resolvedId,
-            turns: (prev[personaKey]?.turns ?? activeSession.turns) + 1,
+          top_k: 20,
+          rerank_top_n: 5,
+          use_cache: useCache,
+          session_id: effectiveSessionId,
+        },
+        {
+          onMeta: (meta) => {
+            placeholderInserted = true;
+            setSessionThreads((prev) => {
+              const existing = sessionEnabled ? (prev[personaKey] ?? []) : [];
+              const nextTurn: SessionTurnItem = {
+                turnId: localTurnId,
+                turnNumber: existing.length + 1,
+                query: rawQuery,
+                isStreaming: true,
+                response: {
+                  answer: "",
+                  citations: meta.citations,
+                  citation_map: {},
+                  cache_hit: meta.cache_hit,
+                  acl_scope_hash_prefix: meta.acl_scope_hash_prefix,
+                  confidence_refused: meta.confidence_refused,
+                  spotlighting_applied: meta.spotlighting_applied,
+                  synthesizer_model: meta.synthesizer_model,
+                  session_id: meta.session_id,
+                },
+              };
+              return {
+                ...prev,
+                [personaKey]: [...existing, nextTurn],
+              };
+            });
+            setFocusedTurnMap((prev) => ({
+              ...prev,
+              [personaKey]: localTurnId,
+            }));
+            setQueryText("");
           },
-        }));
-      }
+          onDelta: (delta) => {
+            upsertTurn((t) => ({
+              ...t,
+              response: {
+                ...t.response,
+                answer: `${t.response.answer}${delta.text}`,
+              },
+            }));
+          },
+          onDone: (finalResponse) => {
+            receivedDone = true;
+            if (!placeholderInserted) {
+              setSessionThreads((prev) => {
+                const existing = sessionEnabled ? (prev[personaKey] ?? []) : [];
+                const nextTurn: SessionTurnItem = {
+                  turnId: localTurnId,
+                  persistedTurnId: finalResponse.turn_id ?? null,
+                  turnNumber: existing.length + 1,
+                  query: rawQuery,
+                  isStreaming: false,
+                  response: finalResponse,
+                };
+                return {
+                  ...prev,
+                  [personaKey]: [...existing, nextTurn],
+                };
+              });
+              setFocusedTurnMap((prev) => ({
+                ...prev,
+                [personaKey]: localTurnId,
+              }));
+              setQueryText("");
+            } else {
+              upsertTurn((t) => ({
+                ...t,
+                persistedTurnId: finalResponse.turn_id ?? null,
+                isStreaming: false,
+                response: finalResponse,
+              }));
+            }
 
-      if (response.citations.length > 0) {
-        const firstMapped = response.citation_map["1"];
-        const firstIdx =
-          firstMapped &&
-          firstMapped.citation_index >= 1 &&
-          firstMapped.citation_index <= response.citations.length
-            ? firstMapped.citation_index - 1
-            : 0;
-        focusCitationOnViewer(response, firstIdx, firstMapped?.page_no ?? null);
-      } else {
-        setActiveCitationIndex(null);
+            if (sessionEnabled && (finalResponse.session_id || effectiveSessionId)) {
+              const resolvedId =
+                finalResponse.session_id ??
+                effectiveSessionId ??
+                createSessionUuid();
+              setSessionMap((prev) => ({
+                ...prev,
+                [personaKey]: {
+                  id: resolvedId,
+                  turns: (prev[personaKey]?.turns ?? activeSession.turns) + 1,
+                },
+              }));
+              void loadConversationsForIdentity(activePersona);
+            }
+
+            if (finalResponse.citations.length > 0) {
+              const firstMapped = finalResponse.citation_map["1"];
+              const firstIdx =
+                firstMapped &&
+                firstMapped.citation_index >= 1 &&
+                firstMapped.citation_index <= finalResponse.citations.length
+                  ? firstMapped.citation_index - 1
+                  : 0;
+              focusCitationOnViewer(
+                finalResponse,
+                firstIdx,
+                firstMapped?.page_no ?? null,
+              );
+            } else {
+              setActiveCitationIndex(null);
+            }
+          },
+          onError: (errEvt) => {
+            setAnswerError(errEvt.detail);
+            if (placeholderInserted) {
+              upsertTurn((t) => ({ ...t, isStreaming: false }));
+            }
+          },
+        },
+        { signal: abortController.signal },
+      );
+
+      if (!receivedDone && placeholderInserted) {
+        upsertTurn((t) => ({ ...t, isStreaming: false }));
       }
     } catch (err: unknown) {
+      if (
+        (err instanceof DOMException && err.name === "AbortError") ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        if (placeholderInserted) {
+          upsertTurn((t) => ({ ...t, isStreaming: false }));
+        }
+        return;
+      }
       if (err instanceof ApiClientError) {
         setAnswerError(err.message);
       } else {
         setAnswerError("Unexpected error while executing grounded answer.");
       }
     } finally {
-      setIsSubmitting(false);
+      if (streamAbortRef.current === abortController) {
+        streamAbortRef.current = null;
+        setIsSubmitting(false);
+      }
     }
   };
 
@@ -707,6 +1018,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
             onSubmitQuery={(override) => {
               void handleSubmitQuery(override);
             }}
+            onCancelStream={handleCancelStream}
             isSubmitting={isSubmitting}
             sessionEnabled={sessionEnabled}
             onToggleSessionEnabled={setSessionEnabled}
@@ -715,6 +1027,22 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
             onResetSession={handleResetSession}
             useCache={useCache}
             onToggleUseCache={setUseCache}
+            conversations={conversations}
+            conversationsLoading={conversationsLoading}
+            onRefreshConversations={() => {
+              if (activePersona) {
+                void loadConversationsForIdentity(activePersona);
+              }
+            }}
+            onSelectConversation={(convId) => {
+              void handleSelectConversation(convId);
+            }}
+            onDeleteConversation={(convId) => {
+              void handleDeleteConversation(convId);
+            }}
+            onSubmitFeedback={(turnId, rating, comment) => {
+              void handleSubmitFeedback(turnId, rating, comment);
+            }}
             sessionTurns={activeSessionTurns}
             focusedTurnId={activeTurn?.turnId ?? null}
             onFocusTurn={handleFocusTurn}

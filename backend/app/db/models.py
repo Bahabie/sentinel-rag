@@ -698,3 +698,204 @@ class TenantGroupMember(Base):
         ),
         Index("ix_tenant_group_members_tenant_member", "tenant_id", "member_id"),
     )
+
+
+class Conversation(Base):
+    """Tenant- and user-scoped persisted conversation header under FORCE RLS."""
+
+    __tablename__ = "conversations"
+
+    tenant_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "id", name="pk_conversations"),
+        ForeignKeyConstraint(
+            ["tenant_id"],
+            ["tenants.tenant_id"],
+            name="fk_conversations_tenant",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "user_id ~ '^[A-Za-z0-9._@-]{1,128}$'",
+            name="ck_conversations_user_id_fmt",
+        ),
+        Index(
+            "ix_conversations_tenant_user_updated",
+            "tenant_id",
+            "user_id",
+            "updated_at",
+        ),
+    )
+
+
+class ConversationTurnRecord(Base):
+    """Immutable PII-scrubbed grounded Q&A turn bound to cited document IDs for ACL re-check."""
+
+    __tablename__ = "conversation_turns"
+
+    tenant_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    conversation_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    turn_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    redacted_query: Mapped[str] = mapped_column(Text, nullable=False)
+    condensed_query: Mapped[str | None] = mapped_column(Text, nullable=True)
+    scrubbed_answer: Mapped[str] = mapped_column(Text, nullable=False)
+    cited_document_ids: Mapped[list[UUID]] = mapped_column(
+        ARRAY(PG_UUID(as_uuid=True)),
+        nullable=False,
+        server_default=text("'{}'::uuid[]"),
+    )
+    citation_snapshot: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=text("'[]'::jsonb"),
+    )
+    cache_hit: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("false"),
+    )
+    acl_scope_hash_prefix: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    confidence_refused: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("false"),
+    )
+    spotlighting_applied: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("true"),
+    )
+    synthesizer_model: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "id", name="pk_conversation_turns"),
+        UniqueConstraint(
+            "tenant_id",
+            "conversation_id",
+            "turn_index",
+            name="uq_conversation_turns_tenant_conv_idx",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id"],
+            ["tenants.tenant_id"],
+            name="fk_conversation_turns_tenant",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "conversation_id"],
+            ["conversations.tenant_id", "conversations.id"],
+            name="fk_conversation_turns_conversation",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "turn_index >= 1",
+            name="ck_conversation_turns_index_positive",
+        ),
+        CheckConstraint(
+            "user_id ~ '^[A-Za-z0-9._@-]{1,128}$'",
+            name="ck_conversation_turns_user_id_fmt",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(citation_snapshot) = 'array'",
+            name="ck_conversation_turns_citations_array",
+        ),
+        Index(
+            "ix_conversation_turns_tenant_conv_idx",
+            "tenant_id",
+            "conversation_id",
+            "turn_index",
+        ),
+        Index(
+            "ix_conversation_turns_tenant_user_created",
+            "tenant_id",
+            "user_id",
+            "created_at",
+        ),
+    )
+
+
+class TurnFeedback(Base):
+    """Per-user thumbs up/down feedback and optional PII-scrubbed comment on a grounded turn."""
+
+    __tablename__ = "turn_feedback"
+
+    tenant_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    conversation_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    turn_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    rating: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    comment: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "id", name="pk_turn_feedback"),
+        UniqueConstraint(
+            "tenant_id",
+            "turn_id",
+            "user_id",
+            name="uq_turn_feedback_tenant_turn_user",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id"],
+            ["tenants.tenant_id"],
+            name="fk_turn_feedback_tenant",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "conversation_id"],
+            ["conversations.tenant_id", "conversations.id"],
+            name="fk_turn_feedback_conversation",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "turn_id"],
+            ["conversation_turns.tenant_id", "conversation_turns.id"],
+            name="fk_turn_feedback_turn",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "rating IN (-1, 1)",
+            name="ck_turn_feedback_rating",
+        ),
+        CheckConstraint(
+            "user_id ~ '^[A-Za-z0-9._@-]{1,128}$'",
+            name="ck_turn_feedback_user_id_fmt",
+        ),
+        Index(
+            "ix_turn_feedback_tenant_conv",
+            "tenant_id",
+            "conversation_id",
+        ),
+    )

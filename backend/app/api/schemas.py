@@ -157,6 +157,7 @@ class AnswerResponse(BaseModel):
     spotlighting_applied: bool
     synthesizer_model: str
     session_id: UUID | None = None
+    turn_id: UUID | None = None
 
 
 class DocumentUploadResponse(BaseModel):
@@ -505,3 +506,97 @@ class TenantGroupMemberMutationResponse(BaseModel):
     member_id: UUID
     user_id: str
     action: Literal["added", "removed"]
+
+
+class TurnFeedbackRequest(BaseModel):
+    """Validated thumbs up/down feedback payload with optional PII-scrubbed comment."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    rating: Literal[-1, 1]
+    comment: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("comment")
+    @classmethod
+    def check_comment(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value:
+            raise ValueError("comment must not contain null bytes.")
+        cleaned = unicodedata.normalize("NFC", value).strip()
+        return cleaned if cleaned else None
+
+
+class TurnFeedbackResponse(BaseModel):
+    """Persisted turn feedback read/mutation response."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    turn_id: UUID
+    rating: Literal[-1, 1]
+    comment: str | None = None
+    updated_at: datetime
+
+
+class TurnFeedbackDeleteResponse(BaseModel):
+    """Outcome of clearing feedback on a conversation turn."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    deleted: Literal[True] = True
+    turn_id: UUID
+
+
+class ConversationSummaryRead(BaseModel):
+    """Caller-owned conversation list projection."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: UUID
+    title: str
+    turn_count: int = Field(ge=0)
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationTurnRead(BaseModel):
+    """Persisted turn after live OpenFGA BatchCheck + FORCE RLS filtering."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: UUID
+    turn_index: int = Field(ge=1)
+    redacted_query: str
+    condensed_query: str | None = None
+    scrubbed_answer: str
+    citations: list[GroundedCitation]
+    citation_map: dict[str, CitationMapEntry]
+    cache_hit: bool
+    acl_scope_hash_prefix: str | None = None
+    confidence_refused: bool
+    spotlighting_applied: bool
+    synthesizer_model: str
+    access_revoked: bool
+    feedback: TurnFeedbackResponse | None = None
+    created_at: datetime
+
+
+class ConversationDetailResponse(BaseModel):
+    """Full caller-owned conversation detail with live ACL-verified turns."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: UUID
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    turns: list[ConversationTurnRead]
+
+
+class ConversationDeleteResponse(BaseModel):
+    """Outcome of deleting a caller-owned conversation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    deleted: Literal[True] = True
+    conversation_id: UUID

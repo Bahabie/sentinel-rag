@@ -62,6 +62,17 @@ return "OK"
 """
 
 
+# KEYS[1] = owner_key, KEYS[2] = turns_key; ARGV[1] = user_hex
+_LUA_DELETE_SESSION = """
+local owner = redis.call("GET", KEYS[1])
+if owner and owner ~= ARGV[1] then
+    return "ERR_OWNER_MISMATCH"
+end
+redis.call("DEL", KEYS[1], KEYS[2])
+return "OK"
+"""
+
+
 class _RedisEvalClient(Protocol):
     """Typed protocol adapter for redis.asyncio EVAL scripting."""
 
@@ -549,6 +560,26 @@ class SessionMemoryStore:
                 "Caller is not authorized to modify the requested conversation session."
             )
         return new_turn
+
+    async def delete_session(
+        self,
+        *,
+        actor: TenantContext,
+        session_id: UUID,
+    ) -> bool:
+        """Delete a caller-owned session's Redis keys atomically; ignore Redis outages."""
+        owner_key, turns_key, user_hex = _derive_pure_hex_keys(
+            key_prefix=self._key_prefix,
+            actor=actor,
+            session_id=session_id,
+        )
+        eval_client = cast(_RedisEvalClient, self._client)
+        try:
+            res = await eval_client.eval(_LUA_DELETE_SESSION, 2, owner_key, turns_key, user_hex)
+            return _decode_redis_str(res) == "OK"
+        except RedisError as exc:
+            logger.warning("Redis session memory delete degraded (%s).", type(exc).__name__)
+            return False
 
     async def drop_keys_by_prefix(self) -> int:
         """Delete all Redis keys under this store's prefix (used in isolated canary teardowns)."""

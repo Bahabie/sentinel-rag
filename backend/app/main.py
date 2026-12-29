@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 
+from backend.app.api.conversation_routes import conversation_router
 from backend.app.api.demo_routes import demo_router
 from backend.app.api.document_routes import document_router
 from backend.app.api.query_routes import QueryServiceRuntime, query_router
@@ -23,6 +24,7 @@ from backend.app.documents.ingestion_trigger import IngestionTrigger
 from backend.app.documents.pdf_renderer import BoundedPdfPageRenderer
 from backend.app.documents.staging import EncryptedStagingStore
 from backend.app.generation.service import AnswerService
+from backend.app.memory.conversation_store import ConversationStore
 from backend.app.retrieval.query_service import GroundedQueryService
 from backend.app.security.auth import ZeroTrustJWTMiddleware
 from backend.app.security.oidc import OidcTokenVerifier
@@ -53,6 +55,7 @@ def create_app(
     staging_store: EncryptedStagingStore | None = None,
     ingestion_trigger: IngestionTrigger | None = None,
     deletion_service: DocumentDeletionService | None = None,
+    conversation_store: ConversationStore | None = None,
     oidc_verifier: OidcTokenVerifier | None = None,
     readiness_checker: Callable[[Settings], Awaitable[ReadinessResponse]] | None = None,
 ) -> FastAPI:
@@ -78,6 +81,7 @@ def create_app(
         override_staging_store=staging_store,
         override_ingestion_trigger=ingestion_trigger,
         override_deletion_service=deletion_service,
+        override_conversation_store=conversation_store,
     )
     application.state.readiness_checker = readiness_checker or check_readiness
     resolved_oidc_verifier: OidcTokenVerifier | None = oidc_verifier
@@ -134,6 +138,7 @@ def create_app(
 
     application.include_router(router)
     application.include_router(query_router)
+    application.include_router(conversation_router)
     application.include_router(document_router)
     application.include_router(tenant_router)
     if is_local_demo:

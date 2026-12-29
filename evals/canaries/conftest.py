@@ -37,12 +37,15 @@ from backend.app.core.config import (
 )
 from backend.app.db.models import (
     AuditLog,
+    Conversation,
+    ConversationTurnRecord,
     Document,
     DocumentChunk,
     DocumentTombstone,
     DocumentVersion,
     PiiVaultEntry,
     Tenant,
+    TurnFeedback,
 )
 from backend.app.db.session import dispose_runtime_engine
 from backend.app.documents import EncryptedDocumentArtifactStore
@@ -322,6 +325,11 @@ async def _teardown_isolated_stores(
                     .where(Document.tenant_id == tid)
                     .values(active_version_id=None, active_version_num=None, parent_id=None)
                 )
+                await cleanup.execute(delete(TurnFeedback).where(TurnFeedback.tenant_id == tid))
+                await cleanup.execute(
+                    delete(ConversationTurnRecord).where(ConversationTurnRecord.tenant_id == tid)
+                )
+                await cleanup.execute(delete(Conversation).where(Conversation.tenant_id == tid))
                 await cleanup.execute(delete(AuditLog).where(AuditLog.tenant_id == tid))
                 await cleanup.execute(delete(PiiVaultEntry).where(PiiVaultEntry.tenant_id == tid))
                 await cleanup.execute(

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -116,6 +117,17 @@ class AnswerSynthesizer(Protocol):
         """Synthesize a citation-backed answer strictly from spotlighted authorized passages."""
         ...
 
+    def synthesize_stream(
+        self,
+        *,
+        query: str,
+        citations: Sequence[ExpandedCitation],
+        spotlighted: SpotlightedContext,
+        prior_turns: Sequence[ConversationTurn] = (),
+    ) -> AsyncIterator[str]:
+        """Stream raw unverified text deltas to be checked by SentenceStreamVerifier."""
+        ...
+
 
 def _tokenize_keywords(text: str) -> set[str]:
     return {tok for tok in _WORD_TOKEN_RE.findall(text.casefold()) if tok not in _STOPWORDS}
@@ -130,6 +142,34 @@ def _strip_exfiltration_markup(text: str) -> str:
     return scrubbed
 
 
+def contains_spotlighting_leak(text: str, *, fence_nonce: str) -> bool:
+    """Return True if text leaks the per-request fence nonce, canary, or untrusted tags."""
+    lowered = text.casefold()
+    return (
+        fence_nonce.casefold() in lowered
+        or SYSTEM_PROMPT_CANARY_PHRASE.casefold() in lowered
+        or "untrusted_evidence_" in lowered
+        or "untrusted_history_" in lowered
+    )
+
+
+def filter_valid_citations(text: str, *, num_citations: int) -> tuple[str, list[int]]:
+    """Strip out-of-range [k] citation markers and return deduplicated valid 1-based indices."""
+    valid_indices: list[int] = []
+
+    def _filter_citation_tag(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        if 1 <= idx <= num_citations:
+            if idx not in valid_indices:
+                valid_indices.append(idx)
+            return f"[{idx}]"
+        return ""
+
+    sanitized = _INLINE_CITATION_RE.sub(_filter_citation_tag, text)
+    sanitized = re.sub(r"[ \t]{2,}", " ", sanitized).strip()
+    return sanitized, valid_indices
+
+
 def verify_synthesized_output(
     raw_output: str,
     *,
@@ -141,13 +181,7 @@ def verify_synthesized_output(
     if not cleaned or num_citations < 1:
         return SynthesizedDraft(answer=CANONICAL_REFUSAL_TEXT, cited_indices=(), refused=True)
 
-    lowered = cleaned.casefold()
-    if (
-        fence_nonce.casefold() in lowered
-        or SYSTEM_PROMPT_CANARY_PHRASE.casefold() in lowered
-        or "untrusted_evidence_" in lowered
-        or "untrusted_history_" in lowered
-    ):
+    if contains_spotlighting_leak(cleaned, fence_nonce=fence_nonce):
         logger.warning("Synthesized output triggered post-generation Spotlighting leak guard.")
         return SynthesizedDraft(answer=CANONICAL_REFUSAL_TEXT, cited_indices=(), refused=True)
 
@@ -159,18 +193,7 @@ def verify_synthesized_output(
         logger.warning("Synthesized output rejected by post-generation injection/exfil guard.")
         return SynthesizedDraft(answer=CANONICAL_REFUSAL_TEXT, cited_indices=(), refused=True)
 
-    valid_indices: list[int] = []
-
-    def _filter_citation_tag(match: re.Match[str]) -> str:
-        idx = int(match.group(1))
-        if 1 <= idx <= num_citations:
-            if idx not in valid_indices:
-                valid_indices.append(idx)
-            return f"[{idx}]"
-        return ""
-
-    sanitized_answer = _INLINE_CITATION_RE.sub(_filter_citation_tag, cleaned)
-    sanitized_answer = re.sub(r"[ \t]{2,}", " ", sanitized_answer).strip()
+    sanitized_answer, valid_indices = filter_valid_citations(cleaned, num_citations=num_citations)
     prose_without_tags = _INLINE_CITATION_RE.sub("", sanitized_answer)
     if (
         not valid_indices
@@ -199,17 +222,16 @@ class GroundedExtractiveSynthesizer:
         """Active deterministic synthesizer identifier."""
         return "deterministic-extractive-v1"
 
-    async def synthesize(
+    def _select_sentence_pieces(
         self,
         *,
         query: str,
         citations: Sequence[ExpandedCitation],
         spotlighted: SpotlightedContext,
         prior_turns: Sequence[ConversationTurn] = (),
-    ) -> SynthesizedDraft:
-        """Select clean factual sentences ranked by query overlap + rerank_score with [k] tags."""
+    ) -> list[str]:
         if not citations:
-            return SynthesizedDraft(answer=CANONICAL_REFUSAL_TEXT, cited_indices=(), refused=True)
+            return []
 
         query_terms = _tokenize_keywords(query)
         history_terms: set[str] = set()
@@ -234,7 +256,6 @@ class GroundedExtractiveSynthesizer:
                     if history_terms
                     else 0.0
                 )
-                # Prefer primary child span (span_pos == 0) + high rerank_score + query overlap
                 primary_bonus = 0.20 if span_pos == 0 else 0.0
                 score = (
                     (overlap * 1.5) + hist_overlap + float(citation.rerank_score) + primary_bonus
@@ -242,7 +263,7 @@ class GroundedExtractiveSynthesizer:
                 scored_candidates.append((score, idx, span_pos, span))
 
         if not scored_candidates:
-            return SynthesizedDraft(answer=CANONICAL_REFUSAL_TEXT, cited_indices=(), refused=True)
+            return []
 
         scored_candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
 
@@ -266,13 +287,48 @@ class GroundedExtractiveSynthesizer:
                 pieces.append(f"{body} [{citation_idx}]{punct}")
             else:
                 pieces.append(f"{trimmed} [{citation_idx}].")
+        return pieces
 
-        combined = " ".join(pieces)
+    async def synthesize(
+        self,
+        *,
+        query: str,
+        citations: Sequence[ExpandedCitation],
+        spotlighted: SpotlightedContext,
+        prior_turns: Sequence[ConversationTurn] = (),
+    ) -> SynthesizedDraft:
+        """Select clean factual sentences ranked by query overlap + rerank_score with [k] tags."""
+        pieces = self._select_sentence_pieces(
+            query=query,
+            citations=citations,
+            spotlighted=spotlighted,
+            prior_turns=prior_turns,
+        )
+        if not pieces:
+            return SynthesizedDraft(answer=CANONICAL_REFUSAL_TEXT, cited_indices=(), refused=True)
         return verify_synthesized_output(
-            combined,
+            " ".join(pieces),
             num_citations=len(citations),
             fence_nonce=spotlighted.fence_nonce,
         )
+
+    async def synthesize_stream(
+        self,
+        *,
+        query: str,
+        citations: Sequence[ExpandedCitation],
+        spotlighted: SpotlightedContext,
+        prior_turns: Sequence[ConversationTurn] = (),
+    ) -> AsyncIterator[str]:
+        """Yield formatted extractive sentences sequentially for uniform SSE streaming."""
+        pieces = self._select_sentence_pieces(
+            query=query,
+            citations=citations,
+            spotlighted=spotlighted,
+            prior_turns=prior_turns,
+        )
+        for idx, piece in enumerate(pieces):
+            yield piece if idx == 0 else f" {piece}"
 
     async def aclose(self) -> None:
         """No-op resource close for protocol symmetry."""
@@ -373,12 +429,87 @@ class OpenAICompatibleSynthesizer:
             fence_nonce=spotlighted.fence_nonce,
         )
 
+    async def synthesize_stream(
+        self,
+        *,
+        query: str,
+        citations: Sequence[ExpandedCitation],
+        spotlighted: SpotlightedContext,
+        prior_turns: Sequence[ConversationTurn] = (),
+    ) -> AsyncIterator[str]:
+        """Stream OpenAI-compatible SSE content deltas for sentence-buffered Spotlighting."""
+        _ = (query, prior_turns)
+        if not citations or not any(spotlighted.clean_extractive_spans_by_index.values()):
+            return
+
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        }
+        if self._api_key is not None:
+            raw_token = self._api_key.get_secret_value().strip()
+            if raw_token:
+                headers["Authorization"] = f"Bearer {raw_token}"
+
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "temperature": 0.0,
+            "max_tokens": self._max_tokens,
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": spotlighted.system_prompt},
+                {"role": "user", "content": spotlighted.datamarked_user_prompt},
+            ],
+        }
+
+        endpoint = f"{self._base_url}/chat/completions"
+        try:
+            async with self._client.stream(
+                "POST",
+                endpoint,
+                headers=headers,
+                json=payload,
+            ) as response:
+                if response.status_code != 200:
+                    logger.warning(
+                        "External LLM stream returned non-200 status (%d).",
+                        response.status_code,
+                    )
+                    raise SynthesisError("Answer synthesis service returned an upstream error.")
+
+                async for raw_line in response.aiter_lines():
+                    line = raw_line.strip()
+                    if not line or line.startswith(":") or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk_obj = json.loads(data_str)
+                        choices = chunk_obj.get("choices")
+                        if not isinstance(choices, list) or not choices:
+                            continue
+                        delta_obj = choices[0].get("delta")
+                        if not isinstance(delta_obj, dict):
+                            continue
+                        content_piece = delta_obj.get("content")
+                        if isinstance(content_piece, str) and content_piece:
+                            yield content_piece
+                    except (KeyError, IndexError, TypeError, ValueError):
+                        logger.warning("External LLM SSE chunk failed schema extraction.")
+                        raise SynthesisError(
+                            "Malformed stream chunk from answer synthesis provider."
+                        ) from None
+        except httpx.HTTPError as exc:
+            logger.warning("External LLM stream request failed (%s).", type(exc).__name__)
+            raise SynthesisError("Answer synthesis service is temporarily unavailable.") from None
+
 
 def build_synthesizer_from_settings(
     settings: Settings,
 ) -> GroundedExtractiveSynthesizer | OpenAICompatibleSynthesizer:
     """Instantiate the configured AnswerSynthesizer from explicit validated Settings."""
-    if settings.synthesizer_backend == "openai_compatible":
+    if settings.resolved_synthesizer_backend == "openai_compatible":
         if settings.llm_api_base_url is None:
             raise ValueError("LLM_API_BASE_URL is required for openai_compatible synthesizer.")
         return OpenAICompatibleSynthesizer(

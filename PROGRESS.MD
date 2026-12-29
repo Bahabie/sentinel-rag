@@ -221,7 +221,38 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
   - `docker compose --profile app config --quiet`: Passed.
 
 ## Next Concrete Step
-- Item #2 is complete and ready for review/commit. Proceed to Item #3 from `production_readiness_audit.md`.
+- Item #3 is complete and ready for review/commit. Proceed to Item #4 from `production_readiness_audit.md`: **LLM-first answers with streaming (SSE)**, query condensation, private-LLM-host allowlist, persisted conversation history, and feedback.
+
+### Phase 5C — Real Authentication (OIDC/JWKS) + Tenant & Member Management (Item #3) (Completed — 2026-12-29)
+- **Strict `AUTH_MODE=static|oidc`, Async JWKS Verifier & Claim Mapping (`backend/app/core/config.py`, `backend/app/security/{oidc,auth}.py`, `backend/app/api/{routes,schemas,demo_routes}.py`, `backend/app/main.py`, `backend/tests/test_oidc_auth.py`)**:
+  - Added `AUTH_MODE=static|oidc` (default `"static"` preserving local demo mode), `OIDC_*` discovery/JWKS/algorithm settings, `JWT_{TENANT_ID,USER_ID,ROLES}_CLAIM` + `JWT_ROLE_MAPPING`, and `TENANT_REQUIRE_MEMBER_RECORD`. `AUTH_MODE=oidc` permits asymmetric algorithms only (`RS*`/`ES*`/`EdDSA`), forbids `ENABLE_LOCAL_DEMO_ROUTES=true`, and enforces deployed-env `https://` + non-private-IP SSRF guards on discovery/JWKS URLs.
+  - Added `OidcTokenVerifier` using async `httpx` (`verify=True`, `follow_redirects=False`, `trust_env=False`) + `PyJWKSet` with TTL caching, single-flight refresh, rate-limited unknown-`kid` refresh, Auth0-style exact dotted claim lookup before dot-path traversal (`realm_access.roles`), and trailing-slash issuer parity.
+  - Added public `GET /api/v1/auth/config`, added `"PATCH"` to `CORSMiddleware` `allow_methods`, and added `Settings.require_jwt_secret_key()` across static callers and tests.
+- **10-Table `FORCE RLS` Schema (`0004`) & Zero-Extra-Round-Trip Suspension (`backend/app/db/{models,session}.py`, `backend/alembic/versions/0004_tenant_members_and_groups_rls.py`, `.agents/skills/rls-audit/check_rls.py`)**:
+  - Added `tenant_members`, `tenant_groups`, and `tenant_group_members` with composite `(tenant_id, id)` PKs, composite FKs (`ON DELETE RESTRICT`), `ENABLE` + `FORCE ROW LEVEL SECURITY`, owner policies, and least-privilege `app_user` grants (`CRUD` on members/groups; `SELECT, INSERT, DELETE` on edges).
+  - Kept `public.tenants` strictly `SELECT`-only for `app_user`. Folded a read-only `tenant_members.status` lookup into `bind_and_verify_tenant_session` so suspended members fail closed immediately (`403`) without an extra DB round-trip.
+  - Expanded `check_rls.py` privilege matrix from 7 to 10 tenant-scoped tables.
+- **OpenFGA Tenant/Group Helpers, Operator CLI & Demo Seeder (`backend/app/authz/service.py`, `backend/app/cli/tenants.py`, `scripts/seed_demo.py`)**:
+  - Added `grant_tenant_user_relation`, `revoke_tenant_user_relation`, `revoke_group_member`, `delete_group_tuples`, and `revoke_user_tenant_and_group_tuples`.
+  - Added operator control-plane CLI (`python -m backend.app.cli.tenants {create,suspend,activate,inspect}`) executing via `MIGRATION_DATABASE_URL` under transaction-local `set_config('app.tenant_id', :tid, true)`.
+  - Updated `scripts/seed_demo.py` to idempotently seed the 3 demo members, `falcon-engineering` group, and OpenFGA tenant/group tuples.
+- **Tenant, Member & Group Management API (`backend/app/api/tenant_routes.py`, `backend/app/api/schemas.py`, `backend/tests/test_tenant_management_api.py`)**:
+  - Implemented `GET /api/v1/tenant`, `GET/POST/PATCH/DELETE /api/v1/tenant/members`, `GET/POST/DELETE /api/v1/tenant/groups`, and `POST/DELETE /api/v1/tenant/groups/{group_id}/members/{member_id}` with advisory-lock last-active-admin `409` guards, pre-flushed `AuditLog`, and OpenFGA tuple revert-on-error.
+- **Next.js 15 OIDC PKCE Login & Tenant UI (`web/src/`)**:
+  - Added `web/src/lib/oidc.ts` (public SPA Authorization Code + PKCE `S256`; single-use `sentinel_pkce_tx` in `sessionStorage` deleted before exchange; Strict-Mode-safe dedup; zero tokens in storage/cookies), `AuthProvider.tsx`, `/auth/callback`, and `TenantManagementModal.tsx` (Overview/Members/Groups).
+  - Migrated workbench components to mode-agnostic `ActiveIdentity`, added SSO Sign-In screen when `auth_mode === "oidc"` and unauthenticated, kept demo persona switcher & 0-ms ACL toggle in demo mode, and populated Document Share suggestions from live tenant members and groups.
+- **Compose, CI & ADR (`docker-compose.yml`, `.env.example`, `.github/workflows/ci.yml`, `README.md`, `docs/decisions/ADR-010-oidc-jwks-and-tenant-management.md`)**:
+  - Passed optional `AUTH_MODE` / `OIDC_*` / `JWT_*_CLAIM` env vars to `backend`, added `test_oidc_auth.py` and `test_tenant_management_api.py` to CI offline tests, authored `ADR-010`, and documented OIDC + CLI setup in `README.md`.
+- **Verification (2026-12-29)**:
+  - `uv run alembic -c backend/alembic.ini upgrade head && downgrade 0003_pii_vault_tombstones_rls && upgrade head`: Passed.
+  - `uv run python .agents/skills/rls-audit/check_rls.py`: Passed (`10` tenant-scoped tables).
+  - `uv run ruff check . && uv run ruff format --check . && uv run mypy backend/app worker/app evals/canaries evals/ablation loadtests`: Passed (`164` files formatted, `0` issues in `100` source files).
+  - `! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'`: Passed.
+  - `docker compose --profile app config --quiet`: Passed.
+  - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest backend/tests worker/tests -q`: `195 passed, 1 skipped` (opt-in live Hatchet E2E). Note: local `.env` sets `ENABLE_LOCAL_DEMO_ROUTES=true`, so full suite runs with `ENABLE_LOCAL_DEMO_ROUTES=false`.
+  - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest evals/canaries/ -q`: `8 passed`.
+  - `uv run python scripts/seed_demo.py`: Exited `0` (all 4 demo PDFs, members, `falcon-engineering` group, and OpenFGA tuples seeded).
+  - `pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build`: Passed (zero errors/warnings).
 
 ### Phase 5B — Automatic Fail-Closed Compose Demo Seeding (Completed — 2026-12-29)
 - **Deterministic, Fast-Path Idempotent Seeder (`scripts/seed_demo.py`, `deploy/demo/seed-if-enabled.sh`, `backend/tests/test_demo_seed.py`)**:

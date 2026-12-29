@@ -559,3 +559,142 @@ class DocumentTombstone(Base):
         Index("ix_document_tombstones_tenant_purge_after", "tenant_id", "purge_after"),
         Index("ix_document_tombstones_tenant_deleted_at", "tenant_id", "deleted_at"),
     )
+
+
+class TenantMember(Base):
+    """Tenant-scoped member directory supporting 0-ms suspension and admin RBAC/ReBAC."""
+
+    __tablename__ = "tenant_members"
+
+    tenant_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    roles: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=text("'active'"),
+    )
+    invited_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "id", name="pk_tenant_members"),
+        UniqueConstraint("tenant_id", "user_id", name="uq_tenant_members_tenant_user"),
+        ForeignKeyConstraint(
+            ["tenant_id"],
+            ["tenants.tenant_id"],
+            name="fk_tenant_members_tenant",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "user_id ~ '^[A-Za-z0-9._@-]{1,128}$'",
+            name="ck_tenant_members_user_id_fmt",
+        ),
+        CheckConstraint(
+            "status IN ('invited', 'active', 'suspended')",
+            name="ck_tenant_members_status",
+        ),
+        CheckConstraint(
+            "cardinality(roles) >= 1",
+            name="ck_tenant_members_roles_nonempty",
+        ),
+        Index("ix_tenant_members_tenant_status", "tenant_id", "status"),
+    )
+
+
+class TenantGroup(Base):
+    """Tenant-scoped group registry synchronized with OpenFGA group:<tid>/<group_id>."""
+
+    __tablename__ = "tenant_groups"
+
+    tenant_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    group_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "id", name="pk_tenant_groups"),
+        UniqueConstraint("tenant_id", "group_id", name="uq_tenant_groups_tenant_group_id"),
+        ForeignKeyConstraint(
+            ["tenant_id"],
+            ["tenants.tenant_id"],
+            name="fk_tenant_groups_tenant",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "group_id ~ '^[A-Za-z0-9._-]{1,128}$'",
+            name="ck_tenant_groups_group_id_fmt",
+        ),
+        Index("ix_tenant_groups_tenant_created", "tenant_id", "created_at"),
+    )
+
+
+class TenantGroupMember(Base):
+    """Tenant-scoped group membership edge synchronized with OpenFGA member tuples."""
+
+    __tablename__ = "tenant_group_members"
+
+    tenant_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    group_ref_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    member_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    added_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "id", name="pk_tenant_group_members"),
+        UniqueConstraint(
+            "tenant_id",
+            "group_ref_id",
+            "member_id",
+            name="uq_tenant_group_members_tenant_group_member",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id"],
+            ["tenants.tenant_id"],
+            name="fk_tenant_group_members_tenant",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "group_ref_id"],
+            ["tenant_groups.tenant_id", "tenant_groups.id"],
+            name="fk_tenant_group_members_group",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "member_id"],
+            ["tenant_members.tenant_id", "tenant_members.id"],
+            name="fk_tenant_group_members_member",
+            ondelete="RESTRICT",
+        ),
+        Index("ix_tenant_group_members_tenant_member", "tenant_id", "member_id"),
+    )

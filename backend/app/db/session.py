@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session, SessionTransaction
 from sqlalchemy.pool import NullPool
 
 from backend.app.core.config import Settings, get_settings
-from backend.app.security.context import NIL_UUID, get_tenant_context
+from backend.app.security.context import NIL_UUID, _tenant_context_var, get_tenant_context
 
 
 class TenantIsolationError(RuntimeError):
@@ -77,6 +77,9 @@ async def bind_and_verify_tenant_session(
     session: AsyncSession,
     tenant_id: UUID,
     expected_db_user: str,
+    *,
+    actor_user_id: str | None = None,
+    require_member_record: bool = False,
 ) -> None:
     """Set transaction-local app.tenant_id and verify active tenant, GUC, and least-privilege role.
 
@@ -108,11 +111,16 @@ async def bind_and_verify_tenant_session(
             "    WHERE t.tenant_id = :tenant_uuid "
             "      AND t.id = :tenant_uuid "
             "      AND t.is_active = true"
-            ") AS tenant_is_active "
+            ") AS tenant_is_active, "
+            "("
+            "    SELECT m.status FROM public.tenant_members m "
+            "    WHERE m.tenant_id = :tenant_uuid "
+            "      AND m.user_id = :actor_user_id"
+            ") AS member_status "
             "FROM pg_roles "
             "WHERE rolname = current_user"
         ),
-        {"tenant_uuid": tenant_id},
+        {"tenant_uuid": tenant_id, "actor_user_id": actor_user_id or ""},
     )
     row = verification.one()
 
@@ -132,6 +140,11 @@ async def bind_and_verify_tenant_session(
         raise InactiveTenantError(
             f"Tenant {tenant_id_str} is not provisioned or is currently suspended."
         )
+    if actor_user_id is not None:
+        if row.member_status == "suspended":
+            raise InactiveTenantError("Member access is suspended for this tenant.")
+        if row.member_status is None and require_member_record:
+            raise InactiveTenantError("Caller is not an active member of this tenant.")
 
 
 @asynccontextmanager
@@ -139,12 +152,25 @@ async def tenant_scoped_session(
     tenant_id: UUID,
     session_factory: async_sessionmaker[AsyncSession] | None = None,
     expected_db_user: str | None = None,
+    *,
+    actor_user_id: str | None = None,
+    require_member_record: bool | None = None,
 ) -> AsyncIterator[AsyncSession]:
     """Open an explicit transaction, bind and verify app.tenant_id, and yield AsyncSession."""
     settings = get_settings()
     factory = session_factory or get_session_factory()
     target_user = (
         expected_db_user if expected_db_user is not None else settings.expected_app_db_user
+    )
+    resolved_actor_id = actor_user_id
+    if resolved_actor_id is None:
+        active_ctx = _tenant_context_var.get()
+        if active_ctx is not None and active_ctx.tenant_id == tenant_id:
+            resolved_actor_id = active_ctx.user_id
+    effective_require_member = (
+        require_member_record
+        if require_member_record is not None
+        else settings.tenant_require_member_record
     )
 
     async with factory() as session:
@@ -178,6 +204,8 @@ async def tenant_scoped_session(
                 session=session,
                 tenant_id=tenant_id,
                 expected_db_user=target_user,
+                actor_user_id=resolved_actor_id,
+                require_member_record=effective_require_member,
             )
             try:
                 yield session

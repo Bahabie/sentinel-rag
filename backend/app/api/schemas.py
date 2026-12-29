@@ -254,6 +254,29 @@ class DocumentShareGrantRequest(BaseModel):
         return self
 
 
+class OidcPublicConfig(BaseModel):
+    """Non-secret OIDC public client parameters for browser Authorization Code + PKCE login."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    issuer: str
+    authorization_endpoint: str | None = None
+    token_endpoint: str | None = None
+    end_session_endpoint: str | None = None
+    client_id: str | None = None
+    scopes: str
+
+
+class AuthConfigResponse(BaseModel):
+    """Public authentication mode discovery payload for the web frontend."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    auth_mode: Literal["static", "oidc"]
+    demo_mode_enabled: bool
+    oidc: OidcPublicConfig | None = None
+
+
 class DocumentShareMutationResponse(BaseModel):
     """Outcome of granting or revoking an OpenFGA document share tuple."""
 
@@ -265,3 +288,220 @@ class DocumentShareMutationResponse(BaseModel):
     principal_id: str
     relation: Literal["viewer", "editor", "owner"]
     action: Literal["granted", "revoked"]
+
+
+ALLOWED_ASSIGNABLE_ROLES: frozenset[str] = frozenset(
+    {
+        "reader",
+        "analyst",
+        "editor",
+        "reviewer",
+        "pii_officer",
+        "compliance_officer",
+        "dpo",
+        "admin",
+    }
+)
+
+
+def _validate_assignable_roles(raw_roles: list[str]) -> list[str]:
+    if not raw_roles:
+        raise ValueError("roles must contain at least one role.")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for role in raw_roles:
+        cleaned = role.strip()
+        if cleaned not in ALLOWED_ASSIGNABLE_ROLES:
+            msg = f"Unsupported role {role!r}; allowed: {sorted(ALLOWED_ASSIGNABLE_ROLES)}."
+            raise ValueError(msg)
+        if cleaned not in seen:
+            seen.add(cleaned)
+            deduped.append(cleaned)
+    return deduped
+
+
+class TenantSummaryResponse(BaseModel):
+    """Current tenant directory metadata and scoped counts."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: UUID
+    slug: str
+    name: str
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+    member_count: int = Field(ge=0)
+    active_member_count: int = Field(ge=0)
+    group_count: int = Field(ge=0)
+    document_count: int = Field(ge=0)
+    caller_is_admin: bool
+
+
+class TenantMemberRead(BaseModel):
+    """Read projection for a tenant directory member."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: UUID
+    tenant_id: UUID
+    user_id: str
+    display_name: str
+    email: str | None = None
+    roles: list[str]
+    status: Literal["invited", "active", "suspended"]
+    invited_by: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class TenantMemberCreateRequest(BaseModel):
+    """Admin request to add or invite a tenant member."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    user_id: str = Field(..., min_length=1, max_length=128)
+    display_name: str = Field(..., min_length=1, max_length=255)
+    email: str | None = Field(default=None, max_length=255)
+    roles: list[str]
+    status: Literal["invited", "active"] = "active"
+
+    @field_validator("user_id")
+    @classmethod
+    def check_user_id(cls, value: str) -> str:
+        try:
+            return validate_actor_id(value.strip(), field_name="user_id")
+        except AuthzIdentifierError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("display_name")
+    @classmethod
+    def check_display_name(cls, value: str) -> str:
+        cleaned = unicodedata.normalize("NFC", value).strip()
+        if not cleaned or "\x00" in cleaned:
+            raise ValueError("display_name must be non-empty without null bytes.")
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def check_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if "\x00" in cleaned or any(ch.isspace() for ch in cleaned):
+            raise ValueError("email must not contain whitespace or null bytes.")
+        return cleaned
+
+    @field_validator("roles")
+    @classmethod
+    def check_roles(cls, value: list[str]) -> list[str]:
+        return _validate_assignable_roles(value)
+
+
+class TenantMemberUpdateRequest(BaseModel):
+    """Admin request to update a tenant member's display name, roles, or status."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    display_name: str | None = Field(default=None, min_length=1, max_length=255)
+    roles: list[str] | None = None
+    status: Literal["invited", "active", "suspended"] | None = None
+
+    @field_validator("display_name")
+    @classmethod
+    def check_optional_display_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = unicodedata.normalize("NFC", value).strip()
+        if not cleaned or "\x00" in cleaned:
+            raise ValueError("display_name must be non-empty without null bytes.")
+        return cleaned
+
+    @field_validator("roles")
+    @classmethod
+    def check_optional_roles(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _validate_assignable_roles(value)
+
+    @model_validator(mode="after")
+    def require_at_least_one_field(self) -> TenantMemberUpdateRequest:
+        if self.display_name is None and self.roles is None and self.status is None:
+            raise ValueError("At least one field (display_name, roles, status) must be provided.")
+        return self
+
+
+class TenantMemberDeleteResponse(BaseModel):
+    """Outcome of removing a member from the tenant directory and OpenFGA."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    deleted: Literal[True] = True
+    member_id: UUID
+    user_id: str
+
+
+class TenantGroupRead(BaseModel):
+    """Read projection for a tenant group and its direct members."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: UUID
+    tenant_id: UUID
+    group_id: str
+    name: str
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+    member_ids: list[UUID]
+    member_user_ids: list[str]
+
+
+class TenantGroupCreateRequest(BaseModel):
+    """Admin request to create an intra-tenant group synchronized with OpenFGA."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    group_id: str = Field(..., min_length=1, max_length=128)
+    name: str = Field(..., min_length=1, max_length=255)
+
+    @field_validator("group_id")
+    @classmethod
+    def check_group_id(cls, value: str) -> str:
+        try:
+            return validate_group_id(value.strip(), field_name="group_id")
+        except AuthzIdentifierError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("name")
+    @classmethod
+    def check_group_name(cls, value: str) -> str:
+        cleaned = unicodedata.normalize("NFC", value).strip()
+        if not cleaned or "\x00" in cleaned:
+            raise ValueError("Group name must be non-empty without null bytes.")
+        return cleaned
+
+
+class TenantGroupDeleteResponse(BaseModel):
+    """Outcome of deleting a tenant group and purging its OpenFGA tuples."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    deleted: Literal[True] = True
+    group_row_id: UUID
+    group_id: str
+    external_cleanup_complete: bool
+
+
+class TenantGroupMemberMutationResponse(BaseModel):
+    """Outcome of adding or removing a member from a tenant group."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    group_id: UUID
+    group_slug: str
+    member_id: UUID
+    user_id: str
+    action: Literal["added", "removed"]

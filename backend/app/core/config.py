@@ -24,11 +24,8 @@ REDIS_KEY_PREFIX_PATTERN = re.compile(r"^[A-Za-z0-9:_-]{3,128}$")
 PROMPT_VERSION_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 ULID_PATTERN = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
 
-ALLOWED_JWT_ALGORITHMS: frozenset[str] = frozenset(
+ALLOWED_ASYMMETRIC_JWT_ALGORITHMS: frozenset[str] = frozenset(
     {
-        "HS256",
-        "HS384",
-        "HS512",
         "RS256",
         "RS384",
         "RS512",
@@ -38,6 +35,17 @@ ALLOWED_JWT_ALGORITHMS: frozenset[str] = frozenset(
         "EdDSA",
     }
 )
+
+ALLOWED_JWT_ALGORITHMS: frozenset[str] = ALLOWED_ASYMMETRIC_JWT_ALGORITHMS | frozenset(
+    {
+        "HS256",
+        "HS384",
+        "HS512",
+    }
+)
+
+_CLAIM_NAME_PATTERN = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
+_CONFIG_ROLE_PATTERN = re.compile(r"^[A-Za-z0-9:_-]{1,64}$")
 
 HMAC_MIN_KEY_BYTES: dict[str, int] = {
     "HS256": 32,
@@ -231,6 +239,119 @@ def _parse_cors_origins_input(value: object) -> tuple[str, ...] | None:
     return tuple(dict.fromkeys(_validate_cors_origin_item(item) for item in raw_items))
 
 
+def _validate_and_enforce_oidc_url(*, raw_url: str, environment: str, field_name: str) -> str:
+    cleaned = _validate_http_url(raw_url, field_name=field_name)
+    parsed = urlsplit(cleaned)
+    if not parsed.hostname:
+        msg = f"{field_name} must include a valid hostname."
+        raise ValueError(msg)
+    if parsed.username is not None or parsed.password is not None:
+        msg = f"{field_name} must not embed username or password credentials."
+        raise ValueError(msg)
+    if parsed.query or parsed.fragment:
+        msg = f"{field_name} must not contain query parameters or URL fragments."
+        raise ValueError(msg)
+
+    if environment in {"staging", "production"}:
+        _enforce_tls_in_deployed_envs(
+            url=cleaned,
+            environment=environment,
+            field_name=field_name,
+        )
+        host_lower = parsed.hostname.strip().lower()
+        if host_lower in {"localhost", "metadata.google.internal"} or host_lower.endswith(
+            ".localhost"
+        ):
+            msg = f"{field_name} host {parsed.hostname!r} is forbidden in {environment!r}."
+            raise ValueError(msg)
+        try:
+            ip_obj = ipaddress.ip_address(host_lower)
+        except ValueError:
+            ip_obj = None
+        if ip_obj is not None and (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_unspecified
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+        ):
+            msg = (
+                f"{field_name} non-public IP literal {parsed.hostname!r} is forbidden "
+                f"when ENVIRONMENT={environment!r}."
+            )
+            raise ValueError(msg)
+
+    return cleaned
+
+
+def _parse_oidc_algorithms_input(value: object) -> tuple[str, ...]:
+    raw_items: list[str]
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("OIDC_ALLOWED_ALGORITHMS must contain at least one algorithm.")
+        if stripped.startswith("["):
+            try:
+                decoded = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError("Malformed JSON array in OIDC_ALLOWED_ALGORITHMS.") from exc
+            if not isinstance(decoded, list) or not all(isinstance(x, str) for x in decoded):
+                raise ValueError("OIDC_ALLOWED_ALGORITHMS JSON array must contain strings.")
+            raw_items = [x.strip() for x in decoded if x.strip()]
+        else:
+            raw_items = [part.strip() for part in stripped.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        if not all(isinstance(x, str) for x in value):
+            raise ValueError("OIDC_ALLOWED_ALGORITHMS sequence items must be strings.")
+        raw_items = [x.strip() for x in value if x.strip()]
+    else:
+        raise ValueError("OIDC_ALLOWED_ALGORITHMS must be a comma-separated string or sequence.")
+
+    if not raw_items:
+        raise ValueError("OIDC_ALLOWED_ALGORITHMS must contain at least one algorithm.")
+    normalized = tuple(dict.fromkeys(raw_items))
+    invalid = [alg for alg in normalized if alg not in ALLOWED_ASYMMETRIC_JWT_ALGORITHMS]
+    if invalid:
+        msg = (
+            "OIDC_ALLOWED_ALGORITHMS permits asymmetric algorithms only "
+            f"{sorted(ALLOWED_ASYMMETRIC_JWT_ALGORITHMS)}; forbidden: {invalid}."
+        )
+        raise ValueError(msg)
+    return normalized
+
+
+def _parse_jwt_role_mapping_input(value: object) -> dict[str, str]:
+    if value is None:
+        return {}
+    raw_dict: dict[object, object]
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return {}
+        try:
+            decoded = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Malformed JSON object in JWT_ROLE_MAPPING.") from exc
+        if not isinstance(decoded, dict):
+            raise ValueError("JWT_ROLE_MAPPING must be a JSON object.")
+        raw_dict = decoded
+    elif isinstance(value, dict):
+        raw_dict = value
+    else:
+        raise ValueError("JWT_ROLE_MAPPING must be a JSON object string or dict.")
+
+    result: dict[str, str] = {}
+    for k, v in raw_dict.items():
+        if not isinstance(k, str) or not k.strip() or "\x00" in k:
+            raise ValueError("JWT_ROLE_MAPPING keys must be non-empty strings without nulls.")
+        if not isinstance(v, str) or _CONFIG_ROLE_PATTERN.fullmatch(v.strip()) is None:
+            msg = f"JWT_ROLE_MAPPING target role {v!r} does not match valid role pattern."
+            raise ValueError(msg)
+        result[k.strip()] = v.strip()
+    return result
+
+
 def _validate_and_enforce_llm_base_url(*, raw_url: str, environment: str) -> str:
     cleaned = _validate_http_url(raw_url, field_name="LLM_API_BASE_URL")
     parsed = urlsplit(cleaned)
@@ -289,11 +410,32 @@ class Settings(BaseSettings):
     migration_database_url: str
     expected_app_db_user: str = "app_user"
 
-    jwt_secret_key: str
+    auth_mode: Literal["static", "oidc"] = "static"
+    jwt_secret_key: str | None = None
     jwt_algorithm: str = "HS256"
     jwt_issuer: str = "sentinel-rag"
     jwt_audience: str = "sentinel-api"
-    public_paths: frozenset[str] = frozenset({"/healthz", "/readyz"})
+    jwt_tenant_id_claim: str = "tenant_id"
+    jwt_user_id_claim: str = "sub"
+    jwt_roles_claim: str = "roles"
+    jwt_role_mapping: Annotated[dict[str, str], NoDecode] = Field(default_factory=dict)
+
+    oidc_issuer_url: str | None = None
+    oidc_jwks_uri: str | None = None
+    oidc_audience: str | None = None
+    oidc_client_id: str | None = None
+    oidc_scopes: str = "openid profile email"
+    oidc_allowed_algorithms: Annotated[tuple[str, ...], NoDecode] = (
+        "RS256",
+        "ES256",
+        "EdDSA",
+    )
+    oidc_jwks_cache_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    oidc_jwks_min_refresh_interval_seconds: int = Field(default=30, ge=5, le=300)
+    oidc_timeout_seconds: float = Field(default=5.0, gt=0.0, le=30.0)
+    tenant_require_member_record: bool = False
+
+    public_paths: frozenset[str] = frozenset({"/healthz", "/readyz", "/api/v1/auth/config"})
 
     # Phase 3A & 3B: Qdrant tiered vector engine, hybrid ONNX embeddings & Cross-Encoder reranker
     qdrant_url: str = "http://127.0.0.1:6333"
@@ -394,10 +536,20 @@ class Settings(BaseSettings):
             return ("http://localhost:3000",)
         return ()
 
+    def require_jwt_secret_key(self) -> str:
+        """Return validated static JWT signing key, failing closed if absent."""
+        if self.jwt_secret_key is None or not self.jwt_secret_key.strip():
+            raise ValueError("JWT_SECRET_KEY is required when AUTH_MODE='static'.")
+        return self.jwt_secret_key
+
     @property
     def effective_public_paths(self) -> frozenset[str]:
         """Public GET paths permitted by ZeroTrustJWTMiddleware."""
-        if self.environment == "local" and self.enable_local_demo_routes:
+        if (
+            self.environment == "local"
+            and self.enable_local_demo_routes
+            and self.auth_mode == "static"
+        ):
             return self.public_paths | frozenset({"/api/v1/demo/bootstrap"})
         return self.public_paths
 
@@ -455,6 +607,64 @@ class Settings(BaseSettings):
     @classmethod
     def validate_cors_origins_before(cls, value: object) -> tuple[str, ...] | None:
         return _parse_cors_origins_input(value)
+
+    @field_validator("oidc_allowed_algorithms", mode="before")
+    @classmethod
+    def validate_oidc_allowed_algorithms_before(cls, value: object) -> tuple[str, ...]:
+        return _parse_oidc_algorithms_input(value)
+
+    @field_validator("jwt_role_mapping", mode="before")
+    @classmethod
+    def validate_jwt_role_mapping_before(cls, value: object) -> dict[str, str]:
+        return _parse_jwt_role_mapping_input(value)
+
+    @field_validator("jwt_secret_key", mode="before")
+    @classmethod
+    def normalize_optional_jwt_secret_key(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("JWT_SECRET_KEY must be a string when provided.")
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+
+    @field_validator(
+        "oidc_issuer_url", "oidc_jwks_uri", "oidc_audience", "oidc_client_id", mode="before"
+    )
+    @classmethod
+    def normalize_optional_oidc_str(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("OIDC string configuration values must be strings.")
+        cleaned = value.strip()
+        return cleaned if cleaned else None
+
+    @field_validator("jwt_tenant_id_claim", "jwt_user_id_claim", "jwt_roles_claim")
+    @classmethod
+    def validate_claim_names(cls, value: str) -> str:
+        normalized = value.strip()
+        if _CLAIM_NAME_PATTERN.fullmatch(normalized) is None:
+            msg = f"Invalid JWT claim path identifier: {value!r}"
+            raise ValueError(msg)
+        return normalized
+
+    @field_validator("oidc_scopes")
+    @classmethod
+    def validate_oidc_scopes(cls, value: str) -> str:
+        normalized = " ".join(value.split())
+        if not normalized or "\x00" in normalized or len(normalized) > 256:
+            raise ValueError("OIDC_SCOPES must be a non-empty space-delimited scope string.")
+        return normalized
+
+    @field_validator("oidc_client_id")
+    @classmethod
+    def validate_oidc_client_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if "\x00" in value or any(ch.isspace() for ch in value) or len(value) > 256:
+            raise ValueError("OIDC_CLIENT_ID must not contain whitespace or null bytes.")
+        return value
 
     @field_validator("llm_api_base_url", mode="before")
     @classmethod
@@ -619,13 +829,36 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_jwt_key_strength_and_environment(self) -> "Settings":
-        min_bytes = HMAC_MIN_KEY_BYTES.get(self.jwt_algorithm, 32)
-        _validate_secret_strength(
-            self.jwt_secret_key,
-            field_name=f"JWT_SECRET_KEY ({self.jwt_algorithm})",
-            environment=self.environment,
-            min_bytes=min_bytes,
-        )
+        if self.auth_mode == "static":
+            if self.jwt_secret_key is None:
+                raise ValueError("JWT_SECRET_KEY is mandatory when AUTH_MODE='static'.")
+            min_bytes = HMAC_MIN_KEY_BYTES.get(self.jwt_algorithm, 32)
+            _validate_secret_strength(
+                self.jwt_secret_key,
+                field_name=f"JWT_SECRET_KEY ({self.jwt_algorithm})",
+                environment=self.environment,
+                min_bytes=min_bytes,
+            )
+        else:
+            if self.enable_local_demo_routes:
+                raise ValueError(
+                    "ENABLE_LOCAL_DEMO_ROUTES=true is forbidden when AUTH_MODE='oidc'."
+                )
+            if self.oidc_issuer_url is None:
+                raise ValueError("OIDC_ISSUER_URL is mandatory when AUTH_MODE='oidc'.")
+            _validate_and_enforce_oidc_url(
+                raw_url=self.oidc_issuer_url,
+                environment=self.environment,
+                field_name="OIDC_ISSUER_URL",
+            )
+            if self.oidc_jwks_uri is not None:
+                _validate_and_enforce_oidc_url(
+                    raw_url=self.oidc_jwks_uri,
+                    environment=self.environment,
+                    field_name="OIDC_JWKS_URI",
+                )
+            if self.oidc_audience is not None and not self.oidc_audience.strip():
+                raise ValueError("OIDC_AUDIENCE must be non-empty when provided.")
         _enforce_tls_in_deployed_envs(
             url=self.qdrant_url,
             environment=self.environment,

@@ -4,7 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { SentinelBrandLockup } from "@/components/SentinelBrandLockup";
 import {
   hasDocumentUploadRole,
-  type DemoPersonaBootstrapItem,
+  type ActiveIdentity,
   type DocumentRead,
   type WorkbenchTheme,
 } from "@/lib/types";
@@ -14,12 +14,15 @@ type HeaderPopoverId = "persona" | "claims" | "acl" | "documents" | "system";
 export interface TopSecurityBarProps {
   readonly theme: WorkbenchTheme;
   readonly onToggleTheme: (theme: WorkbenchTheme) => void;
+  readonly authMode: "static" | "oidc" | null;
   readonly bootstrapStatus: "loading" | "ready" | "error";
   readonly bootstrapError: string | null;
-  readonly personas: readonly DemoPersonaBootstrapItem[];
-  readonly activePersona: DemoPersonaBootstrapItem | null;
+  readonly personas: readonly ActiveIdentity[];
+  readonly activePersona: ActiveIdentity | null;
   readonly onSelectPersona: (personaKey: string) => void;
   readonly onRefreshBootstrap: () => void;
+  readonly onOpenTenantModal: () => void;
+  readonly onSignOut: () => void;
   readonly partnerViewerGranted: boolean;
   readonly revocableTargetUserId: string;
   readonly canToggleAcl: boolean;
@@ -66,7 +69,7 @@ function formatDocumentStatusBadge(doc: DocumentRead): {
   return { label: "Queued", tone: "text-amber-600" };
 }
 
-function extractPersonaShortName(persona: DemoPersonaBootstrapItem): string {
+function extractPersonaShortName(persona: ActiveIdentity): string {
   const raw = persona.display_name.trim();
   const parenIdx = raw.indexOf("(");
   if (parenIdx > 0) {
@@ -75,7 +78,7 @@ function extractPersonaShortName(persona: DemoPersonaBootstrapItem): string {
   return raw || persona.user_id;
 }
 
-function extractPersonaRoleSummary(persona: DemoPersonaBootstrapItem): string {
+function extractPersonaRoleSummary(persona: ActiveIdentity): string {
   const raw = persona.display_name.trim();
   const start = raw.indexOf("(");
   const end = raw.lastIndexOf(")");
@@ -98,12 +101,15 @@ function extractPersonaInitials(shortName: string): string {
 export function TopSecurityBar({
   theme,
   onToggleTheme,
+  authMode,
   bootstrapStatus,
   bootstrapError,
   personas,
   activePersona,
   onSelectPersona,
   onRefreshBootstrap,
+  onOpenTenantModal,
+  onSignOut,
   partnerViewerGranted,
   revocableTargetUserId,
   canToggleAcl,
@@ -204,8 +210,31 @@ export function TopSecurityBar({
           ref={dockRef}
           className="flex flex-wrap items-center gap-1.5 sm:gap-2"
         >
-          {/* 1. Structured Enterprise Persona Switcher */}
-          {personas.length > 0 && activePersona ? (
+          {/* 1. Demo Persona Switcher (Demo Mode) or Authenticated Identity Pill (OIDC Mode) */}
+          {authMode === "oidc" && activePersona ? (
+            <div className="inline-flex items-center gap-2 rounded-full border border-[var(--divider-strong)] bg-[var(--input-bg)] p-1 pr-2.5 text-xs">
+              <span className="persona-avatar inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-semibold tracking-tight">
+                {activeInitials}
+              </span>
+              <span className="max-w-[160px] truncate font-mono font-medium text-[var(--text-primary)]">
+                {activePersona.user_id}
+              </span>
+              <span
+                className="persona-divider h-3.5 w-px shrink-0"
+                aria-hidden="true"
+              />
+              <span className="persona-scope hidden shrink-0 rounded-full px-2 py-0.5 font-sans text-[11px] font-medium uppercase tracking-wide sm:inline">
+                {activePersona.tenant_name}
+              </span>
+              <button
+                type="button"
+                onClick={onSignOut}
+                className="ml-0.5 rounded-full px-2 py-0.5 text-[11px] font-medium text-rose-600 transition hover:bg-rose-500/10"
+              >
+                Sign out
+              </button>
+            </div>
+          ) : personas.length > 0 && activePersona ? (
             <div className="relative">
               <button
                 type="button"
@@ -396,7 +425,28 @@ export function TopSecurityBar({
             aria-hidden="true"
           />
 
-          {/* 3. OpenFGA 0-ms Partner Tuple Control Popover */}
+          {/* Tenant & Members Management Modal Trigger */}
+          {activePersona ? (
+            <button
+              type="button"
+              onClick={onOpenTenantModal}
+              title="Manage tenant overview, member directory, and OpenFGA groups"
+              className="icon-trigger inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium"
+            >
+              <img
+                src="/icons/tenant-personas.png"
+                alt=""
+                width={18}
+                height={18}
+                draggable={false}
+                className="h-[18px] w-[18px] shrink-0 select-none object-contain"
+              />
+              <span className="hidden lg:inline">Tenant</span>
+            </button>
+          ) : null}
+
+          {/* 3. OpenFGA 0-ms Partner Tuple Control Popover (Demo Mode Only) */}
+          {authMode !== "oidc" ? (
           <div className="relative">
             <button
               type="button"
@@ -483,6 +533,7 @@ export function TopSecurityBar({
               </div>
             ) : null}
           </div>
+          ) : null}
 
           {/* 4. Authorized Documents Popover */}
           <div className="relative">

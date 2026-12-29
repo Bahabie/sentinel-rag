@@ -63,7 +63,7 @@ def _mint_jwt(
             "user_id": user_id,
             "roles": list(roles),
         },
-        settings.jwt_secret_key,
+        settings.require_jwt_secret_key(),
         algorithm=settings.jwt_algorithm,
     )
     return str(token)

@@ -36,6 +36,9 @@ EXPECTED_TENANT_PRIVILEGES: dict[str, frozenset[str]] = {
     "public.document_chunks": frozenset({"SELECT", "INSERT"}),
     "public.pii_vault_entries": frozenset({"SELECT", "INSERT"}),
     "public.document_tombstones": frozenset({"SELECT", "INSERT"}),
+    "public.tenant_members": frozenset({"SELECT", "INSERT", "UPDATE", "DELETE"}),
+    "public.tenant_groups": frozenset({"SELECT", "INSERT", "UPDATE", "DELETE"}),
+    "public.tenant_group_members": frozenset({"SELECT", "INSERT", "DELETE"}),
 }
 
 ALLOWED_SECURITY_DEFINER_FUNCTIONS: frozenset[str] = frozenset(
@@ -756,8 +759,9 @@ async def run_audit() -> int:
 
     print(
         f"RLS AUDIT PASSED: Verified {audited_count} tenant-scoped table(s) "
-        f"(7-table privilege matrix, ENABLE+FORCE RLS, composite keys/unique indexes, "
-        f"SECURITY DEFINER lockdown, and canonical {expected_app_user} policies)."
+        f"({len(EXPECTED_TENANT_PRIVILEGES)}-table privilege matrix, ENABLE+FORCE RLS, "
+        f"composite keys/unique indexes, SECURITY DEFINER lockdown, and canonical "
+        f"{expected_app_user} policies)."
     )
     return 0
 

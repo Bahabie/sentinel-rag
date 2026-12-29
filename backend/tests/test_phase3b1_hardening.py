@@ -65,7 +65,7 @@ def _mint_jwt(
         "user_id": user_id,
         "roles": list(roles),
     }
-    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    return jwt.encode(payload, settings.require_jwt_secret_key(), algorithm=settings.jwt_algorithm)
 
 
 STRONG_PW = "Zx9-strong-redis-password-0123456789-ABCDEF"

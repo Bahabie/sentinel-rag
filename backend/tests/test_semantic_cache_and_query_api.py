@@ -78,7 +78,7 @@ def _mint_jwt(
         "user_id": user_id,
         "roles": list(roles),
     }
-    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    return jwt.encode(payload, settings.require_jwt_secret_key(), algorithm=settings.jwt_algorithm)
 
 
 def test_query_request_forbids_smuggled_fields_and_enforces_bounds() -> None:

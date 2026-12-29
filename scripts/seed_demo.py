@@ -30,6 +30,7 @@ from backend.app.api.demo_routes import (
     DEMO_DOC_FALCON_RESTRICTED_MA_ID,
     DEMO_DOC_FALCON_VENDOR_INJECTION_ID,
     DEMO_DOC_ORION_PROPULSION_ID,
+    DEMO_PERSONAS,
     DEMO_TENANT_FALCON_ID,
     DEMO_TENANT_ORION_ID,
 )
@@ -37,7 +38,15 @@ from backend.app.authz.bootstrap import ensure_openfga_store_and_model
 from backend.app.authz.openfga import OpenFgaClient
 from backend.app.authz.service import OpenFgaAuthorizer
 from backend.app.core.config import Settings, get_settings
-from backend.app.db.models import Document, DocumentTombstone, DocumentVersion, Tenant
+from backend.app.db.models import (
+    Document,
+    DocumentTombstone,
+    DocumentVersion,
+    Tenant,
+    TenantGroup,
+    TenantGroupMember,
+    TenantMember,
+)
 from backend.app.db.session import tenant_scoped_session
 from backend.app.documents.artifact_store import EncryptedDocumentArtifactStore
 from worker.app.pii.config import get_pii_vault_settings
@@ -520,8 +529,121 @@ async def seed_local_demo(*, require_demo_routes_enabled: bool = False) -> bool:
             relation="owner",
         )
 
+        # Idempotently seed tenant members, sample group, and OpenFGA tenant/group tuples
+        await _ensure_demo_members_and_groups(authorizer=authorizer)
+
     print("[seed_demo] Completed OpenFGA tuple seeding for PROJECT-FALCON & PROJECT-ORION.")
     return True
+
+
+async def _ensure_demo_members_and_groups(*, authorizer: OpenFgaAuthorizer) -> None:
+    """Idempotently populate demo tenant_members, sample group, and OpenFGA tenant/group tuples."""
+    from uuid import uuid5
+
+    from backend.app.api.demo_routes import SENTINEL_DEMO_NAMESPACE
+
+    member_id_by_key: dict[tuple[UUID, str], UUID] = {}
+    for persona in DEMO_PERSONAS:
+        deterministic_id = uuid5(
+            SENTINEL_DEMO_NAMESPACE,
+            f"member:{persona.tenant_id}:{persona.user_id}",
+        )
+        short_name = persona.display_name.split("(", 1)[0].strip() or persona.user_id
+        async with tenant_scoped_session(tenant_id=persona.tenant_id) as session:
+            existing = await session.scalar(
+                select(TenantMember).where(
+                    TenantMember.tenant_id == persona.tenant_id,
+                    TenantMember.user_id == persona.user_id,
+                )
+            )
+            if existing is None:
+                session.add(
+                    TenantMember(
+                        tenant_id=persona.tenant_id,
+                        id=deterministic_id,
+                        user_id=persona.user_id,
+                        display_name=short_name,
+                        email=persona.user_id,
+                        roles=list(persona.roles),
+                        status="active",
+                        invited_by="seed-demo",
+                    )
+                )
+                member_id_by_key[(persona.tenant_id, persona.user_id)] = deterministic_id
+            else:
+                existing.display_name = short_name
+                existing.roles = list(persona.roles)
+                existing.status = "active"
+                member_id_by_key[(persona.tenant_id, persona.user_id)] = existing.id
+
+        await authorizer.grant_tenant_user_relation(
+            tenant_id=persona.tenant_id,
+            user_id=persona.user_id,
+            relation="member",
+        )
+        if "admin" in persona.roles:
+            await authorizer.grant_tenant_user_relation(
+                tenant_id=persona.tenant_id,
+                user_id=persona.user_id,
+                relation="admin",
+            )
+
+    falcon_group_slug = "falcon-engineering"
+    falcon_group_uuid = uuid5(
+        SENTINEL_DEMO_NAMESPACE,
+        f"group:{DEMO_TENANT_FALCON_ID}:{falcon_group_slug}",
+    )
+    alice_member_id = member_id_by_key.get((DEMO_TENANT_FALCON_ID, "alice@falcon.example"))
+    async with tenant_scoped_session(tenant_id=DEMO_TENANT_FALCON_ID) as session:
+        existing_group = await session.scalar(
+            select(TenantGroup).where(
+                TenantGroup.tenant_id == DEMO_TENANT_FALCON_ID,
+                TenantGroup.group_id == falcon_group_slug,
+            )
+        )
+        resolved_group_id = falcon_group_uuid
+        if existing_group is None:
+            session.add(
+                TenantGroup(
+                    tenant_id=DEMO_TENANT_FALCON_ID,
+                    id=falcon_group_uuid,
+                    group_id=falcon_group_slug,
+                    name="Falcon Engineering",
+                    created_by="alice@falcon.example",
+                )
+            )
+            await session.flush()
+        else:
+            resolved_group_id = existing_group.id
+
+        if alice_member_id is not None:
+            existing_edge = await session.scalar(
+                select(TenantGroupMember).where(
+                    TenantGroupMember.tenant_id == DEMO_TENANT_FALCON_ID,
+                    TenantGroupMember.group_ref_id == resolved_group_id,
+                    TenantGroupMember.member_id == alice_member_id,
+                )
+            )
+            if existing_edge is None:
+                edge_id = uuid5(
+                    SENTINEL_DEMO_NAMESPACE,
+                    f"group_member:{DEMO_TENANT_FALCON_ID}:{falcon_group_slug}:alice@falcon.example",
+                )
+                session.add(
+                    TenantGroupMember(
+                        tenant_id=DEMO_TENANT_FALCON_ID,
+                        id=edge_id,
+                        group_ref_id=resolved_group_id,
+                        member_id=alice_member_id,
+                        added_by="seed-demo",
+                    )
+                )
+
+    await authorizer.grant_group_member(
+        tenant_id=DEMO_TENANT_FALCON_ID,
+        group_id=falcon_group_slug,
+        member_user_id="alice@falcon.example",
+    )
 
 
 def _parse_args() -> argparse.Namespace:

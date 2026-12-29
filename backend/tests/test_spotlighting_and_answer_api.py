@@ -118,7 +118,7 @@ def _mint_test_jwt(settings: Settings, *, tenant_id: UUID, user_id: str = "alice
             "user_id": user_id,
             "roles": ["analyst"],
         },
-        settings.jwt_secret_key,
+        settings.require_jwt_secret_key(),
         algorithm=settings.jwt_algorithm,
     )
 

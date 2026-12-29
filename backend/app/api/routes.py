@@ -1,5 +1,6 @@
 """Phase 1 & 4A zero-trust health, context, and tenant-bound document listing endpoints."""
 
+import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Annotated
@@ -13,10 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.query_routes import DOCUMENT_READ_ROLES, get_openfga_authorizer
 from backend.app.api.readiness import ReadinessResponse, check_readiness
+from backend.app.api.schemas import AuthConfigResponse, OidcPublicConfig
 from backend.app.core.config import Settings, get_settings
 from backend.app.db.models import Document, DocumentTombstone, DocumentVersion
 from backend.app.db.session import get_tenant_db_session
 from backend.app.security.context import TenantContext, get_tenant_context
+from backend.app.security.oidc import OidcTokenVerifier, OidcUnavailableError
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -124,6 +129,52 @@ async def readyz(request: Request) -> JSONResponse:
         status.HTTP_200_OK if result.status == "ready" else status.HTTP_503_SERVICE_UNAVAILABLE
     )
     return JSONResponse(status_code=status_code, content=result.model_dump())
+
+
+@router.get("/api/v1/auth/config", response_model=AuthConfigResponse)
+async def read_auth_config(request: Request) -> AuthConfigResponse:
+    """Return public authentication mode and OIDC PKCE endpoints (zero secrets)."""
+    runtime = getattr(request.app.state, "query_runtime", None)
+    active_settings: Settings = runtime.settings if runtime is not None else get_settings()
+    demo_enabled = (
+        active_settings.environment == "local"
+        and active_settings.enable_local_demo_routes
+        and active_settings.auth_mode == "static"
+    )
+    if active_settings.auth_mode != "oidc":
+        return AuthConfigResponse(
+            auth_mode="static",
+            demo_mode_enabled=demo_enabled,
+            oidc=None,
+        )
+
+    verifier: OidcTokenVerifier | None = getattr(request.app.state, "oidc_verifier", None)
+    if verifier is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="OIDC authentication provider is not initialized.",
+        )
+    try:
+        metadata = await verifier.get_discovery_metadata()
+    except OidcUnavailableError as exc:
+        logger.warning("OIDC discovery failed for /api/v1/auth/config (%s).", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="OIDC discovery endpoint is temporarily unavailable.",
+        ) from None
+
+    return AuthConfigResponse(
+        auth_mode="oidc",
+        demo_mode_enabled=False,
+        oidc=OidcPublicConfig(
+            issuer=metadata.issuer,
+            authorization_endpoint=metadata.authorization_endpoint,
+            token_endpoint=metadata.token_endpoint,
+            end_session_endpoint=metadata.end_session_endpoint,
+            client_id=active_settings.oidc_client_id,
+            scopes=active_settings.oidc_scopes,
+        ),
+    )
 
 
 @router.get("/api/v1/context", response_model=ContextResponse)

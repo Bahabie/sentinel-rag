@@ -11,7 +11,7 @@ import {
   uploadDocument,
 } from "@/lib/api";
 import type {
-  DemoPersonaBootstrapItem,
+  ActiveIdentity,
   DocumentDeleteResponse,
   DocumentDetail,
   DocumentRead,
@@ -19,6 +19,8 @@ import type {
   DocumentUploadResponse,
   SharePrincipalType,
   ShareRelation,
+  TenantGroupRead,
+  TenantMemberRead,
 } from "@/lib/types";
 
 export type DocumentModalState =
@@ -29,8 +31,10 @@ export type DocumentModalState =
 export interface DocumentLifecycleModalProps {
   readonly modal: DocumentModalState | null;
   readonly token: string | null;
-  readonly activePersona: DemoPersonaBootstrapItem | null;
-  readonly sameTenantPersonas: readonly DemoPersonaBootstrapItem[];
+  readonly activePersona: ActiveIdentity | null;
+  readonly sameTenantPersonas: readonly ActiveIdentity[];
+  readonly tenantMembers?: readonly TenantMemberRead[];
+  readonly tenantGroups?: readonly TenantGroupRead[];
   readonly onClose: () => void;
   readonly onUploaded: (created: DocumentUploadResponse) => void;
   readonly onDeleted: (result: DocumentDeleteResponse) => void;
@@ -70,6 +74,8 @@ export function DocumentLifecycleModal({
   token,
   activePersona,
   sameTenantPersonas,
+  tenantMembers = [],
+  tenantGroups = [],
   onClose,
   onUploaded,
   onDeleted,
@@ -538,16 +544,39 @@ export function DocumentLifecycleModal({
                     Grant Access
                   </p>
 
-                  {sameTenantPersonas.length > 0 && principalType === "user" ? (
+                  {principalType === "user" ? (
+                    (() => {
+                      const userSuggestions =
+                        tenantMembers.length > 0
+                          ? tenantMembers
+                              .filter((m) => m.status !== "suspended")
+                              .map((m) => m.user_id)
+                          : sameTenantPersonas.map((p) => p.user_id);
+                      return userSuggestions.length > 0 ? (
+                        <div className="flex flex-wrap gap-1.5">
+                          {userSuggestions.map((uid) => (
+                            <button
+                              key={uid}
+                              type="button"
+                              onClick={() => setPrincipalId(uid)}
+                              className="rounded-md border border-[var(--divider-strong)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)]"
+                            >
+                              {uid}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null;
+                    })()
+                  ) : tenantGroups.length > 0 ? (
                     <div className="flex flex-wrap gap-1.5">
-                      {sameTenantPersonas.map((p) => (
+                      {tenantGroups.map((g) => (
                         <button
-                          key={p.user_id}
+                          key={g.id}
                           type="button"
-                          onClick={() => setPrincipalId(p.user_id)}
+                          onClick={() => setPrincipalId(g.group_id)}
                           className="rounded-md border border-[var(--divider-strong)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--hover-surface)] hover:text-[var(--text-primary)]"
                         >
-                          {p.user_id}
+                          {g.group_id}
                         </button>
                       ))}
                     </div>

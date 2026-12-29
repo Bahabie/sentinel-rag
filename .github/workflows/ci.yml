@@ -54,9 +54,11 @@ jobs:
             backend/tests/test_authz_identifiers_and_model.py \
             backend/tests/test_document_lifecycle_api.py \
             backend/tests/test_embeddings_and_qdrant_contract.py \
+            backend/tests/test_oidc_auth.py \
             backend/tests/test_phase3b1_hardening.py \
             backend/tests/test_reranker_and_expansion.py \
             backend/tests/test_spotlighting_and_answer_api.py \
+            backend/tests/test_tenant_management_api.py \
             worker/tests/test_chunking_and_dedup.py \
             worker/tests/test_normalization_and_hashing.py \
             worker/tests/test_pii_crypto.py \

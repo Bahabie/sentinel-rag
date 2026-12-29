@@ -202,7 +202,7 @@ async def bootstrap_local_demo(
                 "user_id": spec.user_id,
                 "roles": list(spec.roles),
             },
-            settings.jwt_secret_key,
+            settings.require_jwt_secret_key(),
             algorithm=settings.jwt_algorithm,
         )
         personas_out.append(

@@ -3,7 +3,6 @@
 import json
 from collections.abc import Callable, Iterable
 from typing import Any
-from uuid import UUID
 
 import jwt
 from jwt import InvalidTokenError
@@ -11,18 +10,22 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from backend.app.core.config import ALLOWED_JWT_ALGORITHMS, Settings, get_settings
 from backend.app.security.context import (
-    NIL_UUID,
-    ROLE_PATTERN,
-    USER_ID_PATTERN,
     TenantContext,
-    TenantContextError,
     reset_tenant_context,
     set_tenant_context,
 )
+from backend.app.security.oidc import (
+    AuthenticationError,
+    OidcTokenVerifier,
+    extract_tenant_context_from_claims,
+)
 
-
-class AuthenticationError(Exception):
-    """Raised when JWT authentication or claim validation fails."""
+__all__ = [
+    "AuthenticationError",
+    "ZeroTrustJWTMiddleware",
+    "extract_bearer_token",
+    "verify_access_token",
+]
 
 
 def extract_bearer_token(headers: Iterable[tuple[bytes, bytes]]) -> str:
@@ -51,19 +54,24 @@ def extract_bearer_token(headers: Iterable[tuple[bytes, bytes]]) -> str:
 
 
 def verify_access_token(token: str, settings: Settings) -> TenantContext:
-    """Verify JWT signature and extract tenant_id, user_id, and roles strictly from claims."""
+    """Verify static JWT signature and extract tenant_id, user_id, and roles from claims."""
     if settings.jwt_algorithm not in ALLOWED_JWT_ALGORITHMS:
         raise AuthenticationError("Configured JWT algorithm is not permitted.")
 
     try:
+        signing_key = settings.require_jwt_secret_key()
+    except ValueError as exc:
+        raise AuthenticationError("Static JWT signing key is not configured.") from exc
+
+    try:
         payload: dict[str, Any] = jwt.decode(
             token,
-            key=settings.jwt_secret_key,
+            key=signing_key,
             algorithms=[settings.jwt_algorithm],
             issuer=settings.jwt_issuer,
             audience=settings.jwt_audience,
             options={
-                "require": ["exp", "iat", "iss", "aud", "tenant_id"],
+                "require": ["exp", "iat", "iss", "aud", settings.jwt_tenant_id_claim],
                 "verify_signature": True,
                 "verify_exp": True,
                 "verify_iat": True,
@@ -76,56 +84,11 @@ def verify_access_token(token: str, settings: Settings) -> TenantContext:
     except InvalidTokenError as exc:
         raise AuthenticationError("JWT signature or standard claim verification failed.") from exc
 
-    raw_tenant_id = payload.get("tenant_id")
-    if not isinstance(raw_tenant_id, str):
-        raise AuthenticationError("JWT tenant_id claim must be a UUID string.")
-    try:
-        tenant_id = UUID(raw_tenant_id)
-    except ValueError as exc:
-        raise AuthenticationError("JWT tenant_id claim is not a valid UUID.") from exc
-    if tenant_id == NIL_UUID:
-        raise AuthenticationError("Nil UUID tenant_id claim is forbidden.")
-
-    has_sub = "sub" in payload
-    has_user_id = "user_id" in payload
-    if not has_sub and not has_user_id:
-        raise AuthenticationError("JWT must contain a sub or user_id claim.")
-
-    raw_sub = payload.get("sub")
-    raw_user_id_claim = payload.get("user_id")
-    if has_sub and not isinstance(raw_sub, str):
-        raise AuthenticationError("JWT sub claim must be a string.")
-    if has_user_id and not isinstance(raw_user_id_claim, str):
-        raise AuthenticationError("JWT user_id claim must be a string.")
-    if has_sub and has_user_id and raw_sub != raw_user_id_claim:
-        raise AuthenticationError("Conflicting JWT sub and user_id claims are forbidden.")
-
-    resolved_user_id = raw_sub if isinstance(raw_sub, str) else raw_user_id_claim
-    if not isinstance(resolved_user_id, str) or USER_ID_PATTERN.fullmatch(resolved_user_id) is None:
-        raise AuthenticationError(
-            "JWT principal claim must match ^[A-Za-z0-9._@-]{1,128}$ without Zanzibar wildcards."
-        )
-
-    raw_roles = payload.get("roles")
-    if (
-        not isinstance(raw_roles, list)
-        or not raw_roles
-        or not all(
-            isinstance(role, str) and ROLE_PATTERN.fullmatch(role) is not None for role in raw_roles
-        )
-    ):
-        raise AuthenticationError(
-            "JWT roles claim must be a non-empty list of valid role identifiers."
-        )
-
-    try:
-        return TenantContext(
-            tenant_id=tenant_id,
-            user_id=resolved_user_id,
-            roles=tuple(raw_roles),
-        )
-    except TenantContextError as exc:
-        raise AuthenticationError("Invalid tenant context claims.") from exc
+    return extract_tenant_context_from_claims(
+        payload,
+        settings,
+        allow_legacy_user_id_fallback=True,
+    )
 
 
 class ZeroTrustJWTMiddleware:
@@ -138,9 +101,11 @@ class ZeroTrustJWTMiddleware:
         self,
         app: ASGIApp,
         settings_provider: Callable[[], Settings] = get_settings,
+        oidc_verifier: OidcTokenVerifier | None = None,
     ) -> None:
         self._app = app
         self._settings_provider = settings_provider
+        self._oidc_verifier = oidc_verifier
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         scope_type = scope.get("type")
@@ -162,7 +127,17 @@ class ZeroTrustJWTMiddleware:
         headers: Iterable[tuple[bytes, bytes]] = scope.get("headers", ())
         try:
             raw_token = extract_bearer_token(headers)
-            tenant_context = verify_access_token(raw_token, settings)
+            if settings.auth_mode == "oidc":
+                verifier = self._oidc_verifier
+                if verifier is None:
+                    app_obj = scope.get("app")
+                    state = getattr(app_obj, "state", None)
+                    verifier = getattr(state, "oidc_verifier", None)
+                if verifier is None:
+                    raise AuthenticationError("OIDC verifier is not initialized.")
+                tenant_context = await verifier.verify_token(raw_token)
+            else:
+                tenant_context = verify_access_token(raw_token, settings)
         except AuthenticationError:
             await self._send_unauthorized(send)
             return

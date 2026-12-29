@@ -13,6 +13,7 @@ from backend.app.api.document_routes import document_router
 from backend.app.api.query_routes import QueryServiceRuntime, query_router
 from backend.app.api.readiness import ReadinessResponse, check_readiness
 from backend.app.api.routes import router
+from backend.app.api.tenant_routes import tenant_router
 from backend.app.authz.service import OpenFgaAuthorizer
 from backend.app.core.config import Settings, get_settings
 from backend.app.db.session import InactiveTenantError, dispose_runtime_engine
@@ -24,15 +25,20 @@ from backend.app.documents.staging import EncryptedStagingStore
 from backend.app.generation.service import AnswerService
 from backend.app.retrieval.query_service import GroundedQueryService
 from backend.app.security.auth import ZeroTrustJWTMiddleware
+from backend.app.security.oidc import OidcTokenVerifier
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-    """Manage clean disposal of runtime database and external retrieval clients on shutdown."""
+    """Manage clean disposal of runtime database, OIDC, and external retrieval clients."""
     yield
     runtime = getattr(application.state, "query_runtime", None)
     if isinstance(runtime, QueryServiceRuntime):
         await runtime.aclose()
+    if getattr(application.state, "owns_oidc_verifier", False):
+        verifier = getattr(application.state, "oidc_verifier", None)
+        if isinstance(verifier, OidcTokenVerifier):
+            await verifier.aclose()
     await dispose_runtime_engine()
 
 
@@ -47,6 +53,7 @@ def create_app(
     staging_store: EncryptedStagingStore | None = None,
     ingestion_trigger: IngestionTrigger | None = None,
     deletion_service: DocumentDeletionService | None = None,
+    oidc_verifier: OidcTokenVerifier | None = None,
     readiness_checker: Callable[[Settings], Awaitable[ReadinessResponse]] | None = None,
 ) -> FastAPI:
     """Construct FastAPI application wrapped with ZeroTrustJWTMiddleware and outermost CORS."""
@@ -73,6 +80,13 @@ def create_app(
         override_deletion_service=deletion_service,
     )
     application.state.readiness_checker = readiness_checker or check_readiness
+    resolved_oidc_verifier: OidcTokenVerifier | None = oidc_verifier
+    owns_oidc_verifier = False
+    if resolved_oidc_verifier is None and active_settings.auth_mode == "oidc":
+        resolved_oidc_verifier = OidcTokenVerifier(active_settings)
+        owns_oidc_verifier = True
+    application.state.oidc_verifier = resolved_oidc_verifier
+    application.state.owns_oidc_verifier = owns_oidc_verifier
 
     @application.exception_handler(InactiveTenantError)
     async def _handle_inactive_tenant(
@@ -85,10 +99,16 @@ def create_app(
         )
 
     provider = (lambda: active_settings) if settings is not None else get_settings
-    application.add_middleware(ZeroTrustJWTMiddleware, settings_provider=provider)
+    application.add_middleware(
+        ZeroTrustJWTMiddleware,
+        settings_provider=provider,
+        oidc_verifier=resolved_oidc_verifier,
+    )
 
     is_local_demo = (
-        active_settings.environment == "local" and active_settings.enable_local_demo_routes
+        active_settings.environment == "local"
+        and active_settings.enable_local_demo_routes
+        and active_settings.auth_mode == "static"
     )
     if is_local_demo:
         application.add_middleware(
@@ -107,7 +127,7 @@ def create_app(
             CORSMiddleware,
             allow_origins=list(cors_origins),
             allow_credentials=False,
-            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=allow_headers,
             expose_headers=["Retry-After"],
         )
@@ -115,6 +135,7 @@ def create_app(
     application.include_router(router)
     application.include_router(query_router)
     application.include_router(document_router)
+    application.include_router(tenant_router)
     if is_local_demo:
         application.include_router(demo_router)
     return application

@@ -138,7 +138,7 @@ class CanaryHarness:
         }
         return jwt.encode(
             payload,
-            self.settings.jwt_secret_key,
+            self.settings.require_jwt_secret_key(),
             algorithm=self.settings.jwt_algorithm,
         )
 

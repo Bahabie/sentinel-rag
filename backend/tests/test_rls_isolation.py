@@ -66,7 +66,7 @@ def _mint_jwt(
         payload["tenant_id"] = tenant_id
     return jwt.encode(
         payload,
-        secret_override or settings.jwt_secret_key,
+        secret_override or settings.require_jwt_secret_key(),
         algorithm=algorithm_override or settings.jwt_algorithm,
     )
 
@@ -978,6 +978,7 @@ async def test_documents_route_enforces_rbac_pagination_and_prod_disables_openap
     prod_secret = "prod-only-ephemeral-test-signing-key-with-high-entropy-64-bytes!!"
     prod_settings = Settings(
         environment="production",
+        enable_local_demo_routes=False,
         database_url=settings.database_url,
         migration_database_url=settings.migration_database_url,
         jwt_secret_key=prod_secret,

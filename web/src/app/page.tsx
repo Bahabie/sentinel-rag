@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { useAuth } from "@/components/AuthProvider";
 import {
   DocumentLifecycleModal,
   type DocumentModalState,
@@ -11,51 +12,74 @@ import {
   type SelectedDocumentTarget,
 } from "@/components/PdfGroundingViewer";
 import { QueryAndCorpusPane } from "@/components/QueryAndCorpusPane";
+import { SentinelBrandLockup } from "@/components/SentinelBrandLockup";
+import { TenantManagementModal } from "@/components/TenantManagementModal";
 import { TopSecurityBar } from "@/components/TopSecurityBar";
 import {
   ApiClientError,
   createSessionUuid,
   fetchAuthorizedDocuments,
-  fetchDemoBootstrap,
+  fetchTenantGroups,
+  fetchTenantMembers,
   submitAnswer,
   toggleDemoAcl,
 } from "@/lib/api";
 import type {
+  ActiveIdentity,
   AnswerResponse,
-  DemoBootstrapResponse,
-  DemoPersonaBootstrapItem,
   DocumentRead,
   SessionTurnItem,
+  TenantGroupRead,
+  TenantMemberRead,
   WorkbenchTheme,
 } from "@/lib/types";
 
 export default function SentinelWorkbenchPage(): React.JSX.Element {
+  const {
+    status: authStatus,
+    error: authError,
+    authMode,
+    demoModeEnabled,
+    oidcConfig,
+    identities: personas,
+    activeIdentity: activePersona,
+    demoBootstrap: bootstrapData,
+    selectDemoPersona,
+    refreshAuth,
+    startLogin,
+    signOut,
+  } = useAuth();
+
   // Ephemeral in-memory UI theme state (Daylight Porcelain default; zero web storage).
   const [theme, setTheme] = useState<WorkbenchTheme>("porcelain");
+  const [loginError, setLoginError] = useState<string | null>(null);
 
-  // All demo JWTs reside strictly in ephemeral React memory.
-  const [bootstrapStatus, setBootstrapStatus] = useState<
-    "loading" | "ready" | "error"
-  >("loading");
-  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
-  const [bootstrapData, setBootstrapData] =
-    useState<DemoBootstrapResponse | null>(null);
-  const [activePersonaKey, setActivePersonaKey] = useState<string | null>(null);
-
-  // Live OpenFGA revocable viewer state
+  // Live OpenFGA revocable viewer state (demo mode)
   const [partnerViewerGranted, setPartnerViewerGranted] =
     useState<boolean>(true);
   const [aclToggling, setAclToggling] = useState<boolean>(false);
   const [aclStatusNote, setAclStatusNote] = useState<string | null>(null);
 
-  // Authorized corpus state for the active persona
+  // Sync demo partner ACL indicator whenever bootstrap refreshes.
+  useEffect(() => {
+    if (bootstrapData) {
+      setPartnerViewerGranted(bootstrapData.partner_viewer_granted);
+    }
+  }, [bootstrapData]);
+
+  // Tenant directory state (used by TenantManagementModal & Document Share suggestions)
+  const [tenantModalOpen, setTenantModalOpen] = useState<boolean>(false);
+  const [tenantMembers, setTenantMembers] = useState<readonly TenantMemberRead[]>([]);
+  const [tenantGroups, setTenantGroups] = useState<readonly TenantGroupRead[]>([]);
+
+  // Authorized corpus state for the active identity
   const [documents, setDocuments] = useState<readonly DocumentRead[]>([]);
   const [documentsLoading, setDocumentsLoading] = useState<boolean>(false);
   const [documentsError, setDocumentsError] = useState<string | null>(null);
   const [lifecycleModal, setLifecycleModal] =
     useState<DocumentModalState | null>(null);
 
-  // Grounded Q&A & per-persona in-memory multi-turn session thread state
+  // Grounded Q&A & per-identity in-memory multi-turn session thread state
   const [queryText, setQueryText] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [useCache, setUseCache] = useState<boolean>(true);
@@ -87,20 +111,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
-  const personas = useMemo(
-    () => bootstrapData?.personas ?? [],
-    [bootstrapData],
-  );
-
-  const activePersona: DemoPersonaBootstrapItem | null = useMemo(() => {
-    if (personas.length === 0) {
-      return null;
-    }
-    const matched = personas.find((p) => p.persona_key === activePersonaKey);
-    return matched ?? personas[0] ?? null;
-  }, [personas, activePersonaKey]);
-
-  const falconAdminPersona: DemoPersonaBootstrapItem | null = useMemo(() => {
+  const falconAdminPersona: ActiveIdentity | null = useMemo(() => {
     return (
       personas.find(
         (p) =>
@@ -138,7 +149,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
 
   const answerResponse: AnswerResponse | null = activeTurn?.response ?? null;
 
-  // Populate CSPRNG session UUID strictly on the client after mount / persona switch.
+  // Populate CSPRNG session UUID strictly on the client after mount / identity switch.
   useEffect(() => {
     setSessionMap((prev) => {
       if (prev[activePersonaSessionKey]?.id) {
@@ -151,37 +162,24 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     });
   }, [activePersonaSessionKey]);
 
-  const loadBootstrap = useCallback(async () => {
-    setBootstrapStatus("loading");
-    setBootstrapError(null);
+  const loadTenantDirectory = useCallback(async (identity: ActiveIdentity) => {
     try {
-      const data = await fetchDemoBootstrap();
-      setBootstrapData(data);
-      setPartnerViewerGranted(data.partner_viewer_granted);
-      setActivePersonaKey((prev) => {
-        if (prev && data.personas.some((p) => p.persona_key === prev)) {
-          return prev;
-        }
-        return data.personas[0]?.persona_key ?? null;
-      });
-      setBootstrapStatus("ready");
-    } catch (err: unknown) {
-      setBootstrapStatus("error");
-      if (err instanceof ApiClientError) {
-        setBootstrapError(err.message);
-      } else {
-        setBootstrapError("Failed to initialize local demo bootstrap.");
-      }
+      const [m, g] = await Promise.all([
+        fetchTenantMembers(identity.access_token),
+        fetchTenantGroups(identity.access_token),
+      ]);
+      setTenantMembers(m);
+      setTenantGroups(g);
+    } catch {
+      // Non-fatal; share modal falls back to manual entry / demo personas.
+      setTenantMembers([]);
+      setTenantGroups([]);
     }
   }, []);
 
-  useEffect(() => {
-    void loadBootstrap();
-  }, [loadBootstrap]);
-
   const loadDocumentsForActivePersona = useCallback(
     async (
-      persona: DemoPersonaBootstrapItem,
+      persona: ActiveIdentity,
       preserveSelection: boolean,
       options?: { silent?: boolean; signal?: AbortSignal },
     ) => {
@@ -251,17 +249,23 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     [],
   );
 
-  // Refresh authorized documents when active persona changes.
+  // Refresh authorized documents & tenant directory when active identity changes.
   useEffect(() => {
-    if (!activePersona || bootstrapStatus !== "ready") {
+    if (!activePersona || authStatus !== "ready") {
       return;
     }
     const controller = new AbortController();
     void loadDocumentsForActivePersona(activePersona, false, {
       signal: controller.signal,
     });
+    void loadTenantDirectory(activePersona);
     return () => controller.abort();
-  }, [activePersona, bootstrapStatus, loadDocumentsForActivePersona]);
+  }, [
+    activePersona,
+    authStatus,
+    loadDocumentsForActivePersona,
+    loadTenantDirectory,
+  ]);
 
   // Poll every 1.5s while any authorized document is pending or processing.
   const hasInProgressDocuments = useMemo(
@@ -274,7 +278,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
   useEffect(() => {
     if (
       !activePersona ||
-      bootstrapStatus !== "ready" ||
+      authStatus !== "ready" ||
       !hasInProgressDocuments
     ) {
       return;
@@ -292,7 +296,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     };
   }, [
     activePersona,
-    bootstrapStatus,
+    authStatus,
     hasInProgressDocuments,
     loadDocumentsForActivePersona,
   ]);
@@ -301,7 +305,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     if (personaKey === activePersona?.persona_key) {
       return;
     }
-    setActivePersonaKey(personaKey);
+    selectDemoPersona(personaKey);
     // Reset cross-persona UI view state so unredacted mode or active PDF overlays never bleed across views.
     setUnredacted(false);
     setAnswerError(null);
@@ -309,6 +313,7 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
     setCurrentPage(1);
     setAclStatusNote(null);
     setLifecycleModal(null);
+    setTenantModalOpen(false);
   };
 
   const handleResetSession = () => {
@@ -568,25 +573,103 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
   }, [answerResponse, selectedDocument]);
 
   const showSeedReminder =
-    bootstrapStatus === "ready" &&
+    authStatus === "ready" &&
+    demoModeEnabled &&
     !documentsLoading &&
     !documentsError &&
     activePersona?.persona_key === "falcon_admin_alice" &&
     documents.length === 0;
+
+  // Render clean SSO Sign-In screen when OIDC mode is active and user is unauthenticated.
+  if (authStatus === "ready" && authMode === "oidc" && !activePersona) {
+    return (
+      <div className="sentinel-canvas flex min-h-screen flex-col items-center justify-center p-6">
+        <div className="glass-popover w-full max-w-md rounded-3xl p-8 text-center">
+          <div className="mb-5 flex justify-center">
+            <SentinelBrandLockup />
+          </div>
+          <h1 className="text-lg font-semibold text-[var(--text-primary)]">
+            Zero-Trust Enterprise Sign-In
+          </h1>
+          <p className="mt-2 text-xs leading-relaxed text-[var(--text-muted)]">
+            Authenticate via OpenID Connect Authorization Code + PKCE. Access
+            tokens remain strictly in React memory — zero cookies or Web Storage.
+          </p>
+          {oidcConfig?.issuer ? (
+            <p className="mt-4 truncate rounded-xl border border-[var(--divider-subtle)] bg-[var(--input-bg)] px-3 py-2 font-mono text-[11px] text-[var(--text-secondary)]">
+              {oidcConfig.issuer}
+            </p>
+          ) : null}
+          {loginError ? (
+            <p className="mt-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600">
+              {loginError}
+            </p>
+          ) : null}
+          <button
+            type="button"
+            disabled={!oidcConfig?.authorization_endpoint || !oidcConfig?.client_id}
+            onClick={() => {
+              setLoginError(null);
+              void startLogin().catch((err: unknown) => {
+                setLoginError(
+                  err instanceof Error ? err.message : "Failed to start SSO login.",
+                );
+              });
+            }}
+            className="primary-cta mt-6 w-full rounded-full px-5 py-2.5 text-sm font-semibold disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            Sign in with SSO
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Render clear guidance if backend is in static mode with demo routes disabled.
+  if (authStatus === "ready" && authMode === "static" && !demoModeEnabled) {
+    return (
+      <div className="sentinel-canvas flex min-h-screen flex-col items-center justify-center p-6">
+        <div className="glass-popover w-full max-w-md rounded-3xl p-8 text-center">
+          <div className="mb-5 flex justify-center">
+            <SentinelBrandLockup />
+          </div>
+          <h1 className="text-base font-semibold text-[var(--text-primary)]">
+            Authentication Not Configured
+          </h1>
+          <p className="mt-2 text-xs leading-relaxed text-[var(--text-muted)]">
+            Local demo routes are disabled and OIDC mode is not active. Configure{" "}
+            <code className="font-mono">AUTH_MODE=oidc</code> with your identity
+            provider, or enable <code className="font-mono">ENABLE_LOCAL_DEMO_ROUTES=true</code>{" "}
+            in local development.
+          </p>
+          <button
+            type="button"
+            onClick={() => void refreshAuth()}
+            className="primary-cta mt-5 rounded-full px-4 py-2 text-xs font-semibold"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="sentinel-canvas flex min-h-screen flex-col">
       <TopSecurityBar
         theme={theme}
         onToggleTheme={setTheme}
-        bootstrapStatus={bootstrapStatus}
-        bootstrapError={bootstrapError}
+        authMode={authMode}
+        bootstrapStatus={authStatus}
+        bootstrapError={authError}
         personas={personas}
         activePersona={activePersona}
         onSelectPersona={handleSelectPersona}
         onRefreshBootstrap={() => {
-          void loadBootstrap();
+          void refreshAuth();
         }}
+        onOpenTenantModal={() => setTenantModalOpen(true)}
+        onSignOut={signOut}
         partnerViewerGranted={partnerViewerGranted}
         revocableTargetUserId={
           bootstrapData?.revocable_target_user_id ??
@@ -674,6 +757,8 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
         token={activePersona?.access_token ?? null}
         activePersona={activePersona}
         sameTenantPersonas={sameTenantPersonas}
+        tenantMembers={tenantMembers}
+        tenantGroups={tenantGroups}
         onClose={() => setLifecycleModal(null)}
         onUploaded={(created) => {
           setSelectedDocument({
@@ -702,10 +787,21 @@ export default function SentinelWorkbenchPage(): React.JSX.Element {
         onSharesChanged={(documentId) => {
           setPdfRefreshNonce((n) => n + 1);
           if (bootstrapData?.revocable_document_id === documentId) {
-            void loadBootstrap();
+            void refreshAuth();
           }
           if (activePersona) {
             void loadDocumentsForActivePersona(activePersona, true);
+          }
+        }}
+      />
+
+      <TenantManagementModal
+        open={tenantModalOpen}
+        activeIdentity={activePersona}
+        onClose={() => setTenantModalOpen(false)}
+        onDirectoryChanged={() => {
+          if (activePersona) {
+            void loadTenantDirectory(activePersona);
           }
         }}
       />

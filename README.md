@@ -104,7 +104,7 @@ Every security boundary is continuously verified against a live multi-store adve
 
 | Verification Gate | Threat Defeated | Enforced Boundary | Suite |
 | :--- | :--- | :--- | :--- |
-| **Catalog RLS Audit** | Missing `FORCE RLS`, non-composite PK/FK existence leaks, over-privileged DML grants, or `SECURITY DEFINER` `search_path` hijacking | All 7 tenant tables (`tenants`, `documents`, `audit_logs`, `document_versions`, `document_chunks`, `pii_vault_entries`, `document_tombstones`) + `public.erase_pii_vault_entries` | [`check_rls.py`](.agents/skills/rls-audit/check_rls.py) |
+| **Catalog RLS Audit** | Missing `FORCE RLS`, non-composite PK/FK existence leaks, over-privileged DML grants, or `SECURITY DEFINER` `search_path` hijacking | All 10 tenant tables (`tenants`, `documents`, `audit_logs`, `document_versions`, `document_chunks`, `pii_vault_entries`, `document_tombstones`, `tenant_members`, `tenant_groups`, `tenant_group_members`) + `public.erase_pii_vault_entries` | [`check_rls.py`](.agents/skills/rls-audit/check_rls.py) |
 | **Canary 01** | Cross-tenant SQL read/write bleed & PgBouncer pooled connection state leakage | Transaction-local `set_config('app.tenant_id', ..., true)` + `FORCE ROW LEVEL SECURITY` | [`test_canary_01`](evals/canaries/test_canary_01_postgres_rls_pgbouncer.py) |
 | **Canary 02** | Cross-tenant ANN/BM25 vector leakage or corpus text exposure in Qdrant | Metadata-only Qdrant payloads + `is_tenant: true` tenant filter + `FORCE RLS` hydration | [`test_canary_02`](evals/canaries/test_canary_02_qdrant_tiered_hybrid.py) |
 | **Canary 03** | Intra-tenant unauthorized document access, reranker side-channel scoring, & existence oracles | Post-ANN / pre-rerank OpenFGA `BatchCheck`, `retrieval.authz.deny` audit log, uniform `confidence_refused=True` | [`test_canary_03`](evals/canaries/test_canary_03_openfga_rebac_revocation.py) |
@@ -172,6 +172,44 @@ curl -fsS http://127.0.0.1:8000/readyz
 Open **`http://localhost:3000`** directly—no manual `seed_demo.py`, `docker cp`, or `chown` steps are needed, and subsequent restarts take a fast-path skip when demo artifacts are already current. Running without `ENABLE_LOCAL_DEMO_ROUTES=true` (the default) or outside `ENVIRONMENT=local` skips demo seeding automatically (`demo-seed` exits `0` immediately).
 
 For air-gapped deployments, bake FastEmbed and Docling models into the images at build time with `PREWARM_MODELS=true docker compose --profile app build` (by default `PREWARM_MODELS=false` caches models in the persistent `model_cache` Docker volume). Default `docker compose up -d --wait` continues to start only the 6 infrastructure services for host development.
+
+### OIDC Authentication & Tenant Provisioning (Production Mode)
+
+Outside local demo mode, switch the backend to asymmetric OIDC/JWKS verification (Keycloak, Auth0, Entra ID, Okta) and keep `ENABLE_LOCAL_DEMO_ROUTES=false`:
+
+```bash
+AUTH_MODE=oidc
+ENABLE_LOCAL_DEMO_ROUTES=false
+OIDC_ISSUER_URL=https://idp.example.com/realms/sentinel
+OIDC_AUDIENCE=sentinel-api
+OIDC_CLIENT_ID=sentinel-web
+OIDC_SCOPES="openid profile email"
+# Exact key (Auth0 dotted URI) or nested dot-path (Keycloak realm_access.roles):
+JWT_TENANT_ID_CLAIM=tenant_id
+JWT_USER_ID_CLAIM=sub
+JWT_ROLES_CLAIM=roles
+JWT_ROLE_MAPPING='{"sentinel-admin":"admin","sentinel-analyst":"analyst"}'
+TENANT_REQUIRE_MEMBER_RECORD=true
+```
+
+Because `public.tenants` stays read-only for the runtime `app_user` role, provision and manage tenants via the operator CLI (`MIGRATION_DATABASE_URL`):
+
+```bash
+# Provision a tenant, initial admin member, and OpenFGA tenant:admin/member tuples
+uv run python -m backend.app.cli.tenants create \
+  --slug acme-corp \
+  --name "Acme Corp" \
+  --admin-user alice@acme.example \
+  --admin-name "Alice Chen" \
+  --admin-email alice@acme.example
+
+# Suspend / re-activate / inspect a tenant
+uv run python -m backend.app.cli.tenants inspect --tenant-id <TENANT_UUID>
+uv run python -m backend.app.cli.tenants suspend --tenant-id <TENANT_UUID> --reason "security_review"
+uv run python -m backend.app.cli.tenants activate --tenant-id <TENANT_UUID>
+```
+
+The Next.js workbench detects `AUTH_MODE=oidc` automatically via `GET /api/v1/auth/config` and runs browser-direct Authorization Code + PKCE (`S256`) login, keeping JWTs strictly in React memory. Once signed in, tenant admins can invite/suspend members and manage OpenFGA-synced groups from the **Tenant** modal (which also populates suggestions in the Document Share dialog).
 
 ### 3. 60-Second Guided Security Tour
 

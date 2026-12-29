@@ -182,6 +182,131 @@ export interface DemoAclToggleResponse {
   readonly granted: boolean;
 }
 
+export interface OidcPublicConfig {
+  readonly issuer: string;
+  readonly authorization_endpoint: string | null;
+  readonly token_endpoint: string | null;
+  readonly end_session_endpoint: string | null;
+  readonly client_id: string | null;
+  readonly scopes: string;
+}
+
+export interface AuthConfigResponse {
+  readonly auth_mode: "static" | "oidc";
+  readonly demo_mode_enabled: boolean;
+  readonly oidc: OidcPublicConfig | null;
+}
+
+export interface ContextResponse {
+  readonly tenant_id: string;
+  readonly user_id: string;
+  readonly roles: readonly string[];
+}
+
+export interface ActiveIdentity {
+  readonly mode: "demo" | "oidc";
+  readonly persona_key: string;
+  readonly display_name: string;
+  readonly tenant_id: string;
+  readonly tenant_name: string;
+  readonly user_id: string;
+  readonly roles: readonly string[];
+  readonly access_token: string;
+  readonly expires_at_ms: number;
+}
+
+export type TenantMemberStatus = "invited" | "active" | "suspended";
+
+export interface TenantSummary {
+  readonly id: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly is_active: boolean;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly member_count: number;
+  readonly active_member_count: number;
+  readonly group_count: number;
+  readonly document_count: number;
+  readonly caller_is_admin: boolean;
+}
+
+export interface TenantMemberRead {
+  readonly id: string;
+  readonly tenant_id: string;
+  readonly user_id: string;
+  readonly display_name: string;
+  readonly email: string | null;
+  readonly roles: readonly string[];
+  readonly status: TenantMemberStatus;
+  readonly invited_by: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+export interface TenantMemberCreateRequest {
+  readonly user_id: string;
+  readonly display_name: string;
+  readonly email?: string | null;
+  readonly roles: readonly string[];
+  readonly status?: "invited" | "active";
+}
+
+export interface TenantMemberUpdateRequest {
+  readonly display_name?: string;
+  readonly roles?: readonly string[];
+  readonly status?: TenantMemberStatus;
+}
+
+export interface TenantMemberDeleteResponse {
+  readonly deleted: true;
+  readonly member_id: string;
+  readonly user_id: string;
+}
+
+export interface TenantGroupRead {
+  readonly id: string;
+  readonly tenant_id: string;
+  readonly group_id: string;
+  readonly name: string;
+  readonly created_by: string;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly member_ids: readonly string[];
+  readonly member_user_ids: readonly string[];
+}
+
+export interface TenantGroupCreateRequest {
+  readonly group_id: string;
+  readonly name: string;
+}
+
+export interface TenantGroupDeleteResponse {
+  readonly deleted: true;
+  readonly group_row_id: string;
+  readonly group_id: string;
+  readonly external_cleanup_complete: boolean;
+}
+
+export interface TenantGroupMemberMutationResponse {
+  readonly group_id: string;
+  readonly group_slug: string;
+  readonly member_id: string;
+  readonly user_id: string;
+  readonly action: "added" | "removed";
+}
+
+export const ASSIGNABLE_ROLES: readonly string[] = [
+  "reader",
+  "analyst",
+  "editor",
+  "reviewer",
+  "pii_officer",
+  "compliance_officer",
+  "dpo",
+  "admin",
+];
+
 export type WorkbenchTheme = "porcelain" | "midnight";
 
 export interface SessionTurnItem {

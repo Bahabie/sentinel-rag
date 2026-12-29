@@ -4,8 +4,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ApiClientError, fetchDocumentPageBlobUrl } from "@/lib/api";
 import {
   hasPiiDetokenizeRole,
+  type ActiveIdentity,
   type CitationBBox,
-  type DemoPersonaBootstrapItem,
   type GroundedCitation,
 } from "@/lib/types";
 
@@ -27,7 +27,7 @@ export interface NumberedCitation {
 
 export interface PdfGroundingViewerProps {
   readonly token: string | null;
-  readonly activePersona: DemoPersonaBootstrapItem | null;
+  readonly activePersona: ActiveIdentity | null;
   readonly selectedDocument: SelectedDocumentTarget | null;
   readonly currentPage: number;
   readonly onPageChange: (pageNo: number) => void;

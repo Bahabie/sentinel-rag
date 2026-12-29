@@ -10,6 +10,8 @@
 import type {
   AnswerRequest,
   AnswerResponse,
+  AuthConfigResponse,
+  ContextResponse,
   DemoAclToggleRequest,
   DemoAclToggleResponse,
   DemoBootstrapResponse,
@@ -22,6 +24,15 @@ import type {
   DocumentUploadResponse,
   SharePrincipalType,
   ShareRelation,
+  TenantGroupCreateRequest,
+  TenantGroupDeleteResponse,
+  TenantGroupMemberMutationResponse,
+  TenantGroupRead,
+  TenantMemberCreateRequest,
+  TenantMemberDeleteResponse,
+  TenantMemberRead,
+  TenantMemberUpdateRequest,
+  TenantSummary,
 } from "./types";
 
 const DEFAULT_API_BASE_URL = "http://127.0.0.1:8000";
@@ -237,6 +248,266 @@ async function performRequest(
     throw await toApiClientError(response);
   }
   return response;
+}
+
+export async function fetchAuthConfig(options?: {
+  signal?: AbortSignal;
+}): Promise<AuthConfigResponse> {
+  const response = await performRequest("/api/v1/auth/config", {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    signal: options?.signal,
+  });
+  return (await response.json()) as AuthConfigResponse;
+}
+
+export async function fetchActiveContext(
+  token: string,
+  options?: { signal?: AbortSignal },
+): Promise<ContextResponse> {
+  const response = await performRequest("/api/v1/context", {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    signal: options?.signal,
+  });
+  return (await response.json()) as ContextResponse;
+}
+
+export async function fetchTenantSummary(
+  token: string,
+  options?: { signal?: AbortSignal },
+): Promise<TenantSummary> {
+  const response = await performRequest("/api/v1/tenant", {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    signal: options?.signal,
+  });
+  return (await response.json()) as TenantSummary;
+}
+
+export async function fetchTenantMembers(
+  token: string,
+  options?: { signal?: AbortSignal },
+): Promise<TenantMemberRead[]> {
+  const response = await performRequest("/api/v1/tenant/members?limit=200", {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    signal: options?.signal,
+  });
+  return (await response.json()) as TenantMemberRead[];
+}
+
+export async function createTenantMember(
+  token: string,
+  payload: TenantMemberCreateRequest,
+  options?: { signal?: AbortSignal },
+): Promise<TenantMemberRead> {
+  const strictBody: {
+    user_id: string;
+    display_name: string;
+    email?: string | null;
+    roles: string[];
+    status: "invited" | "active";
+  } = {
+    user_id: payload.user_id.trim(),
+    display_name: payload.display_name.trim(),
+    roles: [...payload.roles],
+    status: payload.status ?? "active",
+  };
+  if (payload.email !== undefined) {
+    strictBody.email = payload.email ? payload.email.trim() : null;
+  }
+  const response = await performRequest("/api/v1/tenant/members", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(strictBody),
+    signal: options?.signal,
+  });
+  return (await response.json()) as TenantMemberRead;
+}
+
+export async function updateTenantMember(
+  token: string,
+  memberId: string,
+  payload: TenantMemberUpdateRequest,
+  options?: { signal?: AbortSignal },
+): Promise<TenantMemberRead> {
+  if (!UUID_PATTERN.test(memberId) || memberId.toLowerCase() === NIL_UUID) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid member identifier.",
+    });
+  }
+  const strictBody: Record<string, unknown> = {};
+  if (payload.display_name !== undefined) {
+    strictBody.display_name = payload.display_name.trim();
+  }
+  if (payload.roles !== undefined) {
+    strictBody.roles = [...payload.roles];
+  }
+  if (payload.status !== undefined) {
+    strictBody.status = payload.status;
+  }
+  const response = await performRequest(
+    `/api/v1/tenant/members/${encodeURIComponent(memberId)}`,
+    {
+      method: "PATCH",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(strictBody),
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as TenantMemberRead;
+}
+
+export async function deleteTenantMember(
+  token: string,
+  memberId: string,
+  options?: { signal?: AbortSignal },
+): Promise<TenantMemberDeleteResponse> {
+  if (!UUID_PATTERN.test(memberId) || memberId.toLowerCase() === NIL_UUID) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid member identifier.",
+    });
+  }
+  const response = await performRequest(
+    `/api/v1/tenant/members/${encodeURIComponent(memberId)}`,
+    {
+      method: "DELETE",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as TenantMemberDeleteResponse;
+}
+
+export async function fetchTenantGroups(
+  token: string,
+  options?: { signal?: AbortSignal },
+): Promise<TenantGroupRead[]> {
+  const response = await performRequest("/api/v1/tenant/groups", {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    signal: options?.signal,
+  });
+  return (await response.json()) as TenantGroupRead[];
+}
+
+export async function createTenantGroup(
+  token: string,
+  payload: TenantGroupCreateRequest,
+  options?: { signal?: AbortSignal },
+): Promise<TenantGroupRead> {
+  const strictBody = {
+    group_id: payload.group_id.trim(),
+    name: payload.name.trim(),
+  };
+  const response = await performRequest("/api/v1/tenant/groups", {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(strictBody),
+    signal: options?.signal,
+  });
+  return (await response.json()) as TenantGroupRead;
+}
+
+export async function deleteTenantGroup(
+  token: string,
+  groupRowId: string,
+  options?: { signal?: AbortSignal },
+): Promise<TenantGroupDeleteResponse> {
+  if (
+    !UUID_PATTERN.test(groupRowId) ||
+    groupRowId.toLowerCase() === NIL_UUID
+  ) {
+    throw new ApiClientError({
+      status: 422,
+      code: "validation",
+      message: "Invalid group identifier.",
+    });
+  }
+  const response = await performRequest(
+    `/api/v1/tenant/groups/${encodeURIComponent(groupRowId)}`,
+    {
+      method: "DELETE",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as TenantGroupDeleteResponse;
+}
+
+export async function addTenantGroupMember(
+  token: string,
+  groupRowId: string,
+  memberId: string,
+  options?: { signal?: AbortSignal },
+): Promise<TenantGroupMemberMutationResponse> {
+  const response = await performRequest(
+    `/api/v1/tenant/groups/${encodeURIComponent(groupRowId)}/members/${encodeURIComponent(memberId)}`,
+    {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as TenantGroupMemberMutationResponse;
+}
+
+export async function removeTenantGroupMember(
+  token: string,
+  groupRowId: string,
+  memberId: string,
+  options?: { signal?: AbortSignal },
+): Promise<TenantGroupMemberMutationResponse> {
+  const response = await performRequest(
+    `/api/v1/tenant/groups/${encodeURIComponent(groupRowId)}/members/${encodeURIComponent(memberId)}`,
+    {
+      method: "DELETE",
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      signal: options?.signal,
+    },
+  );
+  return (await response.json()) as TenantGroupMemberMutationResponse;
 }
 
 export async function fetchDemoBootstrap(options?: {

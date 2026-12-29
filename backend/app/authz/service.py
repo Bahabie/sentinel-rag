@@ -455,6 +455,146 @@ class OpenFgaAuthorizer:
             document_id=document_id,
         )
 
+    async def grant_tenant_user_relation(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: str,
+        relation: Literal["admin", "member"],
+    ) -> None:
+        """Grant user:<tid>/<uid> tenant admin or member relation on tenant:<tid>."""
+        if relation not in {"admin", "member"}:
+            msg = f"Unsupported tenant relation: {relation!r}."
+            raise AuthzIdentifierError(msg)
+        await self._client.write_tuples(
+            store_id=self._binding.store_id,
+            authorization_model_id=self._binding.authorization_model_id,
+            writes=[
+                FgaTupleKey(
+                    user=format_user_principal(tenant_id, user_id),
+                    relation=relation,
+                    object=format_tenant_object(tenant_id),
+                )
+            ],
+        )
+
+    async def revoke_tenant_user_relation(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: str,
+        relation: Literal["admin", "member"],
+    ) -> None:
+        """Revoke user:<tid>/<uid> tenant admin or member relation idempotently."""
+        if relation not in {"admin", "member"}:
+            msg = f"Unsupported tenant relation: {relation!r}."
+            raise AuthzIdentifierError(msg)
+        await self._client.write_tuples(
+            store_id=self._binding.store_id,
+            authorization_model_id=self._binding.authorization_model_id,
+            deletes=[
+                FgaTupleKey(
+                    user=format_user_principal(tenant_id, user_id),
+                    relation=relation,
+                    object=format_tenant_object(tenant_id),
+                )
+            ],
+        )
+
+    async def revoke_group_member(
+        self,
+        *,
+        tenant_id: UUID,
+        group_id: str,
+        member_user_id: str,
+    ) -> None:
+        """Remove a direct user from group:<tid>/<gid> idempotently."""
+        await self._client.write_tuples(
+            store_id=self._binding.store_id,
+            authorization_model_id=self._binding.authorization_model_id,
+            deletes=[
+                FgaTupleKey(
+                    user=format_user_principal(tenant_id, member_user_id),
+                    relation="member",
+                    object=format_group_object(tenant_id, group_id),
+                )
+            ],
+        )
+
+    async def delete_group_tuples(
+        self,
+        *,
+        tenant_id: UUID,
+        group_id: str,
+    ) -> int:
+        """Purge all OpenFGA membership and share tuples referencing group:<tid>/<gid>."""
+        group_obj = format_group_object(tenant_id, group_id)
+        group_memberset = format_group_memberset(tenant_id, group_id)
+
+        object_tuples = await self._client.read_tuples(
+            store_id=self._binding.store_id,
+            tuple_key_filter={"object": group_obj},
+        )
+        doc_share_tuples = await self._client.read_tuples(
+            store_id=self._binding.store_id,
+            tuple_key_filter={"user": group_memberset, "object": "document:"},
+        )
+        folder_share_tuples = await self._client.read_tuples(
+            store_id=self._binding.store_id,
+            tuple_key_filter={"user": group_memberset, "object": "folder:"},
+        )
+        nested_group_tuples = await self._client.read_tuples(
+            store_id=self._binding.store_id,
+            tuple_key_filter={"user": group_memberset, "object": "group:"},
+        )
+
+        to_delete = list(
+            dict.fromkeys(
+                [
+                    *object_tuples,
+                    *doc_share_tuples,
+                    *folder_share_tuples,
+                    *nested_group_tuples,
+                ]
+            )
+        )
+        if not to_delete:
+            return 0
+        await self._client.write_tuples(
+            store_id=self._binding.store_id,
+            authorization_model_id=self._binding.authorization_model_id,
+            deletes=to_delete,
+        )
+        return len(to_delete)
+
+    async def revoke_user_tenant_and_group_tuples(
+        self,
+        *,
+        tenant_id: UUID,
+        user_id: str,
+        group_ids: Sequence[str] = (),
+    ) -> None:
+        """Revoke tenant admin/member and specified group member tuples for a removed user."""
+        user_principal = format_user_principal(tenant_id, user_id)
+        tenant_obj = format_tenant_object(tenant_id)
+        deletes: list[FgaTupleKey] = [
+            FgaTupleKey(user=user_principal, relation="admin", object=tenant_obj),
+            FgaTupleKey(user=user_principal, relation="member", object=tenant_obj),
+        ]
+        for gid in dict.fromkeys(group_ids):
+            deletes.append(
+                FgaTupleKey(
+                    user=user_principal,
+                    relation="member",
+                    object=format_group_object(tenant_id, gid),
+                )
+            )
+        await self._client.write_tuples(
+            store_id=self._binding.store_id,
+            authorization_model_id=self._binding.authorization_model_id,
+            deletes=deletes,
+        )
+
 
 def build_openfga_document_authorizer(
     authorizer: OpenFgaAuthorizer,

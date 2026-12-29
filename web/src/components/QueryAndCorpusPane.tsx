@@ -6,7 +6,7 @@ import {
   DEMO_PROBE_SCENARIOS,
   type AnswerResponse,
   type CitationMapEntry,
-  type DemoPersonaBootstrapItem,
+  type ActiveIdentity,
   type GroundedCitation,
   type SessionTurnItem,
 } from "@/lib/types";
@@ -14,7 +14,7 @@ import {
 type LeftPopoverId = "probes" | "settings";
 
 export interface QueryAndCorpusPaneProps {
-  readonly activePersona: DemoPersonaBootstrapItem | null;
+  readonly activePersona: ActiveIdentity | null;
   readonly queryText: string;
   readonly onQueryTextChange: (value: string) => void;
   readonly onSubmitQuery: (overrideQuery?: string) => void;
@@ -43,7 +43,7 @@ export interface QueryAndCorpusPaneProps {
   ) => void;
 }
 
-function extractPersonaShortName(persona: DemoPersonaBootstrapItem): string {
+function extractPersonaShortName(persona: ActiveIdentity): string {
   const raw = persona.display_name.trim();
   const parenIdx = raw.indexOf("(");
   if (parenIdx > 0) {

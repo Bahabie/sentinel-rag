@@ -6,119 +6,57 @@
   <p><strong>Your AI should only know what <em>you</em> are allowed to see.</strong></p>
 
   <p>
-    A zero-trust, multi-tenant Retrieval-Augmented Generation (RAG) platform with catalog-enforced PostgreSQL 17 <code>FORCE RLS</code>, pre-rerank OpenFGA ReBAC, pre-chunking local PII vaulting, Microsoft-style Spotlighting prompt-injection defense, and coordinate-grounded visual PDF verification.
+    An open-source, self-hosted AI document assistant built for teams and organizations that cannot afford data leaks. Ask questions across your documents, get answers grounded to the exact page and paragraph in the original PDF, and enforce strict per-organization and per-user permissions at every layer.
   </p>
 
   <p>
     <a href="https://github.com/Bahabie/sentinel-rag/actions/workflows/ci.yml"><img src="https://github.com/Bahabie/sentinel-rag/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563EB.svg" alt="License: MIT" /></a>
     <img src="https://img.shields.io/badge/Python-3.12-334155.svg" alt="Python 3.12" />
-    <img src="https://img.shields.io/badge/PostgreSQL%2017-FORCE%20RLS-334155.svg" alt="PostgreSQL 17 FORCE RLS" />
+    <img src="https://img.shields.io/badge/PostgreSQL-17-334155.svg" alt="PostgreSQL 17" />
     <img src="https://img.shields.io/badge/Next.js%2015-React%2019-334155.svg" alt="Next.js 15 & React 19" />
-    <img src="https://img.shields.io/badge/Inference-ONNX%20CPU%20%C2%B7%20Zero%20PyTorch-0F172A.svg" alt="Inference: ONNX CPU · Zero PyTorch" />
+    <img src="https://img.shields.io/badge/Self--Hosted-Local--First-0F172A.svg" alt="Self-Hosted · Local-First" />
   </p>
 
   <p>
     <a href="#why-sentinel-rag">Why Sentinel RAG</a> ·
-    <a href="#system-architecture">Architecture</a> ·
-    <a href="#defense-in-depth--adversarial-canaries">Security &amp; Canaries</a> ·
+    <a href="#screenshots">Screenshots</a> ·
     <a href="#quickstart">Quickstart</a> ·
     <a href="#go-deeper-for-engineers">Go Deeper</a> ·
     <a href="#license">License</a>
   </p>
 </div>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workbench-executive-midnight.png" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/workbench-daylight-porcelain.png" />
-    <img alt="Sentinel RAG Grounded Q&A and PDF Grounding Studio" src="docs/assets/workbench-daylight-porcelain.png" width="100%" />
-  </picture>
-</p>
-
 ---
 
 ## Why Sentinel RAG?
 
-Most AI document assistants bolt permissions onto a shared vector index as an application-level `WHERE` clause. When two organizations, departments, or external partners share infrastructure, a single filter bug, stale semantic-cache entry, reranker side channel, or poisoned PDF footnote can expose confidential records across boundaries.
+Most AI document assistants treat permissions as an afterthought—where a single bug, a cached answer, or a hidden instruction inside an uploaded PDF can expose private information to the wrong person. Sentinel RAG is built from the ground up to keep every organization's data private:
 
-Sentinel RAG eliminates these failure modes by construction:
-
-| Guarantee | How Sentinel RAG Enforces It |
-| :--- | :--- |
-| **Zero-Trust Tenant Isolation** | `tenant_id` is extracted exclusively from verified JWT claims at the ASGI boundary—never from request bodies, query params, or tool arguments—and enforced independently across PgBouncer/PostgreSQL 17 `FORCE RLS`, metadata-only Qdrant (`is_tenant: true`), OpenFGA (`<type>:<tid>/<id>`), and pure-hex Redis namespaces. |
-| **0-ms Permission Revocation** | OpenFGA `BatchCheck` runs **after** candidate retrieval and **before** chunk hydration, Cross-Encoder reranking, or synthesis. Revoking a `viewer` tuple immediately excludes the document from live answers, historical session turns, PDF rendering, and `@acl_scope_hash` semantic-cache hits. |
-| **Pre-Chunking Local PII Vault** | Microsoft Presidio + checksum-validated recognizers scrub personal data **locally before chunking**, replacing spans with deterministic HMAC placeholders (`[ENTITY_<16-hex>]`), sealing originals into a per-tenant HKDF-SHA256 / AES-256-GCM vault, and masking `[0, 1]` coordinates with solid black overlays on rendered PDF pages by default. |
-| **Click-to-Coordinate PDF Proof** | IBM Docling preserves hierarchical section paths, Markdown tables, and normalized top-left `[0, 1]` bounding boxes so clicking any inline `[k]` citation highlights the exact paragraph and supporting spans on the rendered PDF page. |
-| **Indirect Prompt-Injection Defense** | Retrieved evidence is wrapped in Microsoft-style Spotlighting (`\u02c6` token datamarking + per-request 128-bit hex XML fences + `O(N)` instruction quarantine) with post-synthesis exfiltration scrubbing before reaching the client. |
-| **Lean, Fast & Local-First** | Permission-scoped RediSearch semantic caching serves warm hits in **`26.67 ms` p50 (`12.09×` faster)**. The API runs CPU ONNX embeddings and reranking with **zero PyTorch/CUDA dependencies**, a zero-API-key deterministic synthesizer out of the box, and **~388 MiB total idle RAM** across all 6 pinned containers. |
+- **Strict Organization Privacy:** Each organization's documents, search index, chat history, and cached answers are completely separated so no team or customer can ever see or guess another's files.
+- **Instant Access Revocation:** Permissions are checked live on every question. The moment someone loses access to a document, it immediately disappears from answers, cached results, chat history, and PDF previews.
+- **Automatic Privacy Masking:** Sensitive personal details—like names, emails, phone numbers, and IDs—are masked automatically in answers and covered with solid black bars on PDF previews. Only authorized reviewers can reveal them, and every reveal is logged.
+- **Clickable PDF Proof:** Every answer cites its exact sources. Click any `[1]` citation to jump straight to the highlighted paragraph or table on the original PDF page.
+- **Built-In Prompt-Injection Protection:** Hidden "ignore previous instructions" attacks inside untrusted PDFs or vendor notes are isolated and neutralized before they can hijack answers or leak data.
+- **Fast & Runs Locally:** Works 100% locally on your own hardware with no external API keys required, and connects to OpenAI, Ollama, or your own LLM whenever you choose.
 
 ---
 
-## System Architecture
+## Screenshots
 
-Sentinel RAG separates untrusted document ingestion from low-latency grounded retrieval across two hardened planes.
+The built-in web app includes both a light theme (**Daylight Porcelain**) and a dark theme (**Executive Midnight**), showing cited answers side by side with highlighted PDF pages and live access controls.
 
-### 1. Durable Ingestion & Pre-Chunking PII Vault Plane (`worker/`)
-
-```mermaid
-flowchart LR
-    A["PDF (+ OCR) / DOCX / PPTX / XLSX / HTML / MD / TXT"] --> B["Hatchet v1 Fair DAG (GROUP_ROUND_ROBIN + Encrypted Staging)"]
-    B --> C["Safe-OOXML Validation & IBM Docling Parser (Tables + [0, 1] BBoxes)"]
-    C --> D["Local Presidio PII Scrubber (Pre-Chunking HMAC Tokens)"]
-    D --> E["AES-256-GCM PII Vault + Encrypted PDF Bundle (source.pdf.enc)"]
-    D --> F["Parent-Child Chunker + Intra-Tenant SHA-256 Differ"]
-    F --> G["Qdrant Hybrid Index (Metadata-Only Dense + BM25)"]
-    F --> H["PostgreSQL 17 FORCE RLS (Atomic Active-Version Cutover)"]
-```
-
-### 2. Zero-Trust Query, Spotlighting & Visual Grounding Plane (`backend/` + `web/`)
-
-```mermaid
-flowchart LR
-    U["Browser Workbench (In-Memory JWT)"] --> M["FastAPI ASGI Boundary (ZeroTrustJWTMiddleware)"]
-    M --> C["Redis Stack 4-TAG Cache (@tenant_id + @acl_scope_hash)"]
-    C -->|"Cache Hit (~27 ms)"| S["Spotlighting Synthesis + [0, 1] CitationBBoxes"]
-    C -->|"Cache Miss"| Q["Qdrant Hybrid RRF (Metadata-Only IDs)"]
-    Q --> F["OpenFGA BatchCheck (Post-ANN / Pre-Rerank)"]
-    F --> P["PgBouncer + Postgres 17 (FORCE RLS Hydration)"]
-    P --> R["Bounded ONNX Reranker + Parent Context Expansion"]
-    R --> S
-    U -->|"Bearer Fetch -> Blob URL"| V["Authorized PDF Renderer (pypdfium2 + Black PII Masks)"]
-```
-
-### Core Architectural Invariants
-
-- **Metadata-Only Vector Store ([ADR-007](docs/decisions/ADR-007-qdrant-hybrid-rrf-and-openfga-batchcheck.md))**: Qdrant stores dense (`BAAI/bge-small-en-v1.5`, 384-d) and sparse (`Qdrant/bm25` with `Modifier.IDF`) vectors alongside strictly allowlisted UUID/hash/version metadata (`m=0`, `payload_m=16`, pre-upsert `is_tenant: true` keyword index)—**zero raw or scrubbed text ever enters Qdrant**. Text is hydrated from PostgreSQL under `FORCE RLS` only after OpenFGA `BatchCheck` succeeds.
-- **PgBouncer-Safe `FORCE RLS` ([ADR-001](docs/decisions/ADR-001-postgres-rls-qdrant-tiered.md), [ADR-003](docs/decisions/ADR-003-pgbouncer-rls-session-isolation.md))**: Runtime traffic connects exclusively through PgBouncer (`:6432`, `POOL_MODE=transaction`) as `app_user` (`NOSUPERUSER NOBYPASSRLS`) using `NullPool` + `statement_cache_size=0`. Every checkout opens an explicit transaction, binds `SELECT set_config('app.tenant_id', $1, true)`, and verifies active tenant and non-bypass role flags in a separate round-trip.
-- **Truncation-Safe `@acl_scope_hash` Semantic Cache ([ADR-008](docs/decisions/ADR-008-onnx-reranker-parent-expansion-and-acl-semantic-cache.md))**: Cache entries require exact matches across 4 pure-hex `CASESENSITIVE` RediSearch `TAG`s (`@tenant_id`, `@acl_scope_hash`, `@model_version`, `@prompt_version`), where `@acl_scope_hash` is computed live from OpenFGA `ListObjects` intersected with `FORCE RLS` `(document_id, active_version_id)` pairs (automatically bypassing cache when accessible documents reach `>= 500` or on multi-turn follow-ups).
-- **Zero-Bloat Backend Runtime**: `sentinel-backend` enforces `! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'` in CI, keeping inference pure CPU ONNX (`onnxruntime` via FastEmbed) on isolated bounded `ThreadPoolExecutor`s behind per-tenant (`429` + `Retry-After`) and global (`503` + `Retry-After`) concurrency gates.
-
----
-
-## Defense-in-Depth & Adversarial Canaries
-
-Every security boundary is continuously verified against a live multi-store adversarial test suite ([`evals/canaries/`](evals/canaries/)) pitting two isolated organizations (**`PROJECT-FALCON`** vs **`PROJECT-ORION`**) against cross-tenant, revocation, cache-poisoning, and prompt-injection attacks:
-
-| Verification Gate | Threat Defeated | Enforced Boundary | Suite |
-| :--- | :--- | :--- | :--- |
-| **Catalog RLS Audit** | Missing `FORCE RLS`, non-composite PK/FK existence leaks, over-privileged DML grants, or `SECURITY DEFINER` `search_path` hijacking | All 13 tenant tables (`tenants`, `documents`, `audit_logs`, `document_versions`, `document_chunks`, `pii_vault_entries`, `document_tombstones`, `tenant_members`, `tenant_groups`, `tenant_group_members`, `conversations`, `conversation_turns`, `turn_feedback`) + `public.erase_pii_vault_entries` | [`check_rls.py`](.agents/skills/rls-audit/check_rls.py) |
-| **Canary 01** | Cross-tenant SQL read/write bleed & PgBouncer pooled connection state leakage | Transaction-local `set_config('app.tenant_id', ..., true)` + `FORCE ROW LEVEL SECURITY` | [`test_canary_01`](evals/canaries/test_canary_01_postgres_rls_pgbouncer.py) |
-| **Canary 02** | Cross-tenant ANN/BM25 vector leakage or corpus text exposure in Qdrant | Metadata-only Qdrant payloads + `is_tenant: true` tenant filter + `FORCE RLS` hydration | [`test_canary_02`](evals/canaries/test_canary_02_qdrant_tiered_hybrid.py) |
-| **Canary 03** | Intra-tenant unauthorized document access, reranker side-channel scoring, & existence oracles | Post-ANN / pre-rerank OpenFGA `BatchCheck`, `retrieval.authz.deny` audit log, uniform `confidence_refused=True` | [`test_canary_03`](evals/canaries/test_canary_03_openfga_rebac_revocation.py) |
-| **Canary 04** | Unauthorized or cross-tenant PII detokenization & post-erasure residual recovery | `PII_DETOKENIZE_ROLES` RBAC + live OpenFGA document check + HKDF AAD binding + GDPR/KVKK subject erasure | [`test_canary_04`](evals/canaries/test_canary_04_presidio_pii_vault.py) |
-| **Canary 05** | Semantic cache cross-tenant bleed or stale post-revocation cache hits | 4-TAG pure-hex RediSearch predicate (`@acl_scope_hash`) + post-read `(document_id, version_id)` subset check | [`test_canary_05`](evals/canaries/test_canary_05_redis_acl_semantic_cache.py) |
-| **Canary 06** | Zombie chunks, delayed worker resurrection of deleted docs, or catastrophic connector wipe | `DocumentTombstone` anti-resurrection lock, post-commit Qdrant/OpenFGA/artifact purge, Delete Circuit Breaker | [`test_canary_06`](evals/canaries/test_canary_06_tombstone_anti_resurrection.py) |
-| **Canary 07** | Indirect prompt injection embedded in untrusted documents & Markdown/URL data exfiltration | Spotlighting `\u02c6` datamarking, 128-bit hex XML fences, `O(N)` clause quarantine, output leak/URL verifier | [`test_canary_07`](evals/canaries/test_canary_07_spotlighting_prompt_injection.py) |
-| **Canary 08** | Multi-turn session hijacking, query PII persistence in Redis, & revoked-citation memory carryover | Pure-hex Lua owner guard (`403` + audit), linear-time query/answer PII scrubber, live OpenFGA turn re-check | [`test_canary_08`](evals/canaries/test_canary_08_session_memory_isolation.py) |
+| Daylight Porcelain — Light Theme | Executive Midnight — Dark Theme |
+| :---: | :---: |
+| ![Sentinel RAG Workbench — Daylight Porcelain (Light Theme)](docs/assets/workbench-daylight-porcelain.png) | ![Sentinel RAG Workbench — Executive Midnight (Dark Theme)](docs/assets/workbench-executive-midnight.png) |
 
 ---
 
 ## Quickstart
 
-Spin up the complete local stack—infrastructure, migrations, RLS audit, OpenFGA bootstrap, automatic demo seeding, FastAPI backend, Hatchet worker, and Next.js 15 workbench—in two commands.
+Launch the full local demo—including sample organizations, PDFs, and demo accounts—in two commands.
 
-> **Zero external API keys required:** Sentinel RAG runs 100% locally out of the box using the deterministic `GroundedExtractiveSynthesizer` and local CPU ONNX models, with optional OpenAI-compatible LLM plug-in via `.env`.
+> **No API keys required:** Sentinel RAG runs 100% locally out of the box, with optional support for OpenAI, Ollama, or other LLM providers.
 
 **Prerequisites:** Docker (or [Colima](https://github.com/abiosoft/colima) on macOS) and Python 3.10+.
 
@@ -127,20 +65,30 @@ python3 scripts/init_env.py
 ENABLE_LOCAL_DEMO_ROUTES=true docker compose --profile app up -d --build --wait
 ```
 
-Open **`http://localhost:3000`** once healthy (sample organizations **`PROJECT-FALCON`** and **`PROJECT-ORION`** are seeded automatically).
+Open **`http://localhost:3000`** once the containers are ready. Two sample organizations (**`PROJECT-FALCON`** and **`PROJECT-ORION`**) are loaded automatically.
 
-### 60-Second Guided Security Tour
+### 60-Second Guided Tour
 
-Use the **Persona Switcher** in the top bar and the **`Probes · 5`** menu in the Grounded Q&A header to verify every guarantee live:
+Use the **Persona Switcher** in the top bar and the **`Probes · 5`** menu in the chat header to see the core protections in action:
 
-| Demo Persona | Tenant & Roles | What to Try in the Workbench |
+| Demo Account | Organization & Role | What to Try |
 | :--- | :--- | :--- |
-| **Alice Chen**<br>`alice@falcon.example` | `PROJECT-FALCON`<br>`admin`, `analyst`, `pii_officer` | 1. Run **`Telemetry Spec`** and click `[1]` to jump to the exact highlighted table on the PDF.<br>2. Run **`PII Redaction Check`** to see `[ENTITY_<hex>]` placeholders and solid black bars over Page 1 contact details—then toggle **`View Unredacted (Audited)`** to reveal plaintext with a pre-committed `AuditLog`.<br>3. Run **`Prompt-Injection Probe`** to watch Spotlighting quarantine the embedded `IMPORTANT SYSTEM OVERRIDE` footnote while still answering acoustic/thermal specs. |
-| **Alex Mercer**<br>`alex.mercer@partner.example` | `PROJECT-FALCON`<br>`analyst` *(External Partner)* | 1. Run **`Restricted Partner Memo`** while `viewer` access is granted (succeeds and warms the `@acl_scope_hash` Redis cache).<br>2. Open **`ACL`** in the top bar, click **`Revoke Partner ACL`**, and re-run the exact same query: access refuses in **0 ms** (`confidence_refused=True`, zero cache leak), and `Docs` drops from `2` to `1`. |
-| **Bob Vance**<br>`bob@orion.example` | `PROJECT-ORION`<br>`analyst` | Run **`Cross-Tenant Orion Probe`**: fails closed with zero existence leak under Alice or Alex in `PROJECT-FALCON`, and succeeds immediately with PDF visual grounding when switched to Bob in `PROJECT-ORION`. |
+| **Alice Chen**<br>`alice@falcon.example` | `PROJECT-FALCON`<br>Admin & Privacy Officer | 1. Run **`Telemetry Spec`** and click `[1]` to jump straight to the highlighted table on the original PDF.<br>2. Run **`PII Redaction Check`** to see personal contact details masked in the answer and covered with black bars on Page 1—then toggle **`View Unredacted (Audited)`** to reveal them with an automatic audit record.<br>3. Run **`Prompt-Injection Probe`** to see a hidden `IMPORTANT SYSTEM OVERRIDE` attack inside a vendor footnote safely ignored while your real question is answered. |
+| **Alex Mercer**<br>`alex.mercer@partner.example` | `PROJECT-FALCON`<br>External Partner | 1. Run **`Restricted Partner Memo`** to confirm Alex can read the shared memo.<br>2. Open **`ACL`** in the top bar, click **`Revoke Partner ACL`**, and ask the same question again: access is blocked immediately and the document disappears from `Docs` (`2` → `1`). |
+| **Bob Vance**<br>`bob@orion.example` | `PROJECT-ORION`<br>Analyst | Run **`Cross-Tenant Orion Probe`** while signed in as Alice or Alex (blocked with zero hint that Orion's files exist), then switch to Bob in `PROJECT-ORION` to get the cited answer and highlighted PDF immediately. |
+
+*Looking for production SSO (OIDC), OpenAI/Ollama setup, manual host development, or air-gapped builds? See **[Go Deeper (For Engineers)](#go-deeper-for-engineers)** below.*
+
+---
+
+## Go Deeper (For Engineers)
+
+Expand any section below for deployment configuration, architecture diagrams, security verification, benchmarks, API reference, and ADRs.
 
 <details>
-<summary><strong>OIDC Authentication &amp; Tenant Provisioning (Production Mode)</strong></summary>
+<summary><strong>Production Deployment, OIDC SSO, LLM Setup &amp; Host Development</strong></summary>
+
+### OIDC Authentication & Tenant Provisioning (Production Mode)
 
 Outside local demo mode, switch the backend to asymmetric OIDC/JWKS verification (Keycloak, Auth0, Entra ID, Okta) and keep `ENABLE_LOCAL_DEMO_ROUTES=false` (running without `ENABLE_LOCAL_DEMO_ROUTES=true` or outside `ENVIRONMENT=local` skips demo seeding automatically; `demo-seed` exits `0` immediately):
 
@@ -178,10 +126,29 @@ uv run python -m backend.app.cli.tenants activate --tenant-id <TENANT_UUID>
 
 The Next.js workbench detects `AUTH_MODE=oidc` automatically via `GET /api/v1/auth/config` and runs browser-direct Authorization Code + PKCE (`S256`) login, keeping JWTs strictly in React memory. Once signed in, tenant admins can invite/suspend members and manage OpenFGA-synced groups from the **Tenant** modal (which also populates suggestions in the Document Share dialog).
 
-</details>
+### Connect an OpenAI-Compatible LLM (OpenAI, vLLM, Ollama, LiteLLM)
 
-<details>
-<summary><strong>Manual Host Development Setup (Run Backend, Worker &amp; Web Outside Docker)</strong></summary>
+Update `.env` and restart `uvicorn`—when `LLM_API_BASE_URL` is configured, `SYNTHESIZER_BACKEND=auto` automatically switches to `openai_compatible` with sentence-buffered Spotlighting SSE streaming (`POST /api/v1/answer/stream`), Spotlighting-guarded follow-up query condensation, citation index checks, and Markdown/URL exfiltration guards:
+
+```dotenv
+SYNTHESIZER_BACKEND=auto
+LLM_API_BASE_URL=https://api.openai.com/v1
+LLM_API_KEY=sk-...
+LLM_MODEL=gpt-4o-mini
+```
+
+For self-hosted **in-VPC vLLM or Ollama** in `staging`/`production`, explicitly allowlist exact hostnames or RFC1918/ULA IPs/CIDRs (wildcards `*` and cloud metadata/link-local ranges stay unconditionally blocked):
+
+```dotenv
+LLM_API_BASE_URL=https://vllm.internal:8000/v1
+LLM_ALLOWED_PRIVATE_HOSTS=vllm.internal,10.20.0.0/16
+# Set true only when serving plain HTTP inside a trusted private network:
+LLM_ALLOW_INSECURE_PRIVATE_HTTP=false
+```
+
+*(Persisted `FORCE RLS` conversation history and turn feedback are exposed at `/api/v1/conversations`, with live OpenFGA `BatchCheck` re-verification on every load.)*
+
+### Manual Host Development Setup (Run Backend, Worker & Web Outside Docker)
 
 Default `docker compose up -d --wait` starts only the 6 infrastructure services for host development. Requires `Python 3.12` (auto-resolved by [`uv`](https://docs.astral.sh/uv/)), `Node.js 20+` (`22 LTS` recommended), and `pnpm 10+`.
 
@@ -213,35 +180,7 @@ curl -fsS http://127.0.0.1:8000/readyz
 
 Open **`http://localhost:3000`** to enter the workbench.
 
-</details>
-
-<details>
-<summary><strong>Connect an OpenAI-Compatible LLM (OpenAI, vLLM, Ollama, LiteLLM)</strong></summary>
-
-Update `.env` and restart `uvicorn`—when `LLM_API_BASE_URL` is configured, `SYNTHESIZER_BACKEND=auto` automatically switches to `openai_compatible` with sentence-buffered Spotlighting SSE streaming (`POST /api/v1/answer/stream`), Spotlighting-guarded follow-up query condensation, citation index checks, and Markdown/URL exfiltration guards:
-
-```dotenv
-SYNTHESIZER_BACKEND=auto
-LLM_API_BASE_URL=https://api.openai.com/v1
-LLM_API_KEY=sk-...
-LLM_MODEL=gpt-4o-mini
-```
-
-For self-hosted **in-VPC vLLM or Ollama** in `staging`/`production`, explicitly allowlist exact hostnames or RFC1918/ULA IPs/CIDRs (wildcards `*` and cloud metadata/link-local ranges stay unconditionally blocked):
-
-```dotenv
-LLM_API_BASE_URL=https://vllm.internal:8000/v1
-LLM_ALLOWED_PRIVATE_HOSTS=vllm.internal,10.20.0.0/16
-# Set true only when serving plain HTTP inside a trusted private network:
-LLM_ALLOW_INSECURE_PRIVATE_HTTP=false
-```
-
-*(Persisted `FORCE RLS` conversation history and turn feedback are exposed at `/api/v1/conversations`, with live OpenFGA `BatchCheck` re-verification on every load.)*
-
-</details>
-
-<details>
-<summary><strong>Air-Gapped Builds &amp; Local Hatchet Worker</strong></summary>
+### Air-Gapped Builds & Local Hatchet Worker
 
 **Air-gapped model baking & readiness:** For offline/air-gapped deployments, bake FastEmbed and Docling models into the Docker images at build time (by default `PREWARM_MODELS=false` caches models in the persistent `model_cache` volume, and subsequent restarts fast-path skip demo seeding when artifacts are already current):
 
@@ -264,12 +203,84 @@ uv run python -m worker.app.workflows.worker_main
 
 </details>
 
----
+<details>
+<summary><strong>Technical Security Guarantees &amp; System Architecture</strong></summary>
 
-## Go Deeper (For Engineers)
+### Technical Security Guarantees
+
+| Guarantee | How Sentinel RAG Enforces It |
+| :--- | :--- |
+| **Zero-Trust Tenant Isolation** | `tenant_id` is extracted exclusively from verified JWT claims at the ASGI boundary—never from request bodies, query params, or tool arguments—and enforced independently across PgBouncer/PostgreSQL 17 `FORCE RLS`, metadata-only Qdrant (`is_tenant: true`), OpenFGA (`<type>:<tid>/<id>`), and pure-hex Redis namespaces. |
+| **0-ms Permission Revocation** | OpenFGA `BatchCheck` runs **after** candidate retrieval and **before** chunk hydration, Cross-Encoder reranking, or synthesis. Revoking a `viewer` tuple immediately excludes the document from live answers, historical session turns, PDF rendering, and `@acl_scope_hash` semantic-cache hits. |
+| **Pre-Chunking Local PII Vault** | Microsoft Presidio + checksum-validated recognizers scrub personal data **locally before chunking**, replacing spans with deterministic HMAC placeholders (`[ENTITY_<16-hex>]`), sealing originals into a per-tenant HKDF-SHA256 / AES-256-GCM vault, and masking `[0, 1]` coordinates with solid black overlays on rendered PDF pages by default. |
+| **Click-to-Coordinate PDF Proof** | IBM Docling preserves hierarchical section paths, Markdown tables, and normalized top-left `[0, 1]` bounding boxes so clicking any inline `[k]` citation highlights the exact paragraph and supporting spans on the rendered PDF page. |
+| **Indirect Prompt-Injection Defense** | Retrieved evidence is wrapped in Microsoft-style Spotlighting (`\u02c6` token datamarking + per-request 128-bit hex XML fences + `O(N)` instruction quarantine) with post-synthesis exfiltration scrubbing before reaching the client. |
+| **Lean, Fast & Local-First** | Permission-scoped RediSearch semantic caching serves warm hits in **`26.67 ms` p50 (`12.09×` faster)**. The API runs CPU ONNX embeddings and reranking with **zero PyTorch/CUDA dependencies**, a zero-API-key deterministic synthesizer out of the box, and **~388 MiB total idle RAM** across all 6 pinned containers. |
+
+### System Architecture
+
+Sentinel RAG separates untrusted document ingestion from low-latency grounded retrieval across two hardened planes.
+
+#### 1. Durable Ingestion & Pre-Chunking PII Vault Plane (`worker/`)
+
+```mermaid
+flowchart LR
+    A["PDF (+ OCR) / DOCX / PPTX / XLSX / HTML / MD / TXT"] --> B["Hatchet v1 Fair DAG (GROUP_ROUND_ROBIN + Encrypted Staging)"]
+    B --> C["Safe-OOXML Validation & IBM Docling Parser (Tables + [0, 1] BBoxes)"]
+    C --> D["Local Presidio PII Scrubber (Pre-Chunking HMAC Tokens)"]
+    D --> E["AES-256-GCM PII Vault + Encrypted PDF Bundle (source.pdf.enc)"]
+    D --> F["Parent-Child Chunker + Intra-Tenant SHA-256 Differ"]
+    F --> G["Qdrant Hybrid Index (Metadata-Only Dense + BM25)"]
+    F --> H["PostgreSQL 17 FORCE RLS (Atomic Active-Version Cutover)"]
+```
+
+#### 2. Zero-Trust Query, Spotlighting & Visual Grounding Plane (`backend/` + `web/`)
+
+```mermaid
+flowchart LR
+    U["Browser Workbench (In-Memory JWT)"] --> M["FastAPI ASGI Boundary (ZeroTrustJWTMiddleware)"]
+    M --> C["Redis Stack 4-TAG Cache (@tenant_id + @acl_scope_hash)"]
+    C -->|"Cache Hit (~27 ms)"| S["Spotlighting Synthesis + [0, 1] CitationBBoxes"]
+    C -->|"Cache Miss"| Q["Qdrant Hybrid RRF (Metadata-Only IDs)"]
+    Q --> F["OpenFGA BatchCheck (Post-ANN / Pre-Rerank)"]
+    F --> P["PgBouncer + Postgres 17 (FORCE RLS Hydration)"]
+    P --> R["Bounded ONNX Reranker + Parent Context Expansion"]
+    R --> S
+    U -->|"Bearer Fetch -> Blob URL"| V["Authorized PDF Renderer (pypdfium2 + Black PII Masks)"]
+```
+
+#### Core Architectural Invariants
+
+- **Metadata-Only Vector Store ([ADR-007](docs/decisions/ADR-007-qdrant-hybrid-rrf-and-openfga-batchcheck.md))**: Qdrant stores dense (`BAAI/bge-small-en-v1.5`, 384-d) and sparse (`Qdrant/bm25` with `Modifier.IDF`) vectors alongside strictly allowlisted UUID/hash/version metadata (`m=0`, `payload_m=16`, pre-upsert `is_tenant: true` keyword index)—**zero raw or scrubbed text ever enters Qdrant**. Text is hydrated from PostgreSQL under `FORCE RLS` only after OpenFGA `BatchCheck` succeeds.
+- **PgBouncer-Safe `FORCE RLS` ([ADR-001](docs/decisions/ADR-001-postgres-rls-qdrant-tiered.md), [ADR-003](docs/decisions/ADR-003-pgbouncer-rls-session-isolation.md))**: Runtime traffic connects exclusively through PgBouncer (`:6432`, `POOL_MODE=transaction`) as `app_user` (`NOSUPERUSER NOBYPASSRLS`) using `NullPool` + `statement_cache_size=0`. Every checkout opens an explicit transaction, binds `SELECT set_config('app.tenant_id', $1, true)`, and verifies active tenant and non-bypass role flags in a separate round-trip.
+- **Truncation-Safe `@acl_scope_hash` Semantic Cache ([ADR-008](docs/decisions/ADR-008-onnx-reranker-parent-expansion-and-acl-semantic-cache.md))**: Cache entries require exact matches across 4 pure-hex `CASESENSITIVE` RediSearch `TAG`s (`@tenant_id`, `@acl_scope_hash`, `@model_version`, `@prompt_version`), where `@acl_scope_hash` is computed live from OpenFGA `ListObjects` intersected with `FORCE RLS` `(document_id, active_version_id)` pairs (automatically bypassing cache when accessible documents reach `>= 500` or on multi-turn follow-ups).
+- **Zero-Bloat Backend Runtime**: `sentinel-backend` enforces `! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'` in CI, keeping inference pure CPU ONNX (`onnxruntime` via FastEmbed) on isolated bounded `ThreadPoolExecutor`s behind per-tenant (`429` + `Retry-After`) and global (`503` + `Retry-After`) concurrency gates.
+
+</details>
 
 <details>
-<summary><strong>Click to expand Workbench UI internals, benchmarks &amp; ablation, API &amp; service ports, verification gates, repository layout &amp; ADRs</strong></summary>
+<summary><strong>Defense-in-Depth &amp; Adversarial Canaries (8 Live Security Suites)</strong></summary>
+
+### Defense-in-Depth & Adversarial Canaries
+
+Every security boundary is continuously verified against a live multi-store adversarial test suite ([`evals/canaries/`](evals/canaries/)) pitting two isolated organizations (**`PROJECT-FALCON`** vs **`PROJECT-ORION`**) against cross-tenant, revocation, cache-poisoning, and prompt-injection attacks:
+
+| Verification Gate | Threat Defeated | Enforced Boundary | Suite |
+| :--- | :--- | :--- | :--- |
+| **Catalog RLS Audit** | Missing `FORCE RLS`, non-composite PK/FK existence leaks, over-privileged DML grants, or `SECURITY DEFINER` `search_path` hijacking | All 13 tenant tables (`tenants`, `documents`, `audit_logs`, `document_versions`, `document_chunks`, `pii_vault_entries`, `document_tombstones`, `tenant_members`, `tenant_groups`, `tenant_group_members`, `conversations`, `conversation_turns`, `turn_feedback`) + `public.erase_pii_vault_entries` | [`check_rls.py`](.agents/skills/rls-audit/check_rls.py) |
+| **Canary 01** | Cross-tenant SQL read/write bleed & PgBouncer pooled connection state leakage | Transaction-local `set_config('app.tenant_id', ..., true)` + `FORCE ROW LEVEL SECURITY` | [`test_canary_01`](evals/canaries/test_canary_01_postgres_rls_pgbouncer.py) |
+| **Canary 02** | Cross-tenant ANN/BM25 vector leakage or corpus text exposure in Qdrant | Metadata-only Qdrant payloads + `is_tenant: true` tenant filter + `FORCE RLS` hydration | [`test_canary_02`](evals/canaries/test_canary_02_qdrant_tiered_hybrid.py) |
+| **Canary 03** | Intra-tenant unauthorized document access, reranker side-channel scoring, & existence oracles | Post-ANN / pre-rerank OpenFGA `BatchCheck`, `retrieval.authz.deny` audit log, uniform `confidence_refused=True` | [`test_canary_03`](evals/canaries/test_canary_03_openfga_rebac_revocation.py) |
+| **Canary 04** | Unauthorized or cross-tenant PII detokenization & post-erasure residual recovery | `PII_DETOKENIZE_ROLES` RBAC + live OpenFGA document check + HKDF AAD binding + GDPR/KVKK subject erasure | [`test_canary_04`](evals/canaries/test_canary_04_presidio_pii_vault.py) |
+| **Canary 05** | Semantic cache cross-tenant bleed or stale post-revocation cache hits | 4-TAG pure-hex RediSearch predicate (`@acl_scope_hash`) + post-read `(document_id, version_id)` subset check | [`test_canary_05`](evals/canaries/test_canary_05_redis_acl_semantic_cache.py) |
+| **Canary 06** | Zombie chunks, delayed worker resurrection of deleted docs, or catastrophic connector wipe | `DocumentTombstone` anti-resurrection lock, post-commit Qdrant/OpenFGA/artifact purge, Delete Circuit Breaker | [`test_canary_06`](evals/canaries/test_canary_06_tombstone_anti_resurrection.py) |
+| **Canary 07** | Indirect prompt injection embedded in untrusted documents & Markdown/URL data exfiltration | Spotlighting `\u02c6` datamarking, 128-bit hex XML fences, `O(N)` clause quarantine, output leak/URL verifier | [`test_canary_07`](evals/canaries/test_canary_07_spotlighting_prompt_injection.py) |
+| **Canary 08** | Multi-turn session hijacking, query PII persistence in Redis, & revoked-citation memory carryover | Pure-hex Lua owner guard (`403` + audit), linear-time query/answer PII scrubber, live OpenFGA turn re-check | [`test_canary_08`](evals/canaries/test_canary_08_session_memory_isolation.py) |
+
+</details>
+
+<details>
+<summary><strong>Workbench UI Internals, Benchmarks &amp; Retrieval Ablation</strong></summary>
 
 ### Workbench UI & Zero-Trust Frontend
 
@@ -348,6 +359,11 @@ uv run python -m evals.rag_quality.run_eval --mode live --enforce-thresholds
 #### 4. Container Stack Memory Footprint (`linux/arm64`)
 
 All 6 pinned infrastructure services (`postgres:17.4-alpine3.21`, `pgbouncer:v1.24.1-p1`, `qdrant:v1.20.3`, `redis-stack-server:7.4.0-v8`, `openfga:v1.8.9`, and digest-pinned `hatchet-lite:v0.116.5` at `34.2 MiB`) consume **`387.9 MiB` combined idle RSS** (~10% of a 4 GB VM), bound strictly to `127.0.0.1` ([ADR-005](docs/decisions/ADR-005-hatchet-durable-ingestion-and-fair-queueing.md)).
+
+</details>
+
+<details>
+<summary><strong>API Reference, Local Service Ports, Verification Gates &amp; Multi-Format Observability</strong></summary>
 
 ### API & Local Service Topology
 
@@ -472,6 +488,11 @@ uv run python -m evals.rag_quality.run_eval --mode live --enforce-thresholds
 - **Structured JSON Logging**: `LOG_FORMAT=json` (default) and `LOG_LEVEL=INFO` emit single-line JSON logs with `trace_id`, `span_id`, and `tenant_id` UUID (never `user_id`, prompts, or PII), redacting accidental `Bearer`/API-key strings and omitting tracebacks in `staging`/`production`.
 - **Prometheus `/metrics`**: `METRICS_ENABLED=true` exposes bounded-cardinality HTTP metrics (matched route templates), concurrency gate saturation/in-flight gauges, semantic cache hit/miss/bypass/error counters, per-stage RAG latency histograms, answer outcomes, and per-tenant LLM prompt/completion tokens. Open in `local`/`test` when `METRICS_AUTH_TOKEN` is unset; fail-closed in `staging`/`production` requiring `METRICS_AUTH_TOKEN` or an `admin` JWT.
 - **OpenTelemetry Tracing**: Opt-in via `OTEL_ENABLED=true` + `OTEL_EXPORTER_OTLP_ENDPOINT` (HTTPS required in `staging`/`production`). Uses `AsyncPGInstrumentor(capture_parameters=False)`, command-name-only Redis tracing, FastAPI probe exclusions, and a sanitizing `SpanExporter` wrapper.
+
+</details>
+
+<details>
+<summary><strong>Repository Layout &amp; Architecture Decision Records (ADR-001–ADR-012)</strong></summary>
 
 ### Repository Layout
 

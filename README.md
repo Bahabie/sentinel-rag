@@ -28,7 +28,6 @@
   </p>
 </div>
 
-<!-- WORKBENCH_SCREENSHOTS: Uncomment once light (Daylight Porcelain) and dark (Executive Midnight) captures are added:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workbench-executive-midnight.png" />
@@ -36,7 +35,6 @@
     <img alt="Sentinel RAG Grounded Q&A and PDF Grounding Studio" src="docs/assets/workbench-daylight-porcelain.png" width="100%" />
   </picture>
 </p>
--->
 
 ---
 

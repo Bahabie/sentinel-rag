@@ -33,7 +33,7 @@ from worker.app.pii.crypto import (
     decrypt_pii_value,
     derive_tenant_key,
 )
-from worker.app.pii.scrubber import PendingVaultEntry
+from worker.app.pii.types import PendingVaultEntry
 
 SENTINEL_VAULT_NAMESPACE = UUID("3e91a5d2-74c0-4a1e-8c53-91b0f47e6218")
 

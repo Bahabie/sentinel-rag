@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useState } from "react";
+import { AuditLogPanel } from "@/components/AuditLogPanel";
 import {
   ApiClientError,
   addTenantGroupMember,
@@ -22,7 +23,7 @@ import {
   type TenantSummary,
 } from "@/lib/types";
 
-type TenantModalTab = "overview" | "members" | "groups";
+type TenantModalTab = "overview" | "members" | "groups" | "audit";
 
 export interface TenantManagementModalProps {
   readonly open: boolean;
@@ -61,6 +62,12 @@ export function TenantManagementModal({
 
   const token = activeIdentity?.access_token ?? null;
   const isAdmin = Boolean(activeIdentity?.roles.includes("admin"));
+
+  useEffect(() => {
+    if (!isAdmin && tab === "audit") {
+      setTab("overview");
+    }
+  }, [isAdmin, tab]);
 
   const loadDirectory = useCallback(async () => {
     if (!token) {
@@ -372,7 +379,11 @@ export function TenantManagementModal({
         }
       }}
     >
-      <div className="glass-popover flex max-h-[88vh] w-full max-w-3xl flex-col rounded-3xl p-6">
+      <div
+        className={`glass-popover flex max-h-[88vh] w-full flex-col rounded-3xl p-6 ${
+          tab === "audit" ? "max-w-4xl" : "max-w-3xl"
+        }`}
+      >
         <div className="flex items-start justify-between gap-3 border-b border-[var(--divider-subtle)] pb-3">
           <div>
             <h2 className="text-base font-semibold text-[var(--text-primary)]">
@@ -392,15 +403,20 @@ export function TenantManagementModal({
         </div>
 
         {/* Tabs */}
-        <div className="mt-3 flex items-center gap-1 border-b border-[var(--divider-subtle)] pb-2">
-          {(["overview", "members", "groups"] as const).map((id) => {
+        <div className="mt-3 flex flex-wrap items-center gap-1 border-b border-[var(--divider-subtle)] pb-2">
+          {(isAdmin
+            ? (["overview", "members", "groups", "audit"] as const)
+            : (["overview", "members", "groups"] as const)
+          ).map((id) => {
             const active = tab === id;
             const label =
               id === "overview"
                 ? "Overview"
                 : id === "members"
                   ? `Members (${members.length})`
-                  : `Groups (${groups.length})`;
+                  : id === "groups"
+                    ? `Groups (${groups.length})`
+                    : "Audit Log";
             return (
               <button
                 key={id}
@@ -636,16 +652,31 @@ export function TenantManagementModal({
                       })}
                     </div>
                     <div className="flex items-center gap-2">
-                      <select
-                        value={newStatus}
-                        onChange={(e) =>
-                          setNewStatus(e.target.value as "invited" | "active")
-                        }
-                        className="rounded-lg border border-[var(--divider-strong)] bg-transparent px-2 py-1 text-xs text-[var(--text-primary)]"
-                      >
-                        <option value="active">active</option>
-                        <option value="invited">invited</option>
-                      </select>
+                      <div className="relative inline-flex items-center">
+                        <select
+                          aria-label="Member initial status"
+                          value={newStatus}
+                          onChange={(e) =>
+                            setNewStatus(e.target.value as "invited" | "active")
+                          }
+                          className="appearance-none rounded-lg border border-[var(--divider-strong)] bg-[var(--input-bg)] py-1 pl-2.5 pr-7 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--text-muted)] focus:border-[#2563EB] focus:outline-none"
+                        >
+                          <option value="active">active</option>
+                          <option value="invited">invited</option>
+                        </select>
+                        <svg
+                          aria-hidden="true"
+                          className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-[var(--text-muted)]"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        >
+                          <path d="m6 9 6 6 6-6" />
+                        </svg>
+                      </div>
                       <button
                         type="submit"
                         disabled={mutating}
@@ -658,6 +689,8 @@ export function TenantManagementModal({
                 </form>
               ) : null}
             </div>
+          ) : tab === "audit" && isAdmin && token ? (
+            <AuditLogPanel token={token} tenantId={activeIdentity.tenant_id} />
           ) : (
             <div className="space-y-4">
               <div className="space-y-2.5">
@@ -731,23 +764,37 @@ export function TenantManagementModal({
 
                         {isAdmin && availableMembers.length > 0 ? (
                           <div className="mt-2.5 flex items-center gap-2">
-                            <select
-                              value={groupMemberPick[group.id] ?? ""}
-                              onChange={(e) =>
-                                setGroupMemberPick((prev) => ({
-                                  ...prev,
-                                  [group.id]: e.target.value,
-                                }))
-                              }
-                              className="flex-1 rounded-lg border border-[var(--divider-strong)] bg-transparent px-2.5 py-1 text-xs text-[var(--text-primary)]"
-                            >
-                              <option value="">Select member to add…</option>
-                              {availableMembers.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.display_name} ({m.user_id})
-                                </option>
-                              ))}
-                            </select>
+                            <div className="relative flex-1">
+                              <select
+                                value={groupMemberPick[group.id] ?? ""}
+                                onChange={(e) =>
+                                  setGroupMemberPick((prev) => ({
+                                    ...prev,
+                                    [group.id]: e.target.value,
+                                  }))
+                                }
+                                className="w-full appearance-none rounded-lg border border-[var(--divider-strong)] bg-[var(--input-bg)] py-1 pl-2.5 pr-7 text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--text-muted)] focus:border-[#2563EB] focus:outline-none"
+                              >
+                                <option value="">Select member to add…</option>
+                                {availableMembers.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.display_name} ({m.user_id})
+                                  </option>
+                                ))}
+                              </select>
+                              <svg
+                                aria-hidden="true"
+                                className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              >
+                                <path d="m6 9 6 6 6-6" />
+                              </svg>
+                            </div>
                             <button
                               type="button"
                               disabled={mutating || !groupMemberPick[group.id]}

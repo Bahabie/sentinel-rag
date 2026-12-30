@@ -26,7 +26,7 @@ from worker.app.ingestion.pipeline import (
 )
 from worker.app.parsers.base import DocumentParseError
 from worker.app.pii.crypto import PiiCryptoError
-from worker.app.pii.scrubber import PiiScrubbingError
+from worker.app.pii.types import PiiScrubbingError
 from worker.app.workflows.contracts import (
     ArtifactKind,
     IngestionWorkflowInput,

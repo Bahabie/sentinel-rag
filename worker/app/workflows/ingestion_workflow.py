@@ -20,7 +20,7 @@ from worker.app.ingestion.lifecycle import IngestionRejectedError
 from worker.app.ingestion.pipeline import IngestionRequest, TenantIngestionPipeline
 from worker.app.parsers.base import DocumentParseError
 from worker.app.pii.crypto import PiiCryptoError
-from worker.app.pii.scrubber import PiiScrubbingError
+from worker.app.pii.types import PiiScrubbingError
 from worker.app.workflows.contracts import IngestionWorkflowInput, PublishOutcome, StepOutcome
 from worker.app.workflows.staging import EncryptedStagingStore
 from worker.app.workflows.steps import (

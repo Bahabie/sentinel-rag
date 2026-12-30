@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import unicodedata
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -600,3 +600,30 @@ class ConversationDeleteResponse(BaseModel):
 
     deleted: Literal[True] = True
     conversation_id: UUID
+
+
+class AuditLogRead(BaseModel):
+    """Read-only projection of an immutable tenant-scoped AuditLog entry."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: UUID
+    tenant_id: UUID
+    actor_id: str
+    action: str
+    document_id: UUID | None = None
+    ip_address: str | None = None
+    details_json: dict[str, Any]
+    created_at: datetime
+
+
+class AuditLogListResponse(BaseModel):
+    """Paginated response envelope for admin audit log queries."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    items: list[AuditLogRead]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=200)
+    offset: int = Field(ge=0)
+    has_more: bool

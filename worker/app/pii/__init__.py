@@ -16,6 +16,13 @@ from worker.app.pii.crypto import (
     derive_tenant_key,
     encrypt_pii_value,
 )
+from worker.app.pii.types import (
+    PendingVaultEntry,
+    PiiScrubber,
+    PiiScrubbingError,
+    PlaceholderCollisionError,
+    ScrubOutcome,
+)
 
 if TYPE_CHECKING:
     from worker.app.pii.policy import (
@@ -26,12 +33,7 @@ if TYPE_CHECKING:
     )
     from worker.app.pii.scrubber import (
         SUPPORTED_PII_ENTITIES,
-        PendingVaultEntry,
-        PiiScrubber,
-        PiiScrubbingError,
-        PlaceholderCollisionError,
         PresidioPiiScrubber,
-        ScrubOutcome,
         build_offline_analyzer,
     )
     from worker.app.pii.vault import (
@@ -60,12 +62,7 @@ _POLICY_EXPORTS: frozenset[str] = frozenset(
 _SCRUBBER_EXPORTS: frozenset[str] = frozenset(
     {
         "SUPPORTED_PII_ENTITIES",
-        "PendingVaultEntry",
-        "PiiScrubber",
-        "PiiScrubbingError",
-        "PlaceholderCollisionError",
         "PresidioPiiScrubber",
-        "ScrubOutcome",
         "build_offline_analyzer",
     }
 )

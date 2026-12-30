@@ -65,8 +65,8 @@ Sentinel RAG separates untrusted document ingestion from low-latency grounded re
 
 ```mermaid
 flowchart LR
-    A["PDF / Markdown Input"] --> B["Hatchet v1 Fair DAG (GROUP_ROUND_ROBIN + Encrypted Staging)"]
-    B --> C["IBM Docling Parser (Tables + [0, 1] Top-Left BBoxes)"]
+    A["PDF (+ OCR) / DOCX / PPTX / XLSX / HTML / MD / TXT"] --> B["Hatchet v1 Fair DAG (GROUP_ROUND_ROBIN + Encrypted Staging)"]
+    B --> C["Safe-OOXML Validation & IBM Docling Parser (Tables + [0, 1] BBoxes)"]
     C --> D["Local Presidio PII Scrubber (Pre-Chunking HMAC Tokens)"]
     D --> E["AES-256-GCM PII Vault + Encrypted PDF Bundle (source.pdf.enc)"]
     D --> F["Parent-Child Chunker + Intra-Tenant SHA-256 Differ"]
@@ -104,7 +104,7 @@ Every security boundary is continuously verified against a live multi-store adve
 
 | Verification Gate | Threat Defeated | Enforced Boundary | Suite |
 | :--- | :--- | :--- | :--- |
-| **Catalog RLS Audit** | Missing `FORCE RLS`, non-composite PK/FK existence leaks, over-privileged DML grants, or `SECURITY DEFINER` `search_path` hijacking | All 10 tenant tables (`tenants`, `documents`, `audit_logs`, `document_versions`, `document_chunks`, `pii_vault_entries`, `document_tombstones`, `tenant_members`, `tenant_groups`, `tenant_group_members`) + `public.erase_pii_vault_entries` | [`check_rls.py`](.agents/skills/rls-audit/check_rls.py) |
+| **Catalog RLS Audit** | Missing `FORCE RLS`, non-composite PK/FK existence leaks, over-privileged DML grants, or `SECURITY DEFINER` `search_path` hijacking | All 13 tenant tables (`tenants`, `documents`, `audit_logs`, `document_versions`, `document_chunks`, `pii_vault_entries`, `document_tombstones`, `tenant_members`, `tenant_groups`, `tenant_group_members`, `conversations`, `conversation_turns`, `turn_feedback`) + `public.erase_pii_vault_entries` | [`check_rls.py`](.agents/skills/rls-audit/check_rls.py) |
 | **Canary 01** | Cross-tenant SQL read/write bleed & PgBouncer pooled connection state leakage | Transaction-local `set_config('app.tenant_id', ..., true)` + `FORCE ROW LEVEL SECURITY` | [`test_canary_01`](evals/canaries/test_canary_01_postgres_rls_pgbouncer.py) |
 | **Canary 02** | Cross-tenant ANN/BM25 vector leakage or corpus text exposure in Qdrant | Metadata-only Qdrant payloads + `is_tenant: true` tenant filter + `FORCE RLS` hydration | [`test_canary_02`](evals/canaries/test_canary_02_qdrant_tiered_hybrid.py) |
 | **Canary 03** | Intra-tenant unauthorized document access, reranker side-channel scoring, & existence oracles | Post-ANN / pre-rerank OpenFGA `BatchCheck`, `retrieval.authz.deny` audit log, uniform `confidence_refused=True` | [`test_canary_03`](evals/canaries/test_canary_03_openfga_rebac_revocation.py) |
@@ -116,49 +116,20 @@ Every security boundary is continuously verified against a live multi-store adve
 
 ---
 
-## Quickstart (3-Minute Local Demo)
+## Quickstart (One-Command Local Demo)
 
-Spin up the complete 6-service security stack, seed two sample organizations (**`PROJECT-FALCON`** and **`PROJECT-ORION`**), and explore live permission revocation, PII redaction overlays, and prompt-injection quarantine in your browser.
+Spin up the complete stack (infrastructure, migrations, RLS audit, OpenFGA bootstrap, automatic fail-closed demo seeding, FastAPI backend, Hatchet worker, and Next.js 15 workbench) with a single command. Two sample organizations (**`PROJECT-FALCON`** and **`PROJECT-ORION`**) are seeded automatically so you can explore live permission revocation, PII redaction overlays, and prompt-injection quarantine in your browser.
 
 > **Zero external API keys required:** Sentinel RAG runs 100% locally out of the box using the deterministic `GroundedExtractiveSynthesizer` and local CPU ONNX models, with optional OpenAI-compatible LLM plug-in via `.env`.
 
-**Prerequisites:** `Python 3.12` (pinned in `.python-version` and auto-resolved by `uv`), [`uv`](https://docs.astral.sh/uv/), `Node.js 20+` (`22 LTS` recommended), `pnpm 10+`, and Docker (or [Colima](https://github.com/abiosoft/colima) on macOS).
+**Prerequisites:** Docker (or [Colima](https://github.com/abiosoft/colima) on macOS) and Python 3.10+ (for `scripts/init_env.py`).
 
-### 1. Start local infrastructure & run migrations
-
-`.env.example` ships pre-configured with local-only development credentials (`ENVIRONMENT=local`; deployed `staging`/`production` environments automatically reject committed placeholder secrets at startup).
+### 1. Generate secrets & launch the full stack
 
 ```bash
-cp .env.example .env
-
 # macOS Apple Silicon (if using Colima):
 colima start --cpu 4 --memory 4 --vm-type vz --vz-rosetta
 
-docker compose up -d --wait
-uv sync
-uv run alembic -c backend/alembic.ini upgrade head
-```
-
-### 2. Seed the demo corpus & launch the stack
-
-```bash
-# Step A — idempotently seed PROJECT-FALCON & PROJECT-ORION PDFs, PII masks, and OpenFGA tuples
-uv run python scripts/seed_demo.py
-
-# Terminal 1 — start the FastAPI backend (with loopback-only local demo routes enabled)
-ENABLE_LOCAL_DEMO_ROUTES=true uv run uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
-
-# Terminal 2 — start the Next.js 15 visual grounding workbench
-pnpm --dir web install && pnpm --dir web dev
-```
-
-Open **`http://localhost:3000`** to enter the workbench.
-
-### One-Command Deploy (Docker Compose `app` Profile)
-
-To run the entire stack (init jobs + `backend`, `worker`, and `web`) in containers instead of host processes—including automatic, fail-closed, idempotent demo PDF and OpenFGA seeding when `ENVIRONMENT=local` and `ENABLE_LOCAL_DEMO_ROUTES=true`:
-
-```bash
 # Generate .env with fresh CSPRNG secrets (mode 0600; never prints secret values)
 python3 scripts/init_env.py
 
@@ -171,7 +142,36 @@ curl -fsS http://127.0.0.1:8000/readyz
 
 Open **`http://localhost:3000`** directly—no manual `seed_demo.py`, `docker cp`, or `chown` steps are needed, and subsequent restarts take a fast-path skip when demo artifacts are already current. Running without `ENABLE_LOCAL_DEMO_ROUTES=true` (the default) or outside `ENVIRONMENT=local` skips demo seeding automatically (`demo-seed` exits `0` immediately).
 
-For air-gapped deployments, bake FastEmbed and Docling models into the images at build time with `PREWARM_MODELS=true docker compose --profile app build` (by default `PREWARM_MODELS=false` caches models in the persistent `model_cache` Docker volume). Default `docker compose up -d --wait` continues to start only the 6 infrastructure services for host development.
+For air-gapped deployments, bake FastEmbed and Docling models into the images at build time with `PREWARM_MODELS=true docker compose --profile app build` (by default `PREWARM_MODELS=false` caches models in the persistent `model_cache` Docker volume).
+
+<details>
+<summary><strong>Manual Host Development Setup (Run Backend, Worker &amp; Web Outside Docker)</strong></summary>
+
+Default `docker compose up -d --wait` starts only the 6 infrastructure services for host development. Requires `Python 3.12` (auto-resolved by [`uv`](https://docs.astral.sh/uv/)), `Node.js 20+` (`22 LTS` recommended), and `pnpm 10+`.
+
+`.env.example` ships pre-configured with local-only development credentials (`ENVIRONMENT=local`; deployed `staging`/`production` environments automatically reject committed placeholder secrets at startup).
+
+```bash
+cp .env.example .env
+
+# Start the 6 infrastructure services and apply Alembic migrations
+docker compose up -d --wait
+uv sync
+uv run alembic -c backend/alembic.ini upgrade head
+
+# Seed PROJECT-FALCON & PROJECT-ORION PDFs, PII masks, members, groups, and OpenFGA tuples
+uv run python scripts/seed_demo.py
+
+# Terminal 1 — start the FastAPI backend (with loopback-only local demo routes enabled)
+ENABLE_LOCAL_DEMO_ROUTES=true uv run uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+
+# Terminal 2 — start the Next.js 15 visual grounding workbench
+pnpm --dir web install && pnpm --dir web dev
+```
+
+Open **`http://localhost:3000`** to enter the workbench.
+
+</details>
 
 ### OIDC Authentication & Tenant Provisioning (Production Mode)
 
@@ -211,7 +211,7 @@ uv run python -m backend.app.cli.tenants activate --tenant-id <TENANT_UUID>
 
 The Next.js workbench detects `AUTH_MODE=oidc` automatically via `GET /api/v1/auth/config` and runs browser-direct Authorization Code + PKCE (`S256`) login, keeping JWTs strictly in React memory. Once signed in, tenant admins can invite/suspend members and manage OpenFGA-synced groups from the **Tenant** modal (which also populates suggestions in the Document Share dialog).
 
-### 3. 60-Second Guided Security Tour
+### 2. 60-Second Guided Security Tour
 
 Use the **Persona Switcher** in the top bar and the **`Probes · 5`** menu in the Grounded Q&A header to verify every guarantee live:
 
@@ -275,9 +275,10 @@ uv run python -m worker.app.workflows.worker_main
 The [`web/`](web/) application (Next.js 15 App Router, React 19, TypeScript `strict` + `noUncheckedIndexedAccess`, Tailwind CSS v4) is engineered as a security-first inspection studio:
 
 - **Three-Zone Progressive Disclosure:**
-  - **Top Security Bar (`TopSecurityBar.tsx`):** Pairs the vector brand lockup with the **Persona Switcher**, single-open **`Claims`** (in-memory JWT passport & copyable tenant UUID), **`ACL`** (0-ms OpenFGA partner tuple control), **`Docs`** (OpenFGA `ListObjects` + `FORCE RLS` corpus selector), **API & Token Status**, and **Theme Toggle**.
-  - **Grounded Q&A Studio (`QueryAndCorpusPane.tsx`):** Multi-turn thread stream with header popovers for **`Probes · 5`** (seeded verification scenarios) and **`Session` / `Stateless`** (Redis pure-hex session memory & `@acl_scope_hash` semantic cache toggles), clickable inline `[k]` citation chips, live security telemetry (`cache_hit`, `acl_scope_hash_prefix`, `spotlighting_applied`, `synthesizer_model`), and an expandable Parent/Child evidence drawer.
-  - **PDF Grounding Studio (`PdfGroundingViewer.tsx`):** Renders normalized `[0, 1]` `CitationBBox` overlays distinguishing `[k] ACTIVE` primary spans from sibling `SUPPORTING SPAN`s, alongside pagination, DPI & **`Grounding`** controls, and the `PII_DETOKENIZE_ROLES`-gated **`View Unredacted (Audited)`** switch.
+  - **Top Security Bar (`TopSecurityBar.tsx`):** Pairs the vector brand lockup with the **Persona Switcher** (or OIDC sign-out pill), single-open **`Claims`** (in-memory JWT passport & copyable tenant UUID), **`Tenant`** (overview, member directory, OpenFGA-synced groups, and admin-only **Audit Log** explorer), **`ACL`** (0-ms OpenFGA partner tuple control in demo mode), **`Docs`** (OpenFGA `ListObjects` + `FORCE RLS` corpus selector with upload/share/delete modals and live ingestion polling), **API & Token Status**, and **Theme Toggle**.
+  - **Grounded Q&A Studio (`QueryAndCorpusPane.tsx`):** Progressive SSE streaming with Stop/Cancel control, multi-turn thread stream with header popovers for **`History`** (persisted `FORCE RLS` conversations with live revocation badges), **`Probes · 5`** (seeded verification scenarios), and **`Session` / `Stateless`** (session memory & `@acl_scope_hash` semantic cache toggles), clickable inline `[k]` citation chips, per-turn thumbs up/down feedback, live security telemetry (`cache_hit`, `acl_scope_hash_prefix`, `spotlighting_applied`, `synthesizer_model`), and an expandable Parent/Child evidence drawer.
+  - **PDF Grounding Studio (`PdfGroundingViewer.tsx`):** Renders normalized `[0, 1]` `CitationBBox` overlays distinguishing `[k] ACTIVE` primary spans from sibling `SUPPORTING SPAN`s, alongside pagination, DPI & **`Grounding`** controls, format-specific status cards for non-PDF/in-progress uploads, and the `PII_DETOKENIZE_ROLES`-gated **`View Unredacted (Audited)`** switch.
+  - **Auth & Lifecycle Modals (`AuthProvider.tsx`, `DocumentLifecycleModal.tsx`, `TenantManagementModal.tsx`, `AuditLogPanel.tsx`):** Auto-detects `AUTH_MODE=oidc` for Authorization Code + PKCE (`S256`) login (`/auth/callback`), supports multi-format upload with PDF-only OCR toggle, document share/unshare + deletion, tenant member/group management, and filterable admin-only `AuditLog` inspection.
 - **Dual-Theme Glassmorphism & Strict Typography Contract:** Ships **Daylight Porcelain** (default) and **Executive Midnight** themes on a disciplined 90% neutral monochrome / 10% semantic accent palette (Cobalt-Blue `#2563EB` reserved for active grounding overlays and primary actions; solid black for PII redaction masks). Human-readable scopes (`PROJECT-FALCON`, `PROJECT-ORION`) and controls use `font-sans`, while `font-mono` is strictly reserved for machine identifiers (UUIDs, ACL scope hashes, session IDs, endpoints, and `[k]` indices).
 - **Browser Zero-Trust Guarantees:**
   - **Zero Web Storage:** Demo JWTs, persona scopes, theme state, and multi-turn threads reside exclusively in ephemeral React memory—never `localStorage`, `sessionStorage`, or cookies.
@@ -324,7 +325,26 @@ uv run python -m evals.ablation.run_ablation --mode live
 uv run python -m evals.ablation.run_ablation --mode offline
 ```
 
-#### 3. Container Stack Memory Footprint (`linux/arm64`)
+#### 3. Public-Standards RAG Quality Evaluation ([`evals/rag_quality/EVAL_RESULTS.md`](evals/rag_quality/EVAL_RESULTS.md))
+
+Evaluated on `sentinel-public-standards-v1.0` (`64` real public-standards excerpts across **NIST SP 800-207**, **RFC 7519**, **RFC 7636**, and **RFC 9110**; `24` answerable queries and `6` out-of-corpus refusal probes) against live Qdrant + FastEmbed ONNX (`BAAI/bge-small-en-v1.5` + `Qdrant/bm25`) + Cross-Encoder (`Xenova/ms-marco-MiniLM-L-6-v2`, `min_score=0.25`) + `deterministic-extractive-v1`:
+
+| Metric | Value | Gate | Status |
+| :--- | :---: | :---: | :---: |
+| **Context Recall@5** | **`1.0000`** | `>= 0.75` | PASS |
+| **MRR@5 / NDCG@5** | **`1.0000` / `1.0000`** | — | PASS |
+| **Mean Faithfulness** | **`1.0000`** | `>= 0.80` | PASS |
+| **Mean Answer Relevance** | **`0.8523`** | — | PASS |
+| **Citation Validity Rate** | **`1.0000`** | — | PASS |
+| **Refusal Accuracy** | **`1.0000` (`6/6`)** | `>= 0.80` | PASS |
+| **Latency p50 / p95** | `355.06 ms` / `387.78 ms` | — | — |
+
+```bash
+# Reproduce live quality evaluation with threshold enforcement:
+uv run python -m evals.rag_quality.run_eval --mode live --enforce-thresholds
+```
+
+#### 4. Container Stack Memory Footprint (`linux/arm64`)
 
 All 6 pinned infrastructure services (`postgres:17.4-alpine3.21`, `pgbouncer:v1.24.1-p1`, `qdrant:v1.20.3`, `redis-stack-server:7.4.0-v8`, `openfga:v1.8.9`, and digest-pinned `hatchet-lite:v0.116.5` at `34.2 MiB`) consume **`387.9 MiB` combined idle RSS** (~10% of a 4 GB VM), bound strictly to `127.0.0.1` ([ADR-005](docs/decisions/ADR-005-hatchet-durable-ingestion-and-fair-queueing.md)).
 
@@ -338,12 +358,37 @@ Interactive OpenAPI documentation is served at `http://127.0.0.1:8000/docs` in n
 | :--- | :--- | :--- |
 | `GET /healthz` | Public | Container liveness probe. |
 | `GET /readyz` | Public | Concurrent bounded-timeout dependency readiness probe (`200`/`503` with sanitized `ok`/`unavailable`/`skipped` statuses for Postgres, Qdrant, OpenFGA, Redis). |
+| `GET /metrics` | Open in `local`/`test` when `METRICS_AUTH_TOKEN` unset; `METRICS_AUTH_TOKEN` or `admin` JWT in `staging`/`production` | Prometheus metrics (HTTP templates, gate saturation, cache hits, RAG latencies, per-tenant LLM tokens). |
+| `GET /api/v1/auth/config` | Public | Exposes `auth_mode` (`static`/`oidc`), `demo_mode_enabled`, and public OIDC PKCE endpoints. |
 | `GET /api/v1/context` | Bearer JWT | Returns immutable `ContextVar` identity (`tenant_id`, `user_id`, `roles`). |
-| `GET /api/v1/documents` | Bearer JWT + Read Role | Paginated corpus listing filtered by live OpenFGA `ListObjects` (`authorized_only=true` default; `false` restricted to `admin`). |
-| `POST /api/v1/query` | Bearer JWT + Query Role | Grounded retrieval returning expanded Parent-Child `citations`, `[0, 1]` `bboxes`, `cache_hit`, `acl_scope_hash_prefix`, and `confidence_refused`. |
-| `POST /api/v1/answer` | Bearer JWT + Query Role | Spotlighting-fenced answer synthesis with `citation_map`, `spotlighting_applied`, and optional pure-hex Redis `session_id` memory. |
+| `GET /api/v1/documents` | Bearer JWT + Read Role | Paginated corpus listing filtered by live OpenFGA `ListObjects` (`authorized_only=true` default; `false` restricted to `admin`; optional `include_in_progress`). |
+| `POST /api/v1/documents` | Bearer JWT + Upload Role (`analyst`, `editor`, `admin`) | Multipart upload (`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.html`, `.md`, `.txt`, optional PDF `do_ocr`), safe-OOXML validation, pre-DB title PII redaction, intra-tenant dedup, automatic `owner` tuple, and Hatchet DAG enqueue (`202`). |
+| `GET /api/v1/documents/{id}` | Bearer JWT + OpenFGA `viewer` | Document metadata, active version, and sanitized ingestion stage/failure status. |
+| `DELETE /api/v1/documents/{id}` | Bearer JWT + Owner or `admin` | Tombstone creation, PII vault erasure, and post-commit Qdrant/OpenFGA/artifact purge. |
 | `GET /api/v1/documents/{id}/pages/{page_no}` | Bearer JWT + OpenFGA `viewer` | Renders bounded PDF page PNG with solid black PII `redaction_bboxes` by default (`?unredacted=true` gated by `PII_DETOKENIZE_ROLES` + pre-committed `AuditLog`). |
-| `GET /api/v1/demo/bootstrap` | `ENVIRONMENT=local` + `ENABLE_LOCAL_DEMO_ROUTES=true` + `TrustedHost` + Loopback/RFC1918 Bridge + `X-Sentinel-Demo: 1` | Mints short-lived (15 min) in-memory JWTs strictly for the 3 hardcoded demo personas (`404` everywhere else). |
+| `GET /api/v1/documents/{id}/shares` | Bearer JWT + Owner or `admin` | Lists OpenFGA document share tuples (`user` / `group`). |
+| `POST /api/v1/documents/{id}/shares` | Bearer JWT + Owner or `admin` | Grants a tenant-scoped OpenFGA relation with pre-committed `AuditLog` and rollback on DB error. |
+| `DELETE /api/v1/documents/{id}/shares` | Bearer JWT + Owner or `admin` | Revokes a document share tuple (enforces last-owner `409` guard). |
+| `POST /api/v1/query` | Bearer JWT + Query Role | Grounded retrieval returning expanded Parent-Child `citations`, `[0, 1]` `bboxes`, `cache_hit`, `acl_scope_hash_prefix`, and `confidence_refused`. |
+| `POST /api/v1/answer` | Bearer JWT + Query Role | Spotlighting-fenced answer synthesis with `citation_map`, `spotlighting_applied`, and optional persisted `session_id` / `turn_id`. |
+| `POST /api/v1/answer/stream` | Bearer JWT + Query Role | Sentence-buffered Spotlighting SSE streaming (`meta` → verified `delta` → `done`/`error`). |
+| `GET /api/v1/conversations` | Bearer JWT + Query Role | Paginated list of caller-owned persisted `FORCE RLS` conversations. |
+| `GET /api/v1/conversations/{id}` | Bearer JWT + Query Role + Owner | Loads conversation turns re-verified via live OpenFGA `BatchCheck` + `FORCE RLS` (`access_revoked=true` on revoked citations). |
+| `DELETE /api/v1/conversations/{id}` | Bearer JWT + Query Role + Owner | Deletes a caller-owned conversation and writes `conversation.delete` audit entry. |
+| `POST /api/v1/conversations/{id}/turns/{turn_id}/feedback` | Bearer JWT + Query Role + Owner | Submits thumbs up/down (`rating: 1 \| -1`) with PII-scrubbed optional comment. |
+| `DELETE /api/v1/conversations/{id}/turns/{turn_id}/feedback` | Bearer JWT + Query Role + Owner | Clears feedback on a caller-owned turn. |
+| `GET /api/v1/tenant` | Bearer JWT + Read Role | Active tenant metadata and scoped member/group/document counts. |
+| `GET /api/v1/tenant/members` | Bearer JWT + Read Role | Lists tenant members (optional `status` filter). |
+| `POST /api/v1/tenant/members` | Bearer JWT + `admin` | Adds a tenant member and syncs OpenFGA tenant relation. |
+| `PATCH /api/v1/tenant/members/{id}` | Bearer JWT + `admin` | Updates display name, roles, or status (advisory-locked last-active-admin `409` guard; 0-ms suspension). |
+| `DELETE /api/v1/tenant/members/{id}` | Bearer JWT + `admin` | Removes a tenant member and revokes OpenFGA tenant/group tuples. |
+| `GET /api/v1/tenant/groups` | Bearer JWT + Read Role | Lists tenant groups and direct members. |
+| `POST /api/v1/tenant/groups` | Bearer JWT + `admin` | Creates an intra-tenant group synchronized with OpenFGA. |
+| `DELETE /api/v1/tenant/groups/{id}` | Bearer JWT + `admin` | Deletes a group and purges its OpenFGA tuples. |
+| `POST /api/v1/tenant/groups/{id}/members/{member_id}` | Bearer JWT + `admin` | Adds a member to a group and writes the OpenFGA tuple. |
+| `DELETE /api/v1/tenant/groups/{id}/members/{member_id}` | Bearer JWT + `admin` | Removes a member from a group and revokes the OpenFGA tuple. |
+| `GET /api/v1/audit-logs` | Bearer JWT + `admin` | Read-only, filterable (`category`, `action`, `action_prefix`, `actor_id`, `document_id`, `since`, `until`), paginated `FORCE RLS` audit trail. |
+| `GET /api/v1/demo/bootstrap` | `ENVIRONMENT=local` + `ENABLE_LOCAL_DEMO_ROUTES=true` + `AUTH_MODE=static` + `TrustedHost` + Loopback/RFC1918 Bridge + `X-Sentinel-Demo: 1` | Mints short-lived (15 min) in-memory JWTs strictly for the 3 hardcoded demo personas (`404` everywhere else). |
 | `POST /api/v1/demo/acl/toggle` | Local Demo Guard + Bearer `admin` JWT | Grants or revokes a live OpenFGA `viewer` tuple with transactional `AuditLog` rollback safety. |
 
 #### Local Loopback Service Ports
@@ -371,21 +416,31 @@ Interactive OpenAPI documentation is served at `http://127.0.0.1:8000/docs` in n
 uv run ruff check . && uv run ruff format --check .
 
 # 3. Strict Mypy static type verification across all packages, evals & loadtests
-uv run mypy backend/app worker/app evals/canaries evals/ablation loadtests
+uv run mypy backend/app worker/app evals/canaries evals/ablation evals/rag_quality loadtests
 
-# 4. Deterministic offline unit suites & offline 4-way retrieval ablation
+# 4. Deterministic offline unit suites, ablation & quality eval smoke checks
 uv run pytest \
+  backend/tests/test_audit_logs_api.py \
   backend/tests/test_authz_identifiers_and_model.py \
+  backend/tests/test_conversations_and_feedback_api.py \
+  backend/tests/test_document_formats.py \
+  backend/tests/test_document_lifecycle_api.py \
   backend/tests/test_embeddings_and_qdrant_contract.py \
+  backend/tests/test_observability.py \
+  backend/tests/test_oidc_auth.py \
   backend/tests/test_phase3b1_hardening.py \
   backend/tests/test_reranker_and_expansion.py \
   backend/tests/test_spotlighting_and_answer_api.py \
+  backend/tests/test_streaming_and_llm_config.py \
+  backend/tests/test_tenant_management_api.py \
   worker/tests/test_chunking_and_dedup.py \
   worker/tests/test_normalization_and_hashing.py \
   worker/tests/test_pii_crypto.py \
   evals/ablation/test_ablation_metrics.py \
+  evals/rag_quality/test_rag_quality_eval.py \
   -k "not test_live_ and not live_scoring" -v
 uv run python -m evals.ablation.run_ablation --mode offline
+uv run python -m evals.rag_quality.run_eval --mode offline --no-write
 
 # 5. Frontend strict TypeScript check, ESLint & Next.js 15 production build
 pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build
@@ -396,7 +451,7 @@ pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build
 With `docker compose up -d --wait` and migrations applied:
 
 ```bash
-# 1. PostgreSQL pg_catalog RLS, 7-table grant matrix & SECURITY DEFINER audit (must exit 0)
+# 1. PostgreSQL pg_catalog RLS, 13-table grant matrix & SECURITY DEFINER audit (must exit 0)
 uv run python .agents/skills/rls-audit/check_rls.py
 
 # 2. Full backend + worker unit & live PgBouncer/Qdrant/OpenFGA/Redis/Hatchet integration suites
@@ -423,50 +478,61 @@ uv run python -m evals.rag_quality.run_eval --mode live --enforce-thresholds
 .
 ├── .agents/
 │   ├── rules/                              # Scoped RLS, testing & release-gate engineering rules
-│   └── skills/rls-audit/check_rls.py       # 7-table pg_catalog RLS, grant & SECURITY DEFINER verifier
+│   └── skills/rls-audit/check_rls.py       # 13-table pg_catalog RLS, grant & SECURITY DEFINER verifier
 ├── .github/workflows/ci.yml                # Zero-bloat GitHub Actions CI (Python quality/offline tests + Next.js build)
 ├── backend/
-│   ├── alembic/                            # Async migration runner (migration_owner guards) & revisions 0001..0003
+│   ├── Dockerfile                          # Pinned multi-stage non-root backend image (zero-bloat verified)
+│   ├── alembic/                            # Async migration runner (migration_owner guards) & revisions 0001..0005
 │   ├── app/
-│   │   ├── api/                            # Health/context, /query, /answer, PDF page renderer & local demo routes
+│   │   ├── api/                            # Probes, /metrics, auth, documents, shares, query, stream, conversations, tenant, audit & demo routes
 │   │   ├── authz/                          # OpenFGA schema 1.1 manifest, ULID client, ListObjects & BatchCheck
 │   │   ├── cache/                          # Live @acl_scope_hash resolver & 4-TAG RediSearch semantic cache
-│   │   ├── core/config.py                  # Fail-closed environment, TLS, secret-entropy, LLM & CORS validators
+│   │   ├── cli/tenants.py                  # Operator control-plane CLI (create/suspend/activate/inspect tenants)
+│   │   ├── core/config.py                  # Fail-closed env, OIDC, TLS, secret-entropy, private-LLM allowlist & CORS validators
 │   │   ├── crypto/hkdf_aead.py             # Shared per-tenant HKDF-SHA256 & AES-256-GCM primitives
-│   │   ├── db/                             # 7 composite-key ORM models & two-step verified PgBouncer RLS session
-│   │   ├── documents/                      # Encrypted PDF + PII BBox artifact store & bounded pypdfium2 renderer
-│   │   ├── generation/                     # Microsoft Spotlighting engine, extractive & OpenAI-compat synthesizers
-│   │   ├── memory/                         # Query/answer PII scrubber & Lua-guarded pure-hex Redis session memory
+│   │   ├── db/                             # 13 composite-key ORM models & two-step verified PgBouncer RLS session
+│   │   ├── documents/                      # Safe-OOXML validator, staging, deletion, Hatchet trigger, artifact store & PDF renderer
+│   │   ├── generation/                     # Spotlighting engine, SSE stream verifier, query condenser & synthesizers
+│   │   ├── memory/                         # Query/answer PII scrubber, Redis session memory & RLS ConversationStore
+│   │   ├── observability/                  # Structured JSON logging, Prometheus /metrics & sanitizing OTel tracing
 │   │   ├── retrieval/                      # CPU ONNX embedder/reranker, metadata-only Qdrant store & parent expansion
-│   │   ├── security/                       # Pure-ASGI ZeroTrustJWTMiddleware & immutable request ContextVar
+│   │   ├── security/                       # Pure-ASGI ZeroTrustJWTMiddleware, OIDC/JWKS verifier & immutable ContextVar
 │   │   └── main.py                         # FastAPI app factory, TrustedHost guard, outermost CORS & lifespan cleanup
-│   └── tests/                              # JWT, PgBouncer RLS, OpenFGA, Qdrant, Spotlighting, memory & PDF suites
+│   └── tests/                              # JWT/OIDC, RLS, lifecycle, tenant, streaming, conversations, audit, formats & observability tests
 ├── deploy/
+│   ├── demo/seed-if-enabled.sh             # Fail-closed Compose demo-seed pre-check script
+│   ├── hatchet/bootstrap-worker-token.sh   # Idempotent local Hatchet worker token bootstrapper
 │   ├── openfga/model.fga                   # Tenant-scoped OpenFGA schema 1.1 authorization model
-│   └── postgres/                           # Least-privilege cluster init & idempotent isolated Hatchet DB bootstrap
-├── docs/decisions/                         # MADR v4 Architecture Decision Records (ADR-001 through ADR-009)
+│   ├── postgres/                           # Least-privilege cluster init & idempotent isolated Hatchet DB bootstrap
+│   └── worker/                             # CPU-only Torch dep filter & worker container entrypoint
+├── docs/decisions/                         # MADR v4 Architecture Decision Records (ADR-001 through ADR-012)
 ├── evals/
 │   ├── ablation/                           # 4-way retrieval ablation runner, IR metrics & BENCHMARK_RESULTS.md
-│   └── canaries/                           # Mandatory 8-test live PROJECT-FALCON vs PROJECT-ORION isolation suite
+│   ├── canaries/                           # Mandatory 8-test live PROJECT-FALCON vs PROJECT-ORION isolation suite
+│   └── rag_quality/                        # Public-standards NIST/RFC RAG quality eval & EVAL_RESULTS.md
 ├── loadtests/                              # Async httpx cold/warm semantic-cache & concurrency backpressure benchmark
-├── scripts/seed_demo.py                    # Idempotent local PROJECT-FALCON / PROJECT-ORION PDF & OpenFGA seeder
+├── scripts/
+│   ├── init_env.py                         # Stdlib-only mode-0600 CSPRNG .env generator (never prints secret values)
+│   └── seed_demo.py                        # Idempotent deterministic PROJECT-FALCON / PROJECT-ORION PDF & OpenFGA seeder
 ├── web/                                    # Next.js 15 + React 19 + Tailwind CSS v4 zero-trust visual workbench
+│   ├── Dockerfile                          # Pinned multi-stage standalone Next.js 15 container image
 │   ├── public/icons/                       # Self-hosted glassmorphism UI icons
 │   └── src/
-│       ├── app/{layout.tsx,page.tsx,globals.css,icon.svg}
-│       ├── components/{SentinelBrandLockup.tsx,TopSecurityBar.tsx,QueryAndCorpusPane.tsx,PdfGroundingViewer.tsx}
-│       └── lib/{api.ts,types.ts}
+│       ├── app/{layout.tsx,page.tsx,globals.css,icon.svg,auth/callback/page.tsx}
+│       ├── components/{AuthProvider,SentinelBrandLockup,TopSecurityBar,QueryAndCorpusPane,PdfGroundingViewer,DocumentLifecycleModal,TenantManagementModal,AuditLogPanel}.tsx
+│       └── lib/{api.ts,oidc.ts,types.ts}
 ├── worker/
+│   ├── Dockerfile                          # Pinned CPU-only multi-stage worker & demo-seeder images
 │   ├── app/
 │   │   ├── chunking/                       # Section-bounded Parent-Child chunker & pluggable ContextEnricher
 │   │   ├── dedup/                          # NFC canonicalization, deterministic UUIDv5 IDs & Tier-2 chunk differ
 │   │   ├── ingestion/                      # Out-of-tx pipeline, atomic version cutover, tombstones & Delete Breaker
-│   │   ├── parsers/                        # Archive/SSRF-hardened IBM Docling layout parser & [0, 1] BBoxes
+│   │   ├── parsers/                        # Safe-OOXML/SSRF-hardened IBM Docling multi-format parser, OCR & [0, 1] BBoxes
 │   │   ├── pii/                            # Offline Presidio scrubber, HKDF/AES-GCM vault, detokenization & erasure
 │   │   ├── workflows/                      # Hatchet v1 3-step fair-queued DAG, encrypted staging & worker CLI
 │   │   └── config.py                       # Validated WORKER_* bounds & deployed-env transport TLS guard
 │   └── tests/                              # Parser, PII vault, lifecycle, circuit-breaker & live Hatchet E2E suites
-├── docker-compose.yml                      # Loopback-pinned Postgres 17, PgBouncer, Qdrant, Redis, OpenFGA, Hatchet
+├── docker-compose.yml                      # Loopback-pinned infra stack + one-command --profile app stack
 ├── LICENSE                                 # MIT License (source code only; excludes third-party visual assets)
 ├── OPTIMIZATIONS.md                        # Prioritized read-only performance, scalability & key-rotation backlog
 └── pyproject.toml                          # Python 3.12 uv monorepo workspace, Ruff & strict Mypy configuration
@@ -487,6 +553,8 @@ Every major architectural trade-off is documented in MADR v4 format under [`docs
 | **[ADR-007](docs/decisions/ADR-007-qdrant-hybrid-rrf-and-openfga-batchcheck.md)** | Metadata-only Qdrant Dense + BM25 Hybrid RRF indexing, `<type>:<tid>/<id>` OpenFGA `schema 1.1` `BatchCheck`, and post-authz `FORCE RLS` text hydration. |
 | **[ADR-008](docs/decisions/ADR-008-onnx-reranker-parent-expansion-and-acl-semantic-cache.md)** | Bounded CPU ONNX Cross-Encoder reranking, `FORCE RLS` Parent-Child visual grounding expansion, and 4-TAG pure-hex RediSearch `@acl_scope_hash` semantic caching. |
 | **[ADR-009](docs/decisions/ADR-009-spotlighting-synthesis-session-memory-and-authorized-pdf-rendering.md)** | Microsoft-style Spotlighting answer synthesis, Lua-guarded pure-hex Redis session memory, and encrypted PDF page rendering with solid black PII redaction overlays. |
+| **[ADR-010](docs/decisions/ADR-010-oidc-jwks-and-tenant-management.md)** | Asymmetric OIDC/JWKS authentication (`AUTH_MODE=oidc`), Next.js PKCE (`S256`) in-memory tokens, and control-plane CLI vs tenant-plane member/group management (`FORCE RLS`). |
+| **[ADR-011](docs/decisions/ADR-011-llm-first-streaming-and-rls-conversations.md)** | LLM-first `auto` backend, explicit private-LLM host allowlist, sentence-buffered Spotlighting SSE streaming, query condensation, and 13-table `FORCE RLS` conversation persistence. |
 | **[ADR-012](docs/decisions/ADR-012-multi-format-parsing-and-observability.md)** | Shared safe-OOXML multi-format validation, Docling DOCX/PPTX/XLSX/HTML + OCR toggle, PII-safe JSON logging, Prometheus `/metrics`, OTel tracing, and public-standards RAG quality evaluation. |
 
 </details>

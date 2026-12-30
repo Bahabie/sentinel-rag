@@ -11,7 +11,7 @@ from worker.app.chunking.types import ChunkDraft
 from worker.app.dedup.hashing import ChunkLevel
 from worker.app.ingestion.pipeline import IngestionMetadata, IngestionRequest, ScrubbedChunkSet
 from worker.app.parsers.types import ElementKind, NormalizedBBox, ParsedDocument, ParsedElement
-from worker.app.pii.scrubber import PendingVaultEntry
+from worker.app.pii.types import PendingVaultEntry
 
 _ALLOWED_ELEMENT_KINDS: frozenset[str] = frozenset(
     {"heading", "paragraph", "table", "list_item", "code"}

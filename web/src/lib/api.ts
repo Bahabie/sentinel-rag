@@ -13,6 +13,8 @@ import type {
   AnswerStreamDeltaEvent,
   AnswerStreamErrorEvent,
   AnswerStreamMetaEvent,
+  AuditLogListResponse,
+  AuditLogQueryParams,
   AuthConfigResponse,
   ContextResponse,
   ConversationDeleteResponse,
@@ -1317,6 +1319,63 @@ export function parseFormattedAnswerLines(
     }
     return { isTableRow, segments };
   });
+}
+
+export async function fetchAuditLogs(
+  token: string,
+  params?: AuditLogQueryParams,
+  options?: { signal?: AbortSignal },
+): Promise<AuditLogListResponse> {
+  const query = new URLSearchParams();
+  if (params?.category) {
+    query.set("category", params.category);
+  }
+  const action = params?.action?.trim();
+  if (action) {
+    query.set("action", action);
+  }
+  const actionPrefix = params?.action_prefix?.trim();
+  if (actionPrefix) {
+    query.set("action_prefix", actionPrefix);
+  }
+  const actorId = params?.actor_id?.trim();
+  if (actorId) {
+    query.set("actor_id", actorId);
+  }
+  const documentId = params?.document_id?.trim();
+  if (documentId) {
+    if (!UUID_PATTERN.test(documentId) || documentId.toLowerCase() === NIL_UUID) {
+      throw new ApiClientError({
+        status: 422,
+        code: "validation",
+        message: "Document ID filter must be a valid non-nil UUID.",
+      });
+    }
+    query.set("document_id", documentId);
+  }
+  if (params?.since) {
+    query.set("since", params.since);
+  }
+  if (params?.until) {
+    query.set("until", params.until);
+  }
+  if (params?.limit !== undefined) {
+    query.set("limit", String(params.limit));
+  }
+  if (params?.offset !== undefined) {
+    query.set("offset", String(params.offset));
+  }
+  const qs = query.toString();
+  const path = qs ? `/api/v1/audit-logs?${qs}` : "/api/v1/audit-logs";
+  const response = await performRequest(path, {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    signal: options?.signal,
+  });
+  return (await response.json()) as AuditLogListResponse;
 }
 
 export function createSessionUuid(): string {

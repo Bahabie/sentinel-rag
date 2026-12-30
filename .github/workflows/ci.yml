@@ -51,6 +51,7 @@ jobs:
       - name: Run zero-Docker offline unit tests & ablation harness
         run: |
           uv run --no-sync pytest \
+            backend/tests/test_audit_logs_api.py \
             backend/tests/test_authz_identifiers_and_model.py \
             backend/tests/test_conversations_and_feedback_api.py \
             backend/tests/test_document_formats.py \

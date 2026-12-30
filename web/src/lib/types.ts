@@ -469,3 +469,41 @@ export const DEMO_PROBE_SCENARIOS: readonly DemoProbeScenario[] = [
     note: "Refuses under PROJECT-FALCON (zero existence oracle); succeeds only when switched to Bob in PROJECT-ORION.",
   },
 ];
+
+export type AuditLogCategory =
+  | "authz"
+  | "pii"
+  | "documents"
+  | "tenant"
+  | "sessions";
+
+export interface AuditLogRead {
+  readonly id: string;
+  readonly tenant_id: string;
+  readonly actor_id: string;
+  readonly action: string;
+  readonly document_id: string | null;
+  readonly ip_address: string | null;
+  readonly details_json: Readonly<Record<string, unknown>>;
+  readonly created_at: string;
+}
+
+export interface AuditLogListResponse {
+  readonly items: readonly AuditLogRead[];
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly has_more: boolean;
+}
+
+export interface AuditLogQueryParams {
+  readonly category?: AuditLogCategory;
+  readonly action?: string;
+  readonly action_prefix?: string;
+  readonly actor_id?: string;
+  readonly document_id?: string;
+  readonly since?: string;
+  readonly until?: string;
+  readonly limit?: number;
+  readonly offset?: number;
+}

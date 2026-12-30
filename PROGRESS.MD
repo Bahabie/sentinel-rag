@@ -221,7 +221,7 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
   - `docker compose --profile app config --quiet`: Passed.
 
 ## Next Concrete Step
-- All 5 prioritized items from `production_readiness_audit.md` are implemented! Review `PROGRESS.MD` and `evals/rag_quality/EVAL_RESULTS.md`, commit/push Item #5, then select next-tier hardening (e.g., S3/GCS artifact backend, backup/restore + KEK rotation runbook, audit log viewer, or metadata/document-scoped filtering).
+- All 5 prioritized items from `production_readiness_audit.md` and the v1.0 pre-release polish milestone (admin Audit Log API & UI, housekeeping, and `README.md` refresh) are implemented and verified. Ready to commit, push, and tag `v1.0.0`. Post-v1.0 next-tier options: S3/GCS artifact backend, backup/restore + KEK rotation runbook, metadata/document-scoped filtering, answer-side detokenization, and multilingual models/connectors.
 
 ### Phase 5C — Real Authentication (OIDC/JWKS) + Tenant & Member Management (Item #3) (Completed — 2026-12-29)
 - **Strict `AUTH_MODE=static|oidc`, Async JWKS Verifier & Claim Mapping (`backend/app/core/config.py`, `backend/app/security/{oidc,auth}.py`, `backend/app/api/{routes,schemas,demo_routes}.py`, `backend/app/main.py`, `backend/tests/test_oidc_auth.py`)**:
@@ -319,6 +319,30 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
 - **Verification (2026-12-29)**:
   - `docker compose --profile app config --quiet`, `pytest backend/tests/test_demo_seed.py -v` (`11 passed`), `ruff check` / `ruff format --check` (`156 files`), `mypy --strict` (`96 source files`), zero-bloat tree guard (`reportlab` excluded from `sentinel-backend`), and `WORKER_NO_REPORTLAB_OK` all passed.
   - Live checks: `demo-seed` skipped in `< 1s` under `ENABLE_LOCAL_DEMO_ROUTES=false` and `ENVIRONMENT=production`; enabled run seeded all 4 demo docs + OpenFGA tuples in `18.1s`; `sentinel-backend` served all 3 Falcon demo docs and rendered `/pages/1` (`HTTP 200`, `image/png`) directly from `document_artifacts` with no `docker cp`/`chown`. On the pre-existing local DB, 3/4 docs hit the fast-path skip on repeat run while `Falcon External Vendor Technical Note` (seeded earlier before `invariant=1` with a different timestamped `raw_bytes_sha256` and unchanged normalized text) stayed at `version=1` (`unchanged=True`).
+
+### Phase 5F — v1.0 Pre-Release Polish: Admin Audit Log API & UI, Housekeeping & README Refresh (Completed — 2026-12-30)
+- **Admin-Only Audit Log Read API (`backend/app/api/audit_routes.py`, `backend/app/api/schemas.py`, `backend/app/main.py`, `backend/tests/test_audit_logs_api.py`, `.github/workflows/ci.yml`)**:
+  - Exposed `GET /api/v1/audit-logs` gated strictly by `require_tenant_admin_role` (`401` unauthenticated, `403` non-admin) under existing 13-table `FORCE RLS` (zero DB migration required).
+  - Added frozen `extra="forbid"` `AuditLogRead` / `AuditLogListResponse` schemas and validated filters: `category` (`authz`, `pii`, `documents`, `tenant`, `sessions`), `action` (exact), `action_prefix` (`autoescape=True`), `actor_id`, non-nil `document_id`, timezone-aware `since`/`until` (`since <= until`), and `limit` (`1..200`) / `offset` (`0..10000`) ordered by `created_at DESC, id DESC`.
+  - Added offline unit tests (auth/RBAC, 422 validation, SQL compilation/`autoescape`/pagination) and live PgBouncer `FORCE RLS` isolation test (`test_live_audit_logs_rls_and_filters`), and registered `backend/tests/test_audit_logs_api.py` in GitHub Actions CI.
+- **Admin Audit Log Workbench UI (`web/src/lib/{types,api}.ts`, `web/src/components/{AuditLogPanel,TenantManagementModal}.tsx`)**:
+  - Added typed `fetchAuditLogs` (in-memory Bearer token, UUID validation, `AbortController` cleanup) and `AuditLogPanel` with category pills, time-window presets, `actor_id`/`action`/`prefix*`/`document_id` filters, offset pagination, and safe React text-node rendering with expandable `details_json`.
+  - Integrated the admin-only **`Audit Log`** tab into `TenantManagementModal` (auto-resetting to `overview` if active identity switches to non-admin; widened to `max-w-4xl` on the audit tab).
+- **Housekeeping & `README.md` Refresh**:
+  - Removed empty untracked `deploy/helm/` and `deploy/terraform/` directories.
+  - Refreshed `README.md` with one-command Docker Compose `--profile app` as the primary Quickstart (manual host dev moved to `<details>`), multi-format + OCR ingestion diagram, 13-table RLS catalog count, live NIST/RFC quality eval metrics (`evals/rag_quality/EVAL_RESULTS.md`), complete HTTP endpoint table (34 routes), updated repository layout/verification commands, and full `ADR-001`–`ADR-012` table.
+- **Verification (2026-12-30)**:
+  - `uv run ruff check . && uv run ruff format --check .`: Passed (`189 files already formatted`).
+  - `uv run mypy backend/app worker/app evals/canaries evals/ablation evals/rag_quality loadtests`: Passed (`0 issues in 116 source files`).
+  - `! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'`: Passed.
+  - `uv run python .agents/skills/rls-audit/check_rls.py`: Passed (`13` tenant-scoped tables).
+  - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest backend/tests/test_audit_logs_api.py -v`: `4 passed` (including live PgBouncer `FORCE RLS`).
+  - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest backend/tests worker/tests evals/rag_quality/test_rag_quality_eval.py -q`: `219 passed, 1 skipped` (opt-in live Hatchet E2E).
+  - Exact clean backend-only CI venv reproduction (`uv sync --frozen --package sentinel-backend --group dev`): `129 passed, 5 deselected in 27.23s` plus offline ablation and NIST/RFC quality eval smoke checks (`EXACT_CI_VENV_PASSED`).
+  - `pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build`: Passed (zero errors/warnings).
+- **CI Backend-Only Import Isolation Fix (CI #17–#21)**:
+  - Fixed `ModuleNotFoundError: No module named 'docling'` (and eager `spacy`/`presidio_analyzer`/`tldextract` imports) when CI runs `backend/tests/test_document_lifecycle_api.py` in a backend-only venv.
+  - Extracted pure-Python PII contracts/errors into `worker/app/pii/types.py` (re-exported by `worker/app/pii/scrubber.py` and `worker/app/pii/__init__.py`), switched lightweight consumers (`vault.py`, `serialization.py`, `steps.py`, `ingestion_workflow.py`, `test_document_lifecycle_api.py`) to `worker.app.pii.types`, and made concrete `DoclingParser` and `PresidioPiiScrubber` imports lazy inside `TenantIngestionPipeline.__init__`.
 
 ## Local Runtime Quick Reference
 

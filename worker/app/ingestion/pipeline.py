@@ -39,11 +39,10 @@ from worker.app.ingestion.lifecycle import (
     publish_active_version,
 )
 from worker.app.parsers.base import DocumentParseError, DocumentParser
-from worker.app.parsers.docling_parser import DoclingParser
 from worker.app.parsers.types import NormalizedBBox, ParsedDocument, ParseOptions
 from worker.app.pii.config import get_pii_vault_settings
 from worker.app.pii.pdf_redaction import resolve_pdf_redaction_bboxes
-from worker.app.pii.scrubber import PendingVaultEntry, PiiScrubber, PresidioPiiScrubber
+from worker.app.pii.types import PendingVaultEntry, PiiScrubber
 from worker.app.pii.vault import persist_vault_entries
 
 BeforePublishHook = Callable[[AsyncSession], Awaitable[None]]
@@ -387,13 +386,25 @@ class TenantIngestionPipeline:
         if upsert_batch < 1:
             raise ValueError("qdrant_upsert_batch_size must be >= 1.")
 
-        self._parser = parser or DoclingParser(settings.to_parse_options())
+        self._parser: DocumentParser
+        if parser is not None:
+            self._parser = parser
+        else:
+            from worker.app.parsers.docling_parser import DoclingParser
+
+            self._parser = DoclingParser(settings.to_parse_options())
         self._chunker = chunker or HierarchicalChunker(settings.to_chunking_config())
         self._context_enricher = context_enricher or NoOpContextEnricher()
-        self._pii_scrubber = pii_scrubber or PresidioPiiScrubber(
-            pii_settings,
-            policy=settings.to_pii_policy(),
-        )
+        self._pii_scrubber: PiiScrubber
+        if pii_scrubber is not None:
+            self._pii_scrubber = pii_scrubber
+        else:
+            from worker.app.pii.scrubber import PresidioPiiScrubber
+
+            self._pii_scrubber = PresidioPiiScrubber(
+                pii_settings,
+                policy=settings.to_pii_policy(),
+            )
         self._vector_indexer = vector_indexer
         self._artifact_store = artifact_store or EncryptedDocumentArtifactStore(
             root_dir=settings.document_artifact_dir,

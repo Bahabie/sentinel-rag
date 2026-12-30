@@ -370,7 +370,7 @@ def test_parse_principal_for_tenant_strict_bounds() -> None:
 def test_classify_failure_code_sanitizes_errors() -> None:
     from backend.app.documents.deletion import DocumentTombstonedError, DuplicateContentError
     from worker.app.parsers.base import DocumentParseError
-    from worker.app.pii.scrubber import PiiScrubbingError
+    from worker.app.pii.types import PiiScrubbingError
 
     assert classify_failure_code(DocumentParseError("bad pdf")) == "parse_error"
     assert classify_failure_code(DuplicateContentError("dup")) == "duplicate_content"

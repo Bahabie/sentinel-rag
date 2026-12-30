@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 
+from backend.app.api.audit_routes import audit_router
 from backend.app.api.conversation_routes import conversation_router
 from backend.app.api.demo_routes import demo_router
 from backend.app.api.document_routes import document_router
@@ -156,6 +157,7 @@ def create_app(
     application.include_router(conversation_router)
     application.include_router(document_router)
     application.include_router(tenant_router)
+    application.include_router(audit_router)
     if is_local_demo:
         application.include_router(demo_router)
 

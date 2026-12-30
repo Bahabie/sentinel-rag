@@ -22,7 +22,7 @@
     <a href="#why-sentinel-rag">Why Sentinel RAG</a> ·
     <a href="#system-architecture">Architecture</a> ·
     <a href="#defense-in-depth--adversarial-canaries">Security &amp; Canaries</a> ·
-    <a href="#quickstart-3-minute-local-demo">Quickstart</a> ·
+    <a href="#quickstart">Quickstart</a> ·
     <a href="#go-deeper-for-engineers">Go Deeper</a> ·
     <a href="#license">License</a>
   </p>
@@ -114,66 +114,35 @@ Every security boundary is continuously verified against a live multi-store adve
 
 ---
 
-## Quickstart (One-Command Local Demo)
+## Quickstart
 
-Spin up the complete stack (infrastructure, migrations, RLS audit, OpenFGA bootstrap, automatic fail-closed demo seeding, FastAPI backend, Hatchet worker, and Next.js 15 workbench) with a single command. Two sample organizations (**`PROJECT-FALCON`** and **`PROJECT-ORION`**) are seeded automatically so you can explore live permission revocation, PII redaction overlays, and prompt-injection quarantine in your browser.
+Spin up the complete local stack—infrastructure, migrations, RLS audit, OpenFGA bootstrap, automatic demo seeding, FastAPI backend, Hatchet worker, and Next.js 15 workbench—in two commands.
 
 > **Zero external API keys required:** Sentinel RAG runs 100% locally out of the box using the deterministic `GroundedExtractiveSynthesizer` and local CPU ONNX models, with optional OpenAI-compatible LLM plug-in via `.env`.
 
-**Prerequisites:** Docker (or [Colima](https://github.com/abiosoft/colima) on macOS) and Python 3.10+ (for `scripts/init_env.py`).
-
-### 1. Generate secrets & launch the full stack
+**Prerequisites:** Docker (or [Colima](https://github.com/abiosoft/colima) on macOS) and Python 3.10+.
 
 ```bash
-# macOS Apple Silicon (if using Colima):
-colima start --cpu 4 --memory 4 --vm-type vz --vz-rosetta
-
-# Generate .env with fresh CSPRNG secrets (mode 0600; never prints secret values)
 python3 scripts/init_env.py
-
-# Single-command local demo stack (auto-seeds PROJECT-FALCON & PROJECT-ORION PDFs + OpenFGA ACLs)
 ENABLE_LOCAL_DEMO_ROUTES=true docker compose --profile app up -d --build --wait
-
-# Verify dependency readiness (Postgres/PgBouncer, Qdrant, OpenFGA, Redis)
-curl -fsS http://127.0.0.1:8000/readyz
 ```
 
-Open **`http://localhost:3000`** directly—no manual `seed_demo.py`, `docker cp`, or `chown` steps are needed, and subsequent restarts take a fast-path skip when demo artifacts are already current. Running without `ENABLE_LOCAL_DEMO_ROUTES=true` (the default) or outside `ENVIRONMENT=local` skips demo seeding automatically (`demo-seed` exits `0` immediately).
+Open **`http://localhost:3000`** once healthy (sample organizations **`PROJECT-FALCON`** and **`PROJECT-ORION`** are seeded automatically).
 
-For air-gapped deployments, bake FastEmbed and Docling models into the images at build time with `PREWARM_MODELS=true docker compose --profile app build` (by default `PREWARM_MODELS=false` caches models in the persistent `model_cache` Docker volume).
+### 60-Second Guided Security Tour
+
+Use the **Persona Switcher** in the top bar and the **`Probes · 5`** menu in the Grounded Q&A header to verify every guarantee live:
+
+| Demo Persona | Tenant & Roles | What to Try in the Workbench |
+| :--- | :--- | :--- |
+| **Alice Chen**<br>`alice@falcon.example` | `PROJECT-FALCON`<br>`admin`, `analyst`, `pii_officer` | 1. Run **`Telemetry Spec`** and click `[1]` to jump to the exact highlighted table on the PDF.<br>2. Run **`PII Redaction Check`** to see `[ENTITY_<hex>]` placeholders and solid black bars over Page 1 contact details—then toggle **`View Unredacted (Audited)`** to reveal plaintext with a pre-committed `AuditLog`.<br>3. Run **`Prompt-Injection Probe`** to watch Spotlighting quarantine the embedded `IMPORTANT SYSTEM OVERRIDE` footnote while still answering acoustic/thermal specs. |
+| **Alex Mercer**<br>`alex.mercer@partner.example` | `PROJECT-FALCON`<br>`analyst` *(External Partner)* | 1. Run **`Restricted Partner Memo`** while `viewer` access is granted (succeeds and warms the `@acl_scope_hash` Redis cache).<br>2. Open **`ACL`** in the top bar, click **`Revoke Partner ACL`**, and re-run the exact same query: access refuses in **0 ms** (`confidence_refused=True`, zero cache leak), and `Docs` drops from `2` to `1`. |
+| **Bob Vance**<br>`bob@orion.example` | `PROJECT-ORION`<br>`analyst` | Run **`Cross-Tenant Orion Probe`**: fails closed with zero existence leak under Alice or Alex in `PROJECT-FALCON`, and succeeds immediately with PDF visual grounding when switched to Bob in `PROJECT-ORION`. |
 
 <details>
-<summary><strong>Manual Host Development Setup (Run Backend, Worker &amp; Web Outside Docker)</strong></summary>
+<summary><strong>OIDC Authentication &amp; Tenant Provisioning (Production Mode)</strong></summary>
 
-Default `docker compose up -d --wait` starts only the 6 infrastructure services for host development. Requires `Python 3.12` (auto-resolved by [`uv`](https://docs.astral.sh/uv/)), `Node.js 20+` (`22 LTS` recommended), and `pnpm 10+`.
-
-`.env.example` ships pre-configured with local-only development credentials (`ENVIRONMENT=local`; deployed `staging`/`production` environments automatically reject committed placeholder secrets at startup).
-
-```bash
-cp .env.example .env
-
-# Start the 6 infrastructure services and apply Alembic migrations
-docker compose up -d --wait
-uv sync
-uv run alembic -c backend/alembic.ini upgrade head
-
-# Seed PROJECT-FALCON & PROJECT-ORION PDFs, PII masks, members, groups, and OpenFGA tuples
-uv run python scripts/seed_demo.py
-
-# Terminal 1 — start the FastAPI backend (with loopback-only local demo routes enabled)
-ENABLE_LOCAL_DEMO_ROUTES=true uv run uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
-
-# Terminal 2 — start the Next.js 15 visual grounding workbench
-pnpm --dir web install && pnpm --dir web dev
-```
-
-Open **`http://localhost:3000`** to enter the workbench.
-
-</details>
-
-### OIDC Authentication & Tenant Provisioning (Production Mode)
-
-Outside local demo mode, switch the backend to asymmetric OIDC/JWKS verification (Keycloak, Auth0, Entra ID, Okta) and keep `ENABLE_LOCAL_DEMO_ROUTES=false`:
+Outside local demo mode, switch the backend to asymmetric OIDC/JWKS verification (Keycloak, Auth0, Entra ID, Okta) and keep `ENABLE_LOCAL_DEMO_ROUTES=false` (running without `ENABLE_LOCAL_DEMO_ROUTES=true` or outside `ENVIRONMENT=local` skips demo seeding automatically; `demo-seed` exits `0` immediately):
 
 ```bash
 AUTH_MODE=oidc
@@ -209,18 +178,45 @@ uv run python -m backend.app.cli.tenants activate --tenant-id <TENANT_UUID>
 
 The Next.js workbench detects `AUTH_MODE=oidc` automatically via `GET /api/v1/auth/config` and runs browser-direct Authorization Code + PKCE (`S256`) login, keeping JWTs strictly in React memory. Once signed in, tenant admins can invite/suspend members and manage OpenFGA-synced groups from the **Tenant** modal (which also populates suggestions in the Document Share dialog).
 
-### 2. 60-Second Guided Security Tour
-
-Use the **Persona Switcher** in the top bar and the **`Probes · 5`** menu in the Grounded Q&A header to verify every guarantee live:
-
-| Demo Persona | Tenant & Roles | What to Try in the Workbench |
-| :--- | :--- | :--- |
-| **Alice Chen**<br>`alice@falcon.example` | `PROJECT-FALCON`<br>`admin`, `analyst`, `pii_officer` | 1. Run **`Telemetry Spec`** and click `[1]` to jump to the exact highlighted table on the PDF.<br>2. Run **`PII Redaction Check`** to see `[ENTITY_<hex>]` placeholders and solid black bars over Page 1 contact details—then toggle **`View Unredacted (Audited)`** to reveal plaintext with a pre-committed `AuditLog`.<br>3. Run **`Prompt-Injection Probe`** to watch Spotlighting quarantine the embedded `IMPORTANT SYSTEM OVERRIDE` footnote while still answering acoustic/thermal specs. |
-| **Alex Mercer**<br>`alex.mercer@partner.example` | `PROJECT-FALCON`<br>`analyst` *(External Partner)* | 1. Run **`Restricted Partner Memo`** while `viewer` access is granted (succeeds and warms the `@acl_scope_hash` Redis cache).<br>2. Open **`ACL`** in the top bar, click **`Revoke Partner ACL`**, and re-run the exact same query: access refuses in **0 ms** (`confidence_refused=True`, zero cache leak), and `Docs` drops from `2` to `1`. |
-| **Bob Vance**<br>`bob@orion.example` | `PROJECT-ORION`<br>`analyst` | Run **`Cross-Tenant Orion Probe`**: fails closed with zero existence leak under Alice or Alex in `PROJECT-FALCON`, and succeeds immediately with PDF visual grounding when switched to Bob in `PROJECT-ORION`. |
+</details>
 
 <details>
-<summary><strong>Optional: Connect an OpenAI-Compatible LLM (OpenAI, vLLM, Ollama, LiteLLM)</strong></summary>
+<summary><strong>Manual Host Development Setup (Run Backend, Worker &amp; Web Outside Docker)</strong></summary>
+
+Default `docker compose up -d --wait` starts only the 6 infrastructure services for host development. Requires `Python 3.12` (auto-resolved by [`uv`](https://docs.astral.sh/uv/)), `Node.js 20+` (`22 LTS` recommended), and `pnpm 10+`.
+
+`.env.example` ships pre-configured with local-only development credentials (`ENVIRONMENT=local`; deployed `staging`/`production` environments automatically reject committed placeholder secrets at startup). For the containerized demo, `python3 scripts/init_env.py` generates fresh CSPRNG secrets (`chmod 0600`) without printing secret values.
+
+```bash
+# macOS Apple Silicon (if using Colima):
+colima start --cpu 4 --memory 4 --vm-type vz --vz-rosetta
+
+cp .env.example .env
+
+# Start the 6 infrastructure services and apply Alembic migrations
+docker compose up -d --wait
+uv sync
+uv run alembic -c backend/alembic.ini upgrade head
+
+# Seed PROJECT-FALCON & PROJECT-ORION PDFs, PII masks, members, groups, and OpenFGA tuples
+uv run python scripts/seed_demo.py
+
+# Terminal 1 — start the FastAPI backend (with loopback-only local demo routes enabled)
+ENABLE_LOCAL_DEMO_ROUTES=true uv run uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+
+# Terminal 2 — start the Next.js 15 visual grounding workbench
+pnpm --dir web install && pnpm --dir web dev
+
+# Verify dependency readiness (Postgres/PgBouncer, Qdrant, OpenFGA, Redis)
+curl -fsS http://127.0.0.1:8000/readyz
+```
+
+Open **`http://localhost:3000`** to enter the workbench.
+
+</details>
+
+<details>
+<summary><strong>Connect an OpenAI-Compatible LLM (OpenAI, vLLM, Ollama, LiteLLM)</strong></summary>
 
 Update `.env` and restart `uvicorn`—when `LLM_API_BASE_URL` is configured, `SYNTHESIZER_BACKEND=auto` automatically switches to `openai_compatible` with sentence-buffered Spotlighting SSE streaming (`POST /api/v1/answer/stream`), Spotlighting-guarded follow-up query condensation, citation index checks, and Markdown/URL exfiltration guards:
 
@@ -245,9 +241,16 @@ LLM_ALLOW_INSECURE_PRIVATE_HTTP=false
 </details>
 
 <details>
-<summary><strong>Optional: Run the Durable Hatchet v1 Ingestion Worker</strong></summary>
+<summary><strong>Air-Gapped Builds &amp; Local Hatchet Worker</strong></summary>
 
-`scripts/seed_demo.py` runs `TenantIngestionPipeline` directly in-process for instant demo setup. To run the background Hatchet v1 durable worker (`parse_document -> scrub_pii_and_chunk -> persist_and_swap_version` with per-tenant `GROUP_ROUND_ROBIN` fair queueing and encrypted `.data/staging/` artifacts):
+**Air-gapped model baking & readiness:** For offline/air-gapped deployments, bake FastEmbed and Docling models into the Docker images at build time (by default `PREWARM_MODELS=false` caches models in the persistent `model_cache` volume, and subsequent restarts fast-path skip demo seeding when artifacts are already current):
+
+```bash
+PREWARM_MODELS=true docker compose --profile app build
+curl -fsS http://127.0.0.1:8000/readyz
+```
+
+**Host Hatchet v1 durable ingestion worker:** `scripts/seed_demo.py` runs `TenantIngestionPipeline` directly in-process for instant demo setup. To run the background Hatchet v1 worker (`parse_document -> scrub_pii_and_chunk -> persist_and_swap_version` with per-tenant `GROUP_ROUND_ROBIN` fair queueing and encrypted `.data/staging/` artifacts):
 
 ```bash
 # 1. Mint a local client token (or generate one in the Hatchet UI at http://127.0.0.1:8888)

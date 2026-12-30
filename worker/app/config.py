@@ -40,6 +40,7 @@ class WorkerSettings(BaseSettings):
     )
 
     do_ocr: bool = False
+    ocr_force_full_page: bool = False
     do_table_structure: bool = True
     generate_page_images: bool = False
     images_scale: float = Field(default=2.0, gt=0.0, le=4.0)
@@ -115,6 +116,7 @@ class WorkerSettings(BaseSettings):
         """Project validated settings into immutable ParseOptions."""
         return ParseOptions(
             do_ocr=self.do_ocr,
+            ocr_force_full_page=self.ocr_force_full_page,
             do_table_structure=self.do_table_structure,
             generate_page_images=self.generate_page_images,
             images_scale=self.images_scale,

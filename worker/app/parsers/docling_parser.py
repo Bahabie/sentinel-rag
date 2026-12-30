@@ -5,23 +5,42 @@ from __future__ import annotations
 import logging
 import re
 import threading
-import zipfile
 from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
-from pathlib import PurePosixPath
 from typing import Any, Literal
 
-from docling.datamodel.backend_options import MarkdownBackendOptions, PdfBackendOptions
+from docling.datamodel.backend_options import (
+    HTMLBackendOptions,
+    MarkdownBackendOptions,
+    MsExcelBackendOptions,
+    MsPowerpointBackendOptions,
+    MsWordBackendOptions,
+    PdfBackendOptions,
+)
 from docling.datamodel.base_models import ConversionStatus, DocumentStream, InputFormat
-from docling.datamodel.pipeline_options import PdfPipelineOptions
+from docling.datamodel.pipeline_options import OcrAutoOptions, PdfPipelineOptions
 from docling.document_converter import (
     DocumentConverter,
+    ExcelFormatOption,
+    HTMLFormatOption,
     MarkdownFormatOption,
     PdfFormatOption,
+    PowerpointFormatOption,
+    WordFormatOption,
 )
 from docling_core.types.doc.items.table.table import TableItem
 from docling_core.types.doc.items.text import SectionHeaderItem, TitleItem
 
+from backend.app.documents.formats import (
+    OOXML_FORMATS,
+    OOXML_MAX_EXPANDED_BYTES,
+    OOXML_MAX_MEMBER_BYTES,
+    OOXML_MAX_MEMBER_COUNT,
+    FormatValidationError,
+    SupportedFormat,
+    resolve_document_format,
+    validate_document_payload,
+)
 from worker.app.dedup.hashing import normalize_text
 from worker.app.parsers.base import DocumentParseError
 from worker.app.parsers.types import (
@@ -33,30 +52,20 @@ from worker.app.parsers.types import (
     ParseOptions,
 )
 
-ResolvedFormat = Literal["pdf", "markdown", "plain_text"]
-
-_MIME_TO_FORMAT: dict[str, ResolvedFormat] = {
-    "application/pdf": "pdf",
-    "text/markdown": "markdown",
-    "text/x-markdown": "markdown",
-    "text/plain": "plain_text",
-}
-
-_EXT_TO_FORMAT: dict[str, ResolvedFormat] = {
-    ".pdf": "pdf",
-    ".md": "markdown",
-    ".markdown": "markdown",
-    ".txt": "plain_text",
-}
-
-_CANONICAL_MIME: dict[ResolvedFormat, str] = {
-    "pdf": "application/pdf",
-    "markdown": "text/markdown",
-    "plain_text": "text/plain",
-}
+ResolvedFormat = SupportedFormat
 
 _PLAIN_PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n")
 _QUIET_DOCLING_LOGGERS: tuple[str, ...] = ("docling", "docling.backend", "docling_core")
+_DOCLING_INPUT_FORMATS: dict[
+    Literal["pdf", "markdown", "html", "docx", "pptx", "xlsx"], InputFormat
+] = {
+    "pdf": InputFormat.PDF,
+    "markdown": InputFormat.MD,
+    "html": InputFormat.HTML,
+    "docx": InputFormat.DOCX,
+    "pptx": InputFormat.PPTX,
+    "xlsx": InputFormat.XLSX,
+}
 
 
 def _suppress_docling_raw_content_logs() -> None:
@@ -72,56 +81,23 @@ def _resolve_docling_version() -> str:
         return "unknown"
 
 
-def _resolve_format(filename: str, mime_type: str | None) -> ResolvedFormat:
-    clean_name = filename.strip()
-    if not clean_name:
-        raise DocumentParseError("Document filename must be non-empty.")
-
-    ext = PurePosixPath(clean_name.replace("\\", "/")).suffix.lower()
-    ext_fmt = _EXT_TO_FORMAT.get(ext)
-
-    mime_fmt: ResolvedFormat | None = None
-    if mime_type is not None:
-        normalized_mime = mime_type.split(";", maxsplit=1)[0].strip().lower()
-        if normalized_mime:
-            mime_fmt = _MIME_TO_FORMAT.get(normalized_mime)
-            if mime_fmt is None:
-                msg = f"Unsupported MIME type for Phase 2A parser: {mime_type!r}."
-                raise DocumentParseError(msg)
-
-    if mime_fmt is not None and ext_fmt is not None and mime_fmt != ext_fmt:
-        msg = (
-            f"Conflicting MIME type {mime_type!r} ({mime_fmt}) and "
-            f"filename extension {ext!r} ({ext_fmt})."
-        )
-        raise DocumentParseError(msg)
-
-    resolved = mime_fmt or ext_fmt
-    if resolved is None:
-        msg = f"Unsupported file extension {ext!r} without recognized MIME type."
-        raise DocumentParseError(msg)
-    return resolved
-
-
-def _reject_archive_signatures(content: bytes) -> None:
-    """Fail closed on ZIP, GZIP, or POSIX TAR archive headers before parser dispatch."""
-    if content.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x1f\x8b")):
-        raise DocumentParseError("Archive payloads (ZIP/GZIP) are forbidden.")
-    if len(content) >= 262 and content[257:262] == b"ustar":
-        raise DocumentParseError("Archive payloads (TAR) are forbidden.")
-    if zipfile.is_zipfile(BytesIO(content)):
-        raise DocumentParseError("Archive payloads (ZIP polyglot) are forbidden.")
+def _resolve_format(filename: str, mime_type: str | None) -> tuple[ResolvedFormat, str]:
+    try:
+        res = resolve_document_format(filename=filename, mime_type=mime_type)
+    except FormatValidationError as exc:
+        raise DocumentParseError(str(exc)) from exc
+    return res.resolved_format, res.canonical_mime
 
 
 class DoclingParser:
-    """Layout-aware parser backed by IBM Docling for PDF/Markdown plus strict UTF-8 plain text."""
+    """Layout-aware Docling parser for PDF/MD/HTML/DOCX/PPTX/XLSX plus strict UTF-8 plain text."""
 
     parser_name: str = "docling"
 
     def __init__(self, options: ParseOptions | None = None) -> None:
         self._options = options or ParseOptions()
         self._parser_version = _resolve_docling_version()
-        self._converter: DocumentConverter | None = None
+        self._converters: dict[bool, DocumentConverter] = {}
         self._converter_lock = threading.Lock()
 
     @property
@@ -129,52 +105,100 @@ class DoclingParser:
         """Active immutable parser options."""
         return self._options
 
-    def _get_converter(self) -> DocumentConverter:
-        if self._converter is None:
-            with self._converter_lock:
-                if self._converter is None:
-                    pdf_options = PdfPipelineOptions(
-                        document_timeout=self._options.document_timeout_seconds,
-                        enable_remote_services=False,
-                        allow_external_plugins=False,
-                        artifacts_path=self._options.artifacts_path,
-                        do_ocr=self._options.do_ocr,
-                        do_table_structure=self._options.do_table_structure,
-                        generate_page_images=self._options.generate_page_images,
-                        images_scale=self._options.images_scale,
-                        do_picture_classification=False,
-                        do_picture_description=False,
-                        do_chart_extraction=False,
-                        do_code_enrichment=False,
-                        do_formula_enrichment=False,
-                        do_media_conversion=False,
-                        keep_media=False,
-                        extract_form_fields=False,
-                        generate_picture_images=False,
-                        generate_table_images=False,
-                        use_embedded_picture_images=False,
-                    )
+    def _get_converter(self, *, do_ocr: bool | None = None) -> DocumentConverter:
+        effective_ocr = self._options.do_ocr if do_ocr is None else bool(do_ocr)
+        cached = self._converters.get(effective_ocr)
+        if cached is not None:
+            return cached
+        with self._converter_lock:
+            cached = self._converters.get(effective_ocr)
+            if cached is not None:
+                return cached
+            pdf_kwargs: dict[str, Any] = {
+                "document_timeout": self._options.document_timeout_seconds,
+                "enable_remote_services": False,
+                "allow_external_plugins": False,
+                "artifacts_path": self._options.artifacts_path,
+                "do_ocr": effective_ocr,
+                "do_table_structure": self._options.do_table_structure,
+                "generate_page_images": self._options.generate_page_images,
+                "images_scale": self._options.images_scale,
+                "do_picture_classification": False,
+                "do_picture_description": False,
+                "do_chart_extraction": False,
+                "do_code_enrichment": False,
+                "do_formula_enrichment": False,
+                "do_media_conversion": False,
+                "keep_media": False,
+                "extract_form_fields": False,
+                "generate_picture_images": False,
+                "generate_table_images": False,
+                "use_embedded_picture_images": False,
+            }
+            if effective_ocr and self._options.ocr_force_full_page:
+                pdf_kwargs["ocr_options"] = OcrAutoOptions(force_full_page_ocr=True)
+            pdf_options = PdfPipelineOptions(**pdf_kwargs)
 
-                    self._converter = DocumentConverter(
-                        allowed_formats=[InputFormat.PDF, InputFormat.MD],
-                        format_options={
-                            InputFormat.PDF: PdfFormatOption(
-                                pipeline_options=pdf_options,
-                                backend_options=PdfBackendOptions(
-                                    enable_remote_fetch=False,
-                                    enable_local_fetch=False,
-                                ),
-                            ),
-                            InputFormat.MD: MarkdownFormatOption(
-                                backend_options=MarkdownBackendOptions(
-                                    enable_remote_fetch=False,
-                                    enable_local_fetch=False,
-                                    fetch_images=False,
-                                ),
-                            ),
-                        },
-                    )
-        return self._converter
+            converter = DocumentConverter(
+                allowed_formats=list(_DOCLING_INPUT_FORMATS.values()),
+                format_options={
+                    InputFormat.PDF: PdfFormatOption(
+                        pipeline_options=pdf_options,
+                        backend_options=PdfBackendOptions(
+                            enable_remote_fetch=False,
+                            enable_local_fetch=False,
+                        ),
+                    ),
+                    InputFormat.MD: MarkdownFormatOption(
+                        backend_options=MarkdownBackendOptions(
+                            enable_remote_fetch=False,
+                            enable_local_fetch=False,
+                            fetch_images=False,
+                        ),
+                    ),
+                    InputFormat.HTML: HTMLFormatOption(
+                        backend_options=HTMLBackendOptions(
+                            enable_remote_fetch=False,
+                            enable_local_fetch=False,
+                            fetch_images=False,
+                            render_page=False,
+                            max_redirects=0,
+                        ),
+                    ),
+                    InputFormat.DOCX: WordFormatOption(
+                        backend_options=MsWordBackendOptions(
+                            enable_remote_fetch=False,
+                            enable_local_fetch=False,
+                            render_chart_images=False,
+                            max_total_bytes=OOXML_MAX_EXPANDED_BYTES,
+                            max_file_bytes=OOXML_MAX_MEMBER_BYTES,
+                            max_member_count=OOXML_MAX_MEMBER_COUNT,
+                        ),
+                    ),
+                    InputFormat.PPTX: PowerpointFormatOption(
+                        backend_options=MsPowerpointBackendOptions(
+                            enable_remote_fetch=False,
+                            enable_local_fetch=False,
+                            render_chart_images=False,
+                            max_total_bytes=OOXML_MAX_EXPANDED_BYTES,
+                            max_file_bytes=OOXML_MAX_MEMBER_BYTES,
+                            max_member_count=OOXML_MAX_MEMBER_COUNT,
+                        ),
+                    ),
+                    InputFormat.XLSX: ExcelFormatOption(
+                        backend_options=MsExcelBackendOptions(
+                            enable_remote_fetch=False,
+                            enable_local_fetch=False,
+                            render_chart_images=False,
+                            max_total_bytes=OOXML_MAX_EXPANDED_BYTES,
+                            max_file_bytes=OOXML_MAX_MEMBER_BYTES,
+                            max_member_count=OOXML_MAX_MEMBER_COUNT,
+                        ),
+                    ),
+                },
+            )
+            self._converters[effective_ocr] = converter
+            return converter
 
     def parse_bytes(
         self,
@@ -182,9 +206,12 @@ class DoclingParser:
         *,
         filename: str,
         mime_type: str | None = None,
+        do_ocr: bool | None = None,
     ) -> ParsedDocument:
-        """Parse PDF, Markdown, or plain-text bytes into reading-order structural elements."""
+        """Parse PDF/MD/HTML/DOCX/PPTX/XLSX/plain-text bytes into reading-order elements."""
         _suppress_docling_raw_content_logs()
+        if do_ocr is not None and not isinstance(do_ocr, bool):
+            raise DocumentParseError("do_ocr override must be a boolean or None.")
         if not content:
             raise DocumentParseError("Cannot parse empty document payload.")
         if len(content) > self._options.max_file_size_bytes:
@@ -194,9 +221,11 @@ class DoclingParser:
             )
             raise DocumentParseError(msg)
 
-        resolved_fmt = _resolve_format(filename=filename, mime_type=mime_type)
-        _reject_archive_signatures(content)
-        canonical_mime = _CANONICAL_MIME[resolved_fmt]
+        resolved_fmt, canonical_mime = _resolve_format(filename=filename, mime_type=mime_type)
+        try:
+            validate_document_payload(content=content, resolved_format=resolved_fmt)
+        except FormatValidationError as exc:
+            raise DocumentParseError(str(exc)) from exc
 
         if resolved_fmt == "plain_text":
             return self._parse_plain_text(
@@ -205,14 +234,17 @@ class DoclingParser:
                 canonical_mime=canonical_mime,
             )
 
-        if resolved_fmt == "pdf" and b"%PDF-" not in content[:1024]:
-            raise DocumentParseError("Invalid PDF payload: missing %PDF- header signature.")
-
+        effective_ocr = (
+            (do_ocr if do_ocr is not None else self._options.do_ocr)
+            if resolved_fmt == "pdf"
+            else self._options.do_ocr
+        )
         return self._parse_with_docling(
             content=content,
             filename=filename,
             resolved_fmt=resolved_fmt,
             canonical_mime=canonical_mime,
+            do_ocr=effective_ocr,
         )
 
     def _parse_plain_text(
@@ -266,43 +298,51 @@ class DoclingParser:
         *,
         content: bytes,
         filename: str,
-        resolved_fmt: Literal["pdf", "markdown"],
+        resolved_fmt: Literal["pdf", "markdown", "html", "docx", "pptx", "xlsx"],
         canonical_mime: str,
+        do_ocr: bool,
     ) -> ParsedDocument:
-        stream_name = filename
-        expected_suffix = ".pdf" if resolved_fmt == "pdf" else ".md"
-        if not filename.lower().endswith((".pdf", ".md", ".markdown")):
-            stream_name = f"{filename}{expected_suffix}"
+        suffix_map: dict[str, tuple[str, tuple[str, ...]]] = {
+            "pdf": (".pdf", (".pdf",)),
+            "markdown": (".md", (".md", ".markdown")),
+            "html": (".html", (".html", ".htm")),
+            "docx": (".docx", (".docx",)),
+            "pptx": (".pptx", (".pptx",)),
+            "xlsx": (".xlsx", (".xlsx",)),
+        }
+        expected_suffix, accepted_suffixes = suffix_map[resolved_fmt]
+        stream_name = (
+            filename
+            if filename.lower().endswith(accepted_suffixes)
+            else f"{filename}{expected_suffix}"
+        )
+        converter = self._get_converter(do_ocr=do_ocr)
 
-        if resolved_fmt == "markdown":
-            if b"\x00" in content:
-                raise DocumentParseError("Binary null byte detected in text/markdown payload.")
+        if resolved_fmt in {"markdown", "html"}:
+            decoded_text = content.decode("utf-8")
+            if not normalize_text(decoded_text):
+                label = "Markdown" if resolved_fmt == "markdown" else "HTML"
+                raise DocumentParseError(f"{label} document contains only whitespace.")
             try:
-                md_text = content.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                msg = f"Invalid UTF-8 encoding in text/markdown payload: {exc}"
-                raise DocumentParseError(msg) from exc
-            if not normalize_text(md_text):
-                raise DocumentParseError("Markdown document contains only whitespace.")
-            try:
-                conv_res = self._get_converter().convert_string(
-                    content=md_text,
-                    format=InputFormat.MD,
+                conv_res = converter.convert_string(
+                    content=decoded_text,
+                    format=_DOCLING_INPUT_FORMATS[resolved_fmt],
                     name=stream_name,
                 )
             except Exception as exc:  # noqa: BLE001
-                msg = f"Docling failed to parse Markdown {filename!r}: {exc}"
+                msg = f"Docling failed to parse {resolved_fmt} {filename!r}: {exc}"
                 raise DocumentParseError(msg) from exc
         else:
             source_stream = DocumentStream(name=stream_name, stream=BytesIO(content))
+            is_ooxml = resolved_fmt in OOXML_FORMATS
             try:
-                conv_res = self._get_converter().convert(
+                conv_res = converter.convert(
                     source_stream,
                     max_num_pages=self._options.max_page_count,
                     max_file_size=self._options.max_file_size_bytes,
-                    max_zip_member_count=1,
-                    max_zip_member_size=1,
-                    max_zip_expanded_size=1,
+                    max_zip_member_count=OOXML_MAX_MEMBER_COUNT if is_ooxml else 1,
+                    max_zip_member_size=OOXML_MAX_MEMBER_BYTES if is_ooxml else 1,
+                    max_zip_expanded_size=OOXML_MAX_EXPANDED_BYTES if is_ooxml else 1,
                 )
             except Exception as exc:  # noqa: BLE001
                 msg = f"Docling failed to parse {filename!r}: {exc}"

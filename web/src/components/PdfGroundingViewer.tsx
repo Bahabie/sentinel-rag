@@ -47,6 +47,26 @@ interface OverlayBoxItem {
   readonly badge: string | null;
 }
 
+function formatMimeLabel(mimeType: string): string {
+  switch (mimeType) {
+    case "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+      return "DOCX";
+    case "application/vnd.openxmlformats-officedocument.presentationml.presentation":
+      return "PPTX";
+    case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
+      return "XLSX";
+    case "text/html":
+      return "HTML";
+    case "text/markdown":
+    case "text/x-markdown":
+      return "Markdown";
+    case "text/plain":
+      return "Plain Text";
+    default:
+      return mimeType;
+  }
+}
+
 function toNormalizedOverlayStyle(
   bbox: readonly [number, number, number, number],
 ): React.CSSProperties {
@@ -500,7 +520,7 @@ export function PdfGroundingViewer({
                 ? "Hatchet is running Docling parsing, local Presidio PII scrubbing, chunking, and Qdrant indexing. This view updates automatically when ready."
                 : docStatus === "failed"
                   ? `Processing stopped cleanly (${selectedDocument.failureCode ?? "ingestion_failed"}). Delete this entry to retry uploading.`
-                  : "Visual page rasterization applies only to application/pdf documents. Markdown and plain-text documents remain searchable in Grounded Q&A."}
+                  : `Visual page rasterization applies only to PDF documents. ${formatMimeLabel(docMimeType)} documents are parsed, PII-scrubbed, and searchable in Grounded Q&A.`}
             </p>
           </div>
         ) : renderError ? (

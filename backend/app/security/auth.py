@@ -1,5 +1,6 @@
 """Zero-trust JWT verification and pure-ASGI authentication middleware."""
 
+import hmac
 import json
 from collections.abc import Callable, Iterable
 from typing import Any
@@ -125,6 +126,25 @@ class ZeroTrustJWTMiddleware:
             return
 
         headers: Iterable[tuple[bytes, bytes]] = scope.get("headers", ())
+        if method == "GET" and path == "/metrics" and settings.metrics_enabled:
+            if settings.metrics_auth_token is None and settings.environment in {"local", "test"}:
+                await self._app(scope, receive, send)
+                return
+            if settings.metrics_auth_token is not None:
+                expected_tok = settings.metrics_auth_token.get_secret_value()
+                try:
+                    presented_tok = extract_bearer_token(headers)
+                except AuthenticationError:
+                    presented_tok = ""
+                if presented_tok and hmac.compare_digest(
+                    presented_tok.encode("utf-8"),
+                    expected_tok.encode("utf-8"),
+                ):
+                    state = scope.setdefault("state", {})
+                    state["metrics_token_authenticated"] = True
+                    await self._app(scope, receive, send)
+                    return
+
         try:
             raw_token = extract_bearer_token(headers)
             if settings.auth_mode == "oidc":

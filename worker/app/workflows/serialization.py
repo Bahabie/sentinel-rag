@@ -19,7 +19,7 @@ _ALLOWED_ELEMENT_KINDS: frozenset[str] = frozenset(
 
 
 def _encode_metadata(meta: IngestionMetadata) -> dict[str, Any]:
-    return {
+    encoded: dict[str, Any] = {
         "connector_id": meta.connector_id,
         "created_by": meta.created_by,
         "document_id": str(meta.document_id),
@@ -29,9 +29,18 @@ def _encode_metadata(meta: IngestionMetadata) -> dict[str, Any]:
         "tenant_id": str(meta.tenant_id),
         "title": meta.title,
     }
+    if meta.do_ocr is not None:
+        encoded["do_ocr"] = bool(meta.do_ocr)
+    return encoded
 
 
 def _decode_metadata(data: dict[str, Any]) -> IngestionMetadata:
+    raw_do_ocr = data.get("do_ocr")
+    do_ocr: bool | None = None
+    if raw_do_ocr is not None:
+        if not isinstance(raw_do_ocr, bool):
+            raise ValueError("Staged metadata do_ocr must be a boolean when present.")
+        do_ocr = raw_do_ocr
     return IngestionMetadata(
         tenant_id=UUID(str(data["tenant_id"])),
         document_id=UUID(str(data["document_id"])),
@@ -41,6 +50,7 @@ def _decode_metadata(data: dict[str, Any]) -> IngestionMetadata:
         created_by=str(data["created_by"]),
         mime_type=str(data["mime_type"]) if data.get("mime_type") is not None else None,
         connector_id=str(data["connector_id"]) if data.get("connector_id") is not None else None,
+        do_ocr=do_ocr,
     )
 
 
@@ -144,6 +154,7 @@ def decode_request_envelope(raw: bytes) -> IngestionRequest:
         created_by=meta.created_by,
         mime_type=meta.mime_type,
         connector_id=meta.connector_id,
+        do_ocr=meta.do_ocr,
     )
 
 

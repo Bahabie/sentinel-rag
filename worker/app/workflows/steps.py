@@ -17,6 +17,7 @@ from backend.app.documents.deletion import (
     IngestionRejectedError,
     acquire_document_lock,
 )
+from backend.app.observability.tracing import get_tracer
 from worker.app.dedup.hashing import compute_bytes_sha256
 from worker.app.ingestion.pipeline import (
     IngestionRequest,
@@ -271,11 +272,21 @@ async def parse_document_step(
             set_processing=True,
             session_factory=deps.pipeline.session_factory,
         )
-        parsed = await deps.pipeline.parse(
-            content=request.content,
-            filename=request.filename,
-            mime_type=request.mime_type,
-        )
+        tracer = get_tracer("sentinel-rag.worker")
+        with tracer.start_as_current_span("worker.parse_document") as span:
+            span.set_attribute("sentinel.tenant_id", str(wf_input.tenant_id))
+            span.set_attribute("sentinel.document_id", str(wf_input.document_id))
+            if request.mime_type is not None:
+                span.set_attribute("sentinel.doc.mime_type", request.mime_type)
+            span.set_attribute("sentinel.doc.do_ocr", bool(request.do_ocr))
+            parsed = await deps.pipeline.parse(
+                content=request.content,
+                filename=request.filename,
+                mime_type=request.mime_type,
+                do_ocr=request.do_ocr,
+            )
+            span.set_attribute("sentinel.doc.mime_type", parsed.mime_type)
+            span.set_attribute("sentinel.doc.element_count", len(parsed.elements))
         parsed_ref = StagedArtifactRef(
             tenant_id=wf_input.tenant_id,
             document_id=wf_input.document_id,
@@ -345,11 +356,20 @@ async def scrub_pii_and_chunk_step(
                 raw_pdf_bytes = raw_req.content
                 del raw_req
 
-        scrubbed = await deps.pipeline.scrub_and_chunk(
-            meta,
-            raw_parsed,
-            raw_pdf_bytes=raw_pdf_bytes,
-        )
+        tracer = get_tracer("sentinel-rag.worker")
+        with tracer.start_as_current_span("worker.scrub_pii_and_chunk") as span:
+            span.set_attribute("sentinel.tenant_id", str(wf_input.tenant_id))
+            span.set_attribute("sentinel.document_id", str(wf_input.document_id))
+            span.set_attribute("sentinel.doc.mime_type", raw_parsed.mime_type)
+            scrubbed = await deps.pipeline.scrub_and_chunk(
+                meta,
+                raw_parsed,
+                raw_pdf_bytes=raw_pdf_bytes,
+            )
+            span.set_attribute(
+                "sentinel.pii.redaction_count", sum(scrubbed.redaction_counts.values())
+            )
+            span.set_attribute("sentinel.doc.chunk_count", len(scrubbed.drafts))
         del raw_parsed
 
         scrubbed_ref = StagedArtifactRef(
@@ -450,12 +470,18 @@ async def persist_and_swap_version_step(
             stage="indexing",
             session_factory=deps.pipeline.session_factory,
         )
-        result = await deps.pipeline.persist_and_publish(
-            meta,
-            raw_bytes_sha256=wf_input.raw_bytes_sha256,
-            scrubbed=scrubbed,
-            run_id=wf_input.run_id,
-        )
+        tracer = get_tracer("sentinel-rag.worker")
+        with tracer.start_as_current_span("worker.persist_and_swap_version") as span:
+            span.set_attribute("sentinel.tenant_id", str(wf_input.tenant_id))
+            span.set_attribute("sentinel.document_id", str(wf_input.document_id))
+            result = await deps.pipeline.persist_and_publish(
+                meta,
+                raw_bytes_sha256=wf_input.raw_bytes_sha256,
+                scrubbed=scrubbed,
+                run_id=wf_input.run_id,
+            )
+            span.set_attribute("sentinel.doc.version_num", result.version_num)
+            span.set_attribute("sentinel.doc.unchanged", result.document_unchanged)
     except _PERMANENT_STEP_CLEANUP_ERRORS as exc:
         if cleanup_staging:
             deps.staging.delete_run_artifacts(

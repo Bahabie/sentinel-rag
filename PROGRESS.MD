@@ -221,7 +221,7 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
   - `docker compose --profile app config --quiet`: Passed.
 
 ## Next Concrete Step
-- Item #4 is complete and ready for review/commit. Proceed to Item #5 from `production_readiness_audit.md`: **Formats + observability baseline** (Docling DOCX/PPTX/HTML/XLSX + OCR toggle, OpenTelemetry tracing, Prometheus `/metrics`, structured JSON logging, and real public-corpus faithfulness/relevance eval).
+- All 5 prioritized items from `production_readiness_audit.md` are implemented! Review `PROGRESS.MD` and `evals/rag_quality/EVAL_RESULTS.md`, commit/push Item #5, then select next-tier hardening (e.g., S3/GCS artifact backend, backup/restore + KEK rotation runbook, audit log viewer, or metadata/document-scoped filtering).
 
 ### Phase 5C — Real Authentication (OIDC/JWKS) + Tenant & Member Management (Item #3) (Completed — 2026-12-29)
 - **Strict `AUTH_MODE=static|oidc`, Async JWKS Verifier & Claim Mapping (`backend/app/core/config.py`, `backend/app/security/{oidc,auth}.py`, `backend/app/api/{routes,schemas,demo_routes}.py`, `backend/app/main.py`, `backend/tests/test_oidc_auth.py`)**:
@@ -279,6 +279,33 @@ Remediated all findings from the Phase 2B `security-audit` (4 High, 3 Medium, 1 
   - `docker compose --profile app config --quiet`: Passed.
   - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest backend/tests worker/tests -q`: `200 passed, 1 skipped` (opt-in live Hatchet E2E).
   - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest evals/canaries/ -q`: `8 passed in 19.82s`.
+  - `pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build`: Passed (zero errors/warnings).
+
+### Phase 5E — Multi-Format Safe-OOXML Parsing, PII-Safe Observability Baseline & Public-Standards RAG Quality Eval (Item #5) (Completed — 2026-12-29)
+- **Shared Multi-Format & Safe-OOXML Validator (`backend/app/documents/formats.py`, `backend/tests/test_document_formats.py`)**:
+  - Added zero-bloat shared resolution and validation for `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.html`/`.htm`, `.md`/`.markdown`, and `.txt` (no DB migration required; `documents.mime_type` is already `String(128)`).
+  - Enforced strict archive rejection for non-OOXML formats, plus OOXML ZIP-bomb caps (`<= 2,000` members, `<= 50 MiB`/member, `<= 150 MiB` expanded), encrypted-member rejection, path-traversal blocking, macro payload blocking (`vbaProject.bin`/`.vba`/`macros/`), required `[Content_Types].xml` + root XML checks, and `<!DOCTYPE`/`<!ENTITY` XXE blocking.
+- **Docling Multi-Format Backends, OCR Toggle & UI (`worker/app/parsers/`, `worker/app/config.py`, `worker/app/ingestion/pipeline.py`, `worker/app/workflows/`, `backend/app/documents/contracts.py`, `backend/app/api/document_routes.py`, `web/src/`)**:
+  - Enabled `InputFormat.{DOCX,PPTX,XLSX,HTML}` in `DoclingParser` with all remote/local fetch, image fetch, page/chart render, and redirect flags pinned off, plus bounded OOXML ZIP caps.
+  - Added converter caching keyed by effective `do_ocr: bool` under `_converter_lock` and `WORKER_OCR_FORCE_FULL_PAGE=false`. Threaded optional `do_ocr` through `POST /api/v1/documents` -> staging envelope -> worker (PDF-only; ignored for non-PDFs).
+  - Expanded upload modal extensions, added `"Enable OCR (for scanned PDFs)"` checkbox for PDF uploads, and added format-specific labels in `PdfGroundingViewer`.
+- **PII-Safe Structured JSON Logging, Prometheus `/metrics` & OpenTelemetry Tracing (`backend/app/observability/{logging,metrics,tracing}.py`, `backend/app/core/config.py`, `backend/app/security/auth.py`, `backend/app/api/routes.py`, `backend/app/main.py`, `worker/app/workflows/{steps,worker_main}.py`, `backend/tests/test_observability.py`)**:
+  - Added stdlib-only single-line JSON logging (`LOG_FORMAT=json`, `LOG_LEVEL=INFO`) emitting `trace_id`, `span_id`, and `tenant_id` UUID (no `user_id`/PII/prompts), redacting `Bearer`/API-key patterns, and omitting tracebacks in `staging`/`production`.
+  - Added `prometheus-client` metrics on a dedicated registry: bounded-cardinality HTTP counters/histograms (matched route templates; unmatched collapse to `/unmatched`), concurrency gate saturation/in-flight gauges (`query_embed`, `query_rerank`, `pdf_render`), semantic cache outcomes (`hit`/`miss`/`bypass`/`error`), RAG stage latency histograms, answer outcomes, and per-tenant LLM prompt/completion tokens (non-streaming, streaming `include_usage`, and condenser). Gated `GET /metrics` (open only in `local`/`test` when `METRICS_AUTH_TOKEN` is unset; fail-closed in `staging`/`production` requiring `METRICS_AUTH_TOKEN` or `admin` JWT).
+  - Added opt-in OpenTelemetry (`OTEL_ENABLED=false` default, HTTPS enforced on `OTEL_EXPORTER_OTLP_ENDPOINT` in `staging`/`production`) with `AsyncPGInstrumentor(capture_parameters=False)`, command-name-only Redis `request_hook`, FastAPI probe exclusions, manual RAG/worker spans, and a public-API-safe `_SanitizingSpanExporter` wrapper stripping forbidden attributes before export.
+- **Public-Standards RAG Quality Evaluation (`evals/rag_quality/`)**:
+  - Curated 64 real public-standards excerpts across NIST SP 800-207, RFC 7519, RFC 7636, and RFC 9110 with 24 answerable queries and 6 out-of-corpus refusal probes (`EVAL_RESULTS.md`, `eval_results.json`).
+  - Live Qdrant + FastEmbed ONNX + Cross-Encoder run (`--mode live --enforce-thresholds`): `recall@5=1.0000`, `mrr@5=1.0000`, `ndcg@5=1.0000`, `faithfulness=1.0000`, `relevance=0.8523`, `refusal=1.0000` (6/6 refused), `p50=355.1ms`, `p95=387.8ms` — **PASS**.
+- **Config, Compose, CI, ADR-012 & README**:
+  - Updated `.env.example`, `docker-compose.yml`, `.github/workflows/ci.yml` (`evals/rag_quality` in `mypy`, 3 new test suites + offline quality eval smoke run), `README.md`, and authored `docs/decisions/ADR-012-multi-format-parsing-and-observability.md`.
+- **Verification (2026-12-29)**:
+  - `! uv tree --package sentinel-backend | grep -iE '(^| )torch |nvidia-|triton|scipy|nltk'`: Passed (`ZERO_BLOAT_OK`).
+  - `docker compose --profile app config --quiet`: Passed (`COMPOSE_OK`).
+  - `uv run ruff check . && uv run ruff format --check .`: Passed (`186 files already formatted`).
+  - `uv run mypy backend/app worker/app evals/canaries evals/ablation evals/rag_quality loadtests`: Passed (`0 issues in 114 source files`).
+  - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest backend/tests worker/tests evals/rag_quality/test_rag_quality_eval.py -q`: `215 passed, 1 skipped` (opt-in live Hatchet E2E).
+  - `ENABLE_LOCAL_DEMO_ROUTES=false uv run pytest evals/canaries/ -q`: `8 passed`.
+  - `uv run python -m evals.rag_quality.run_eval --mode live --enforce-thresholds`: Passed (exit `0`).
   - `pnpm --dir web typecheck && pnpm --dir web lint && pnpm --dir web build`: Passed (zero errors/warnings).
 
 ### Phase 5B — Automatic Fail-Closed Compose Demo Seeding (Completed — 2026-12-29)

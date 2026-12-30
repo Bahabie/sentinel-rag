@@ -680,6 +680,16 @@ class Settings(BaseSettings):
 
     enable_local_demo_routes: bool = False
 
+    # Item #5: Structured JSON logging, Prometheus /metrics & OpenTelemetry tracing
+    log_format: Literal["json", "text"] = "json"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    metrics_enabled: bool = True
+    metrics_auth_token: SecretStr | None = None
+    otel_enabled: bool = False
+    otel_service_name: str = "sentinel-backend"
+    otel_exporter_otlp_endpoint: str | None = None
+    otel_traces_sampler_ratio: float = Field(default=1.0, ge=0.0, le=1.0)
+
     # Item #2: Document lifecycle upload, shared staging, tombstone retention & Hatchet trigger
     worker_staging_dir: Path = Field(
         default=Path(".data/staging"),
@@ -872,6 +882,53 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def normalize_log_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("metrics_auth_token", mode="before")
+    @classmethod
+    def normalize_optional_metrics_auth_token(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("otel_exporter_otlp_endpoint", mode="before")
+    @classmethod
+    def normalize_optional_otlp_endpoint(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("OTEL_EXPORTER_OTLP_ENDPOINT must be a string when provided.")
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        validated = _validate_http_url(cleaned, field_name="OTEL_EXPORTER_OTLP_ENDPOINT")
+        parsed = urlsplit(validated)
+        if not parsed.hostname:
+            raise ValueError("OTEL_EXPORTER_OTLP_ENDPOINT must include a valid hostname.")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("OTEL_EXPORTER_OTLP_ENDPOINT must not embed credentials.")
+        return validated
+
+    @field_validator("otel_service_name")
+    @classmethod
+    def validate_otel_service_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if (
+            not normalized
+            or "\x00" in normalized
+            or any(ch.isspace() for ch in normalized)
+            or len(normalized) > 128
+        ):
+            raise ValueError(
+                "OTEL_SERVICE_NAME must be a non-empty identifier (<= 128 chars) without spaces."
+            )
+        return normalized
 
     @field_validator("hatchet_client_token", mode="before")
     @classmethod
@@ -1181,6 +1238,21 @@ class Settings(BaseSettings):
                         f"ENVIRONMENT={self.environment!r}."
                     )
                     raise ValueError(msg)
+
+        if self.metrics_auth_token is not None and self.environment in {"staging", "production"}:
+            _validate_secret_strength(
+                self.metrics_auth_token.get_secret_value(),
+                field_name="METRICS_AUTH_TOKEN",
+                environment=self.environment,
+                min_bytes=32,
+            )
+
+        if self.otel_exporter_otlp_endpoint is not None:
+            _enforce_tls_in_deployed_envs(
+                url=self.otel_exporter_otlp_endpoint,
+                environment=self.environment,
+                field_name="OTEL_EXPORTER_OTLP_ENDPOINT",
+            )
 
         if self.environment in {"staging", "production"} and (
             self.hatchet_client_token is not None or self.hatchet_token_file is not None

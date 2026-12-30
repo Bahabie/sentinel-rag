@@ -5,8 +5,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import unicodedata
-import zipfile
-from io import BytesIO
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -50,6 +48,11 @@ from backend.app.documents.contracts import (
     StagedArtifactRef,
     encode_upload_request_envelope,
 )
+from backend.app.documents.formats import (
+    FormatValidationError,
+    resolve_document_format,
+    validate_document_payload,
+)
 from backend.app.documents.pdf_renderer import (
     PdfPageNotFoundError,
     PdfRenderError,
@@ -66,24 +69,6 @@ document_router = APIRouter()
 DOCUMENT_UPLOAD_ROLES: frozenset[str] = frozenset({"analyst", "editor", "admin"})
 _UPLOAD_CHUNK_BYTES = 64 * 1024
 _MAX_TITLE_LEN = 512
-
-_EXT_TO_MIME: dict[str, str] = {
-    ".pdf": "application/pdf",
-    ".md": "text/markdown",
-    ".markdown": "text/markdown",
-    ".txt": "text/plain",
-}
-_CANONICAL_MIME_EXT: dict[str, str] = {
-    "application/pdf": "pdf",
-    "text/markdown": "md",
-    "text/plain": "txt",
-}
-_MIME_ALIASES: dict[str, str] = {
-    "application/pdf": "application/pdf",
-    "text/markdown": "text/markdown",
-    "text/x-markdown": "text/markdown",
-    "text/plain": "text/plain",
-}
 
 
 def require_document_upload_role() -> TenantContext:
@@ -102,24 +87,6 @@ def _extract_client_ip(request: Request) -> str | None:
     return raw_host[:64] if isinstance(raw_host, str) and raw_host else None
 
 
-def _reject_archive_payload(content: bytes) -> None:
-    if content.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x1f\x8b")):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Archive payloads (ZIP/GZIP) are forbidden.",
-        )
-    if len(content) >= 262 and content[257:262] == b"ustar":
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Archive payloads (TAR) are forbidden.",
-        )
-    if zipfile.is_zipfile(BytesIO(content)):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Archive payloads (ZIP polyglot) are forbidden.",
-        )
-
-
 def _validate_and_resolve_upload(
     *,
     raw_filename: str | None,
@@ -135,54 +102,20 @@ def _validate_and_resolve_upload(
             detail="Upload filename must be a non-empty valid filename.",
         )
 
-    ext = PurePosixPath(safe_leaf).suffix.lower()
-    ext_mime = _EXT_TO_MIME.get(ext)
-    if ext_mime is None:
+    try:
+        resolved = resolve_document_format(
+            filename=safe_leaf,
+            mime_type=raw_content_type,
+            allow_octet_stream_fallback=True,
+        )
+        validate_document_payload(content=content, resolved_format=resolved.resolved_format)
+    except FormatValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Unsupported file type; only .pdf, .md, and .txt files are allowed.",
-        )
+            detail=str(exc),
+        ) from None
 
-    header_mime: str | None = None
-    if raw_content_type:
-        base_mime = raw_content_type.split(";", maxsplit=1)[0].strip().lower()
-        if base_mime and base_mime != "application/octet-stream":
-            header_mime = _MIME_ALIASES.get(base_mime)
-            if header_mime is None:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="Unsupported MIME type; only PDF, Markdown, and plain text are allowed.",
-                )
-            if header_mime != ext_mime:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="Uploaded MIME type conflicts with filename extension.",
-                )
-
-    canonical_mime = header_mime or ext_mime
-    _reject_archive_payload(content)
-
-    if canonical_mime == "application/pdf":
-        if b"%PDF-" not in content[:1024]:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Uploaded PDF is missing a valid %PDF- header signature.",
-            )
-    else:
-        if b"\x00" in content:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Text and Markdown uploads must not contain null bytes.",
-            )
-        try:
-            content.decode("utf-8")
-        except UnicodeDecodeError:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Text and Markdown uploads must be valid UTF-8.",
-            ) from None
-
-    return safe_leaf, canonical_mime, _CANONICAL_MIME_EXT[canonical_mime]
+    return safe_leaf, resolved.canonical_mime, resolved.canonical_ext
 
 
 def _sanitize_placeholder_title(raw_title: str | None, *, fallback_filename: str) -> str:
@@ -571,6 +504,7 @@ async def upload_document(
     authorizer: Annotated[OpenFgaAuthorizer, Depends(get_openfga_authorizer)],
     file: Annotated[UploadFile, File(...)],
     title: Annotated[str | None, Form()] = None,
+    do_ocr: Annotated[bool | None, Form()] = None,
 ) -> DocumentUploadResponse:
     """Validate upload, grant uploader OpenFGA ownership, stage encrypted payload, and enqueue."""
     runtime = get_query_runtime(request)
@@ -583,6 +517,7 @@ async def upload_document(
         raw_content_type=file.content_type,
         content=content,
     )
+    effective_do_ocr = do_ocr if canonical_mime == "application/pdf" else None
     safe_title = _sanitize_placeholder_title(title, fallback_filename=safe_filename)
     raw_bytes_sha256 = hashlib.sha256(content).hexdigest()
     document_id = uuid4()
@@ -630,6 +565,9 @@ async def upload_document(
                     detail="A document with identical content already exists in this tenant.",
                 )
 
+            doc_metadata: dict[str, object] = {"ingestion_stage": "queued"}
+            if effective_do_ocr is not None:
+                doc_metadata["ocr_requested"] = effective_do_ocr
             doc_row = Document(
                 tenant_id=actor.tenant_id,
                 id=document_id,
@@ -638,7 +576,7 @@ async def upload_document(
                 content_sha256=raw_bytes_sha256,
                 mime_type=canonical_mime,
                 status="pending",
-                metadata_json={"ingestion_stage": "queued"},
+                metadata_json=doc_metadata,
                 created_by=actor.user_id,
             )
             session.add(doc_row)
@@ -655,6 +593,7 @@ async def upload_document(
                         "decision": "allow",
                         "mime_type": canonical_mime,
                         "raw_bytes_sha256": raw_bytes_sha256,
+                        "ocr_requested": effective_do_ocr,
                     },
                 )
             )
@@ -716,6 +655,7 @@ async def upload_document(
             content=content,
             created_by=actor.user_id,
             mime_type=canonical_mime,
+            do_ocr=effective_do_ocr,
         )
         staging_store.stage_bytes(req_ref, envelope)
         hatchet_run_id = await trigger.trigger_ingestion(wf_input)

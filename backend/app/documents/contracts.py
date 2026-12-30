@@ -195,19 +195,23 @@ def encode_upload_request_envelope(
     created_by: str,
     mime_type: str | None,
     connector_id: str | None = None,
+    do_ocr: bool | None = None,
 ) -> bytes:
     """Serialize upload request matching worker/app/workflows/serialization.py wire layout."""
+    metadata: dict[str, Any] = {
+        "connector_id": connector_id,
+        "created_by": created_by,
+        "document_id": str(document_id),
+        "filename": filename,
+        "mime_type": mime_type,
+        "source_uri": source_uri,
+        "tenant_id": str(tenant_id),
+        "title": title,
+    }
+    if do_ocr is not None:
+        metadata["do_ocr"] = bool(do_ocr)
     payload = {
         "content_b64": base64.b64encode(content).decode("ascii"),
-        "metadata": {
-            "connector_id": connector_id,
-            "created_by": created_by,
-            "document_id": str(document_id),
-            "filename": filename,
-            "mime_type": mime_type,
-            "source_uri": source_uri,
-            "tenant_id": str(tenant_id),
-            "title": title,
-        },
+        "metadata": metadata,
     }
     return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")

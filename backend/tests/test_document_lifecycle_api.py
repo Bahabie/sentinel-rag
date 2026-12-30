@@ -837,3 +837,115 @@ async def test_worker_stage_and_failure_transitions_preserve_ready_version(
     assert store.docs[(tid, ready_id)].status == "ready"
     assert store.docs[(tid, ready_id)].metadata_json["failure_code"] == "duplicate_content"
     assert len(store.audits) == 2
+
+
+async def test_upload_supports_ooxml_html_and_pdf_ocr_toggle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upload accepts valid DOCX/HTML, rejects macro DOCX, and stages do_ocr only for PDFs."""
+    import zipfile
+    from io import BytesIO
+
+    settings = _test_settings(tmp_path)
+    store = _FakeDbStore()
+    authz = _FakeAuthorizer()
+    trigger = _FakeTrigger()
+    staging = EncryptedStagingStore(
+        root_dir=settings.worker_staging_dir,
+        master_key=base64.b64decode(settings.pii_vault_encryption_key.get_secret_value()),  # type: ignore[union-attr]
+        key_version=1,
+    )
+
+    @asynccontextmanager
+    async def _fake_session(
+        tenant_id: UUID,
+        session_factory: Any = None,
+    ) -> AsyncIterator[_FakeSession]:
+        _ = session_factory
+        yield _FakeSession(store, tenant_id)
+
+    monkeypatch.setattr(document_routes, "tenant_scoped_session", _fake_session)
+
+    app = create_app(
+        settings,
+        authorizer=authz,  # type: ignore[arg-type]
+        staging_store=staging,
+        ingestion_trigger=trigger,
+    )
+    tid = uuid4()
+    tok = _mint_jwt(settings, tenant_id=tid, user_id="alice@falcon.example", roles=("analyst",))
+
+    def _zip(entries: dict[str, bytes]) -> bytes:
+        buf = BytesIO()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for k, v in entries.items():
+                zf.writestr(k, v)
+        return buf.getvalue()
+
+    valid_docx = _zip(
+        {
+            "[Content_Types].xml": b'<?xml version="1.0"?><Types/>',
+            "word/document.xml": b'<?xml version="1.0"?><w:document/>',
+        }
+    )
+    macro_docx = _zip(
+        {
+            "[Content_Types].xml": b'<?xml version="1.0"?><Types/>',
+            "word/document.xml": b'<?xml version="1.0"?><w:document/>',
+            "word/vbaProject.bin": b"macro",
+        }
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        # Macro DOCX rejected
+        r_bad = await client.post(
+            "/api/v1/documents",
+            headers={"Authorization": f"Bearer {tok}"},
+            files={
+                "file": (
+                    "macro.docx",
+                    macro_docx,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert r_bad.status_code == 422
+
+        # Valid DOCX accepted; do_ocr=true ignored for non-PDF
+        r_docx = await client.post(
+            "/api/v1/documents",
+            headers={"Authorization": f"Bearer {tok}"},
+            files={
+                "file": (
+                    "report.docx",
+                    valid_docx,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+            data={"do_ocr": "true"},
+        )
+        assert r_docx.status_code == 202
+        docx_wf = trigger.inputs[-1]
+        docx_env = json.loads(staging.load_bytes(docx_wf.request_ref).decode("utf-8"))
+        assert "do_ocr" not in docx_env["metadata"]
+
+        # Valid HTML accepted
+        r_html = await client.post(
+            "/api/v1/documents",
+            headers={"Authorization": f"Bearer {tok}"},
+            files={"file": ("notes.html", b"<h1>Hello</h1><p>World</p>", "text/html")},
+        )
+        assert r_html.status_code == 202
+
+        # Valid PDF with do_ocr=true carries do_ocr in staged envelope
+        r_pdf = await client.post(
+            "/api/v1/documents",
+            headers={"Authorization": f"Bearer {tok}"},
+            files={"file": ("scan.pdf", b"%PDF-1.4\n%fake-scan\n", "application/pdf")},
+            data={"do_ocr": "true"},
+        )
+        assert r_pdf.status_code == 202
+        pdf_wf = trigger.inputs[-1]
+        pdf_env = json.loads(staging.load_bytes(pdf_wf.request_ref).decode("utf-8"))
+        assert pdf_env["metadata"]["do_ocr"] is True

@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 from hatchet_sdk import Hatchet
 
 from backend.app.core.config import QdrantSettings, get_qdrant_settings
+from backend.app.observability.logging import configure_logging
+from backend.app.observability.tracing import setup_tracing, shutdown_tracing
 from backend.app.retrieval.embeddings import FastEmbedHybridEmbedder
 from worker.app.config import (
     WorkerSettings,
@@ -83,6 +85,29 @@ def main() -> None:
         )
 
     pii_settings = get_pii_vault_settings()
+    log_fmt = os.environ.get("LOG_FORMAT", "json").strip().lower()
+    configure_logging(
+        service_name=os.environ.get("OTEL_SERVICE_NAME", "sentinel-worker").strip()
+        or "sentinel-worker",
+        environment=pii_settings.environment,
+        log_format="text" if log_fmt == "text" else "json",
+        log_level=os.environ.get("LOG_LEVEL", "INFO").strip().upper() or "INFO",
+    )
+    otel_provider = None
+    if os.environ.get("OTEL_ENABLED", "false").strip().lower() == "true":
+        otel_endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip() or None
+        raw_ratio = os.environ.get("OTEL_TRACES_SAMPLER_RATIO", "1.0").strip()
+        try:
+            sampler_ratio = float(raw_ratio)
+        except ValueError:
+            sampler_ratio = 1.0
+        otel_provider = setup_tracing(
+            service_name=os.environ.get("OTEL_SERVICE_NAME", "sentinel-worker").strip()
+            or "sentinel-worker",
+            environment=pii_settings.environment,
+            otlp_endpoint=otel_endpoint,
+            sampler_ratio=sampler_ratio,
+        )
     validate_worker_transport_security(
         environment=pii_settings.environment,
         tls_strategy=os.environ.get(
@@ -121,6 +146,7 @@ def main() -> None:
         worker.start()
     finally:
         stop_event.set()
+        shutdown_tracing(otel_provider)
 
 
 if __name__ == "__main__":

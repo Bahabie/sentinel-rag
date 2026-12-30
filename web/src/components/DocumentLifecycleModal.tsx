@@ -41,14 +41,24 @@ export interface DocumentLifecycleModalProps {
   readonly onSharesChanged: (documentId: string) => void;
 }
 
-const ALLOWED_EXTENSIONS = [".pdf", ".md", ".markdown", ".txt"] as const;
+const ALLOWED_EXTENSIONS = [
+  ".pdf",
+  ".docx",
+  ".pptx",
+  ".xlsx",
+  ".html",
+  ".htm",
+  ".md",
+  ".markdown",
+  ".txt",
+] as const;
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
 function validateClientFile(file: File): string | null {
   const lowerName = file.name.toLowerCase();
   const allowed = ALLOWED_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
   if (!allowed) {
-    return "Unsupported file type. Choose a .pdf, .md, or .txt document.";
+    return "Unsupported file type. Choose a PDF, DOCX, PPTX, XLSX, HTML, Markdown, or text file.";
   }
   if (file.size <= 0) {
     return "Selected file is empty.";
@@ -86,6 +96,7 @@ export function DocumentLifecycleModal({
   // Upload state
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [titleInput, setTitleInput] = useState<string>("");
+  const [doOcr, setDoOcr] = useState<boolean>(false);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isUploading, setIsUploading] = useState<boolean>(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -110,6 +121,7 @@ export function DocumentLifecycleModal({
   useEffect(() => {
     setSelectedFile(null);
     setTitleInput("");
+    setDoOcr(false);
     setIsDragging(false);
     setIsUploading(false);
     setUploadError(null);
@@ -192,6 +204,9 @@ export function DocumentLifecycleModal({
     }
     setUploadError(null);
     setSelectedFile(file);
+    if (!file.name.toLowerCase().endsWith(".pdf")) {
+      setDoOcr(false);
+    }
   };
 
   const handleUploadSubmit = async (
@@ -199,7 +214,9 @@ export function DocumentLifecycleModal({
   ) => {
     event.preventDefault();
     if (!token || !selectedFile) {
-      setUploadError("Select a .pdf, .md, or .txt file to upload.");
+      setUploadError(
+        "Select a PDF, DOCX, PPTX, XLSX, HTML, Markdown, or text file to upload.",
+      );
       return;
     }
     const validationErr = validateClientFile(selectedFile);
@@ -208,11 +225,13 @@ export function DocumentLifecycleModal({
       return;
     }
 
+    const isPdf = selectedFile.name.toLowerCase().endsWith(".pdf");
     setIsUploading(true);
     setUploadError(null);
     try {
       const created = await uploadDocument(token, selectedFile, {
         title: titleInput.trim() || undefined,
+        doOcr: isPdf && doOcr ? true : undefined,
       });
       onUploaded(created);
       onClose();
@@ -387,7 +406,7 @@ export function DocumentLifecycleModal({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".pdf,.md,.markdown,.txt,application/pdf,text/markdown,text/plain"
+                accept=".pdf,.docx,.pptx,.xlsx,.html,.htm,.md,.markdown,.txt,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/html,text/markdown,text/plain"
                 className="hidden"
                 onChange={(e) => {
                   const chosen = e.target.files?.[0] ?? null;
@@ -406,14 +425,26 @@ export function DocumentLifecycleModal({
               ) : (
                 <div className="space-y-1">
                   <p className="text-xs font-medium text-[var(--text-primary)]">
-                    Drop a PDF, Markdown, or text file here, or click to browse
+                    Drop a PDF, Office, HTML, Markdown, or text file here
                   </p>
                   <p className="text-[11px] text-[var(--text-muted)]">
-                    Max 50 MiB · Parsed, Presidio PII-scrubbed, and encrypted before indexing
+                    PDF, DOCX, PPTX, XLSX, HTML, MD, TXT · Max 50 MiB · Presidio PII-scrubbed
                   </p>
                 </div>
               )}
             </div>
+
+            {selectedFile?.name.toLowerCase().endsWith(".pdf") ? (
+              <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--divider-subtle)] bg-[var(--input-bg)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+                <input
+                  type="checkbox"
+                  checked={doOcr}
+                  onChange={(e) => setDoOcr(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-[var(--divider-strong)] accent-[#2563EB]"
+                />
+                <span>Enable OCR (for scanned PDFs)</span>
+              </label>
+            ) : null}
 
             <div>
               <label

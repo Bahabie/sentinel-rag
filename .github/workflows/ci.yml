@@ -46,15 +46,17 @@ jobs:
 
       - name: Run strict Mypy static type checks
         run: |
-          uv run --no-sync mypy backend/app worker/app evals/canaries evals/ablation loadtests
+          uv run --no-sync mypy backend/app worker/app evals/canaries evals/ablation evals/rag_quality loadtests
 
       - name: Run zero-Docker offline unit tests & ablation harness
         run: |
           uv run --no-sync pytest \
             backend/tests/test_authz_identifiers_and_model.py \
             backend/tests/test_conversations_and_feedback_api.py \
+            backend/tests/test_document_formats.py \
             backend/tests/test_document_lifecycle_api.py \
             backend/tests/test_embeddings_and_qdrant_contract.py \
+            backend/tests/test_observability.py \
             backend/tests/test_oidc_auth.py \
             backend/tests/test_phase3b1_hardening.py \
             backend/tests/test_reranker_and_expansion.py \
@@ -65,9 +67,11 @@ jobs:
             worker/tests/test_normalization_and_hashing.py \
             worker/tests/test_pii_crypto.py \
             evals/ablation/test_ablation_metrics.py \
+            evals/rag_quality/test_rag_quality_eval.py \
             -k "not test_live_ and not live_scoring" \
             -v
           uv run --no-sync python -m evals.ablation.run_ablation --mode offline
+          uv run --no-sync python -m evals.rag_quality.run_eval --mode offline --no-write
 
   web-quality-and-build:
     name: Next.js 15 Typecheck, Lint & Production Build

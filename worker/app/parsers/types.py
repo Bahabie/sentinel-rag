@@ -21,6 +21,7 @@ class ParseOptions:
     """Runtime configuration flags for layout parsing and optional page rasterization."""
 
     do_ocr: bool = False
+    ocr_force_full_page: bool = False
     do_table_structure: bool = True
     generate_page_images: bool = False
     images_scale: float = 2.0

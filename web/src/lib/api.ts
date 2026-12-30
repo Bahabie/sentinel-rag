@@ -584,13 +584,16 @@ export async function fetchAuthorizedDocuments(
 export async function uploadDocument(
   token: string,
   file: File,
-  options?: { title?: string; signal?: AbortSignal },
+  options?: { title?: string; doOcr?: boolean; signal?: AbortSignal },
 ): Promise<DocumentUploadResponse> {
   const formData = new FormData();
   formData.append("file", file, file.name);
   const trimmedTitle = options?.title?.trim();
   if (trimmedTitle) {
     formData.append("title", trimmedTitle);
+  }
+  if (options?.doOcr === true) {
+    formData.append("do_ocr", "true");
   }
   // Never manually set Content-Type for FormData so the browser emits the multipart boundary.
   const response = await performRequest("/api/v1/documents", {

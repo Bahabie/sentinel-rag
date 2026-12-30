@@ -21,6 +21,7 @@ class DocumentParser(Protocol):
         *,
         filename: str,
         mime_type: str | None = None,
+        do_ocr: bool | None = None,
     ) -> ParsedDocument:
         """Parse raw bytes into normalized structural elements and visual grounding boxes."""
         ...

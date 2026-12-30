@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+import time
 from collections.abc import Sequence
 from typing import Any, Protocol
 
@@ -19,7 +20,9 @@ from backend.app.generation.spotlighting import (
     strip_untrusted_control_and_markers,
 )
 from backend.app.memory.session_memory import ConversationTurn
+from backend.app.observability.metrics import observe_rag_stage, record_llm_tokens
 from backend.app.retrieval.service import MAX_QUERY_CHARS
+from backend.app.security.context import _tenant_context_var
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +169,7 @@ class OpenAICompatibleQueryCondenser:
             ],
         }
 
+        t_condense = time.perf_counter()
         try:
             response = await self._client.post(
                 f"{self._base_url}/chat/completions",
@@ -180,12 +184,30 @@ class OpenAICompatibleQueryCondenser:
                 return fallback
             body = response.json()
             raw_rewritten = str(body["choices"][0]["message"]["content"])
+            usage = body.get("usage") if isinstance(body, dict) else None
+            if isinstance(usage, dict):
+                raw_pt = usage.get("prompt_tokens")
+                raw_ct = usage.get("completion_tokens")
+                tenant_ctx = _tenant_context_var.get()
+                record_llm_tokens(
+                    tenant_id=tenant_ctx.tenant_id if tenant_ctx is not None else None,
+                    model=self._model,
+                    operation="condense",
+                    prompt_tokens=(
+                        raw_pt if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) else None
+                    ),
+                    completion_tokens=(
+                        raw_ct if isinstance(raw_ct, int) and not isinstance(raw_ct, bool) else None
+                    ),
+                )
         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
             logger.warning(
                 "Query condenser degraded (%s); falling back to concat.",
                 type(exc).__name__,
             )
             return fallback
+        finally:
+            observe_rag_stage(stage="condense", duration_seconds=time.perf_counter() - t_condense)
 
         cleaned = raw_rewritten.replace(DATAMARK_TOKEN, "").replace("\n", " ").strip()
         cleaned = cleaned.strip('"').strip("'").strip()

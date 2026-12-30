@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import functools
 import math
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -21,6 +22,14 @@ from backend.app.cache.semantic_cache import (
     SemanticCacheService,
     build_cache_partition_key,
 )
+from backend.app.observability.metrics import (
+    GateName,
+    observe_rag_stage,
+    record_cache_outcome,
+    record_gate_saturation,
+    track_gate_in_flight,
+)
+from backend.app.observability.tracing import get_tracer
 from backend.app.retrieval.expansion import ExpandedCitation, ParentContextExpander
 from backend.app.retrieval.qdrant_store import QdrantHybridStore
 from backend.app.retrieval.reranker import (
@@ -160,6 +169,7 @@ class GroundedQueryService:
         self,
         *,
         tenant_id: UUID,
+        gate_name: GateName,
         executor: ThreadPoolExecutor,
         func: Callable[..., Any],
         **kwargs: Any,
@@ -170,6 +180,7 @@ class GroundedQueryService:
             try:
                 await asyncio.wait_for(tenant_sem.acquire(), timeout=self._acquire_timeout)
             except TimeoutError:
+                record_gate_saturation(gate=gate_name, tenant_scoped=True)
                 raise QuerySaturatedError(tenant_scoped=True) from None
             try:
                 try:
@@ -177,10 +188,14 @@ class GroundedQueryService:
                         self._global_gate.acquire(), timeout=self._acquire_timeout
                     )
                 except TimeoutError:
+                    record_gate_saturation(gate=gate_name, tenant_scoped=False)
                     raise QuerySaturatedError(tenant_scoped=False) from None
                 try:
                     loop = asyncio.get_running_loop()
-                    return await loop.run_in_executor(executor, functools.partial(func, **kwargs))
+                    with track_gate_in_flight(gate_name):
+                        return await loop.run_in_executor(
+                            executor, functools.partial(func, **kwargs)
+                        )
                 finally:
                     self._global_gate.release()
             finally:
@@ -230,133 +245,179 @@ class GroundedQueryService:
             )
             raise ValueError(msg)
 
-        # Step 1: Embed query once out-of-transaction (shared by Redis cache & Qdrant RRF)
-        embedder = self._vector_store.embedder
-        query_vector = await self._run_gated(
-            tenant_id=actor.tenant_id,
-            executor=self._embed_executor,
-            func=embedder.embed_query,
-            text=cleaned_query,
-        )
+        tracer = get_tracer("sentinel-rag.query")
+        with tracer.start_as_current_span("rag.query") as root_span:
+            root_span.set_attribute("sentinel.tenant_id", str(actor.tenant_id))
 
-        # Step 2: Resolve live @acl_scope_hash & probe Redis semantic cache when enabled
-        scope = None
-        partition: SemanticCachePartitionKey | None = None
-        scope_prefix: str | None = None
-
-        if use_cache and self._semantic_cache is not None:
-            scope = await self._acl_scope_resolver.resolve_scope(actor=actor)
-            scope_prefix = scope.acl_scope_hash_prefix
-            if scope.cache_eligible and scope.acl_scope_hash is not None:
-                partition = build_cache_partition_key(
+            # Step 1: Embed query once out-of-transaction (shared by Redis cache & Qdrant RRF)
+            embedder = self._vector_store.embedder
+            t_embed = time.perf_counter()
+            with tracer.start_as_current_span("rag.embed"):
+                query_vector = await self._run_gated(
                     tenant_id=actor.tenant_id,
-                    acl_scope_hash=scope.acl_scope_hash,
-                    embedder_model_id=embedder.model_id,
-                    reranker_model_id=self._reranker.model_id,
-                    dense_dim=embedder.dense_dim,
-                    cache_prompt_version=self._cache_prompt_version,
-                    top_k=top_k,
-                    rerank_top_n=rerank_top_n,
-                    rerank_min_score=self._rerank_min_score,
+                    gate_name="query_embed",
+                    executor=self._embed_executor,
+                    func=embedder.embed_query,
+                    text=cleaned_query,
                 )
-                hit = await self._semantic_cache.lookup(
+            observe_rag_stage(stage="embed", duration_seconds=time.perf_counter() - t_embed)
+
+            # Step 2: Resolve live @acl_scope_hash & probe Redis semantic cache when enabled
+            scope = None
+            partition: SemanticCachePartitionKey | None = None
+            scope_prefix: str | None = None
+
+            if use_cache and self._semantic_cache is not None:
+                t_scope = time.perf_counter()
+                with tracer.start_as_current_span("rag.acl_scope"):
+                    scope = await self._acl_scope_resolver.resolve_scope(actor=actor)
+                observe_rag_stage(stage="acl_scope", duration_seconds=time.perf_counter() - t_scope)
+                scope_prefix = scope.acl_scope_hash_prefix
+                if scope.cache_eligible and scope.acl_scope_hash is not None:
+                    partition = build_cache_partition_key(
+                        tenant_id=actor.tenant_id,
+                        acl_scope_hash=scope.acl_scope_hash,
+                        embedder_model_id=embedder.model_id,
+                        reranker_model_id=self._reranker.model_id,
+                        dense_dim=embedder.dense_dim,
+                        cache_prompt_version=self._cache_prompt_version,
+                        top_k=top_k,
+                        rerank_top_n=rerank_top_n,
+                        rerank_min_score=self._rerank_min_score,
+                    )
+                    t_cache = time.perf_counter()
+                    with tracer.start_as_current_span("rag.cache_lookup"):
+                        hit = await self._semantic_cache.lookup(
+                            scope=scope,
+                            partition=partition,
+                            query_dense_vector=query_vector.dense,
+                        )
+                    observe_rag_stage(
+                        stage="cache_lookup", duration_seconds=time.perf_counter() - t_cache
+                    )
+                    if hit is not None and hit.citations:
+                        record_cache_outcome("hit")
+                        root_span.set_attribute("sentinel.cache_hit", True)
+                        root_span.set_attribute("sentinel.citation_count", len(hit.citations))
+                        root_span.set_attribute("sentinel.confidence_refused", False)
+                        return GroundedQueryOutcome(
+                            citations=hit.citations,
+                            cache_hit=True,
+                            acl_scope_hash_prefix=scope_prefix,
+                            confidence_refused=False,
+                            reranker_model=self._reranker.model_id,
+                        )
+                    record_cache_outcome("miss")
+                else:
+                    record_cache_outcome("bypass")
+            else:
+                record_cache_outcome("bypass")
+
+            # Step 3: Qdrant Hybrid RRF -> OpenFGA BatchCheck -> Postgres FORCE RLS child hydration
+            candidate_limit = min(MAX_CANDIDATE_LIMIT, max(top_k * 2, 50))
+            retrieved = await self._retrieval_service.retrieve_authorized_children(
+                actor=actor,
+                query_text=cleaned_query,
+                top_k=top_k,
+                candidate_limit=candidate_limit,
+                ip_address=ip_address,
+                query_vector=query_vector,
+            )
+            if not retrieved.chunks:
+                # Uniform confidence_refused=True eliminates unauthorized-doc existence oracles
+                root_span.set_attribute("sentinel.cache_hit", False)
+                root_span.set_attribute("sentinel.citation_count", 0)
+                root_span.set_attribute("sentinel.confidence_refused", True)
+                return GroundedQueryOutcome(
+                    citations=(),
+                    cache_hit=False,
+                    acl_scope_hash_prefix=scope_prefix,
+                    confidence_refused=True,
+                    reranker_model=self._reranker.model_id,
+                )
+
+            # Step 4: Post-BatchCheck, post-FORCE-RLS ONNX Cross-Encoder Reranker
+            t_rerank = time.perf_counter()
+            with tracer.start_as_current_span("rag.rerank"):
+                reranked = await self._run_gated(
+                    tenant_id=actor.tenant_id,
+                    gate_name="query_rerank",
+                    executor=self._rerank_executor,
+                    func=self._reranker.rerank,
+                    query=cleaned_query,
+                    chunks=retrieved.chunks,
+                    top_n=rerank_top_n,
+                    min_score=self._rerank_min_score,
+                )
+            observe_rag_stage(stage="rerank", duration_seconds=time.perf_counter() - t_rerank)
+            if not reranked:
+                root_span.set_attribute("sentinel.cache_hit", False)
+                root_span.set_attribute("sentinel.citation_count", 0)
+                root_span.set_attribute("sentinel.confidence_refused", True)
+                return GroundedQueryOutcome(
+                    citations=(),
+                    cache_hit=False,
+                    acl_scope_hash_prefix=scope_prefix,
+                    confidence_refused=True,
+                    reranker_model=self._reranker.model_id,
+                )
+
+            # Step 5: Parent-Child FORCE RLS expansion, shared-parent dedup & [0, 1] BBox checks
+            t_expand = time.perf_counter()
+            with tracer.start_as_current_span("rag.parent_expand"):
+                expanded = await self._expander.expand_reranked_children(
+                    actor=actor,
+                    reranked_children=reranked,
+                )
+            observe_rag_stage(
+                stage="parent_expand", duration_seconds=time.perf_counter() - t_expand
+            )
+            if not expanded.citations:
+                root_span.set_attribute("sentinel.cache_hit", False)
+                root_span.set_attribute("sentinel.citation_count", 0)
+                root_span.set_attribute("sentinel.confidence_refused", True)
+                return GroundedQueryOutcome(
+                    citations=(),
+                    cache_hit=False,
+                    acl_scope_hash_prefix=scope_prefix,
+                    confidence_refused=True,
+                    reranker_model=self._reranker.model_id,
+                )
+
+            # Step 6: Store in Redis cache only when non-empty, eligible, and live versions match.
+            # Skip when mid-flight state drifted (stale drops or authz denials inside live scope).
+            drifted = (
+                retrieved.stale_hydrated_dropped_count > 0
+                or expanded.stale_or_invalid_dropped_count > 0
+                or (
+                    scope is not None
+                    and bool(
+                        set(retrieved.denied_document_ids).intersection(scope.effective_version_map)
+                    )
+                )
+            )
+            if (
+                not drifted
+                and use_cache
+                and self._semantic_cache is not None
+                and scope is not None
+                and scope.cache_eligible
+                and partition is not None
+            ):
+                await self._semantic_cache.store(
                     scope=scope,
                     partition=partition,
                     query_dense_vector=query_vector.dense,
+                    citations=expanded.citations,
                 )
-                if hit is not None and hit.citations:
-                    return GroundedQueryOutcome(
-                        citations=hit.citations,
-                        cache_hit=True,
-                        acl_scope_hash_prefix=scope_prefix,
-                        confidence_refused=False,
-                        reranker_model=self._reranker.model_id,
-                    )
 
-        # Step 3: Qdrant Hybrid RRF -> OpenFGA BatchCheck -> Postgres FORCE RLS child hydration
-        candidate_limit = min(MAX_CANDIDATE_LIMIT, max(top_k * 2, 50))
-        retrieved = await self._retrieval_service.retrieve_authorized_children(
-            actor=actor,
-            query_text=cleaned_query,
-            top_k=top_k,
-            candidate_limit=candidate_limit,
-            ip_address=ip_address,
-            query_vector=query_vector,
-        )
-        if not retrieved.chunks:
-            # Uniform confidence_refused=True eliminates unauthorized-doc existence oracles
+            root_span.set_attribute("sentinel.cache_hit", False)
+            root_span.set_attribute("sentinel.citation_count", len(expanded.citations))
+            root_span.set_attribute("sentinel.confidence_refused", False)
             return GroundedQueryOutcome(
-                citations=(),
-                cache_hit=False,
-                acl_scope_hash_prefix=scope_prefix,
-                confidence_refused=True,
-                reranker_model=self._reranker.model_id,
-            )
-
-        # Step 4: Post-BatchCheck, post-FORCE-RLS ONNX Cross-Encoder Reranker (out-of-transaction)
-        reranked = await self._run_gated(
-            tenant_id=actor.tenant_id,
-            executor=self._rerank_executor,
-            func=self._reranker.rerank,
-            query=cleaned_query,
-            chunks=retrieved.chunks,
-            top_n=rerank_top_n,
-            min_score=self._rerank_min_score,
-        )
-        if not reranked:
-            return GroundedQueryOutcome(
-                citations=(),
-                cache_hit=False,
-                acl_scope_hash_prefix=scope_prefix,
-                confidence_refused=True,
-                reranker_model=self._reranker.model_id,
-            )
-
-        # Step 5: Parent-Child FORCE RLS expansion, shared-parent dedup & [0, 1] BBox validation
-        expanded = await self._expander.expand_reranked_children(
-            actor=actor,
-            reranked_children=reranked,
-        )
-        if not expanded.citations:
-            return GroundedQueryOutcome(
-                citations=(),
-                cache_hit=False,
-                acl_scope_hash_prefix=scope_prefix,
-                confidence_refused=True,
-                reranker_model=self._reranker.model_id,
-            )
-
-        # Step 6: Store in Redis cache only when non-empty, eligible, and live versions match.
-        # Skip when mid-flight state drifted (stale drops or authz denials inside the live scope).
-        drifted = (
-            retrieved.stale_hydrated_dropped_count > 0
-            or expanded.stale_or_invalid_dropped_count > 0
-            or (
-                scope is not None
-                and bool(
-                    set(retrieved.denied_document_ids).intersection(scope.effective_version_map)
-                )
-            )
-        )
-        if (
-            not drifted
-            and use_cache
-            and self._semantic_cache is not None
-            and scope is not None
-            and scope.cache_eligible
-            and partition is not None
-        ):
-            await self._semantic_cache.store(
-                scope=scope,
-                partition=partition,
-                query_dense_vector=query_vector.dense,
                 citations=expanded.citations,
+                cache_hit=False,
+                acl_scope_hash_prefix=scope_prefix,
+                confidence_refused=False,
+                reranker_model=self._reranker.model_id,
             )
-
-        return GroundedQueryOutcome(
-            citations=expanded.citations,
-            cache_hit=False,
-            acl_scope_hash_prefix=scope_prefix,
-            confidence_refused=False,
-            reranker_model=self._reranker.model_id,
-        )

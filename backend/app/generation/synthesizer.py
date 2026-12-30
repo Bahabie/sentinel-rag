@@ -21,7 +21,9 @@ from backend.app.generation.spotlighting import (
     is_prompt_injection_span,
 )
 from backend.app.memory.session_memory import ConversationTurn
+from backend.app.observability.metrics import record_llm_tokens
 from backend.app.retrieval.expansion import ExpandedCitation
+from backend.app.security.context import _tenant_context_var
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +98,8 @@ class SynthesizedDraft:
     answer: str
     cited_indices: tuple[int, ...]
     refused: bool
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
 
 
 class AnswerSynthesizer(Protocol):
@@ -423,10 +427,36 @@ class OpenAICompatibleSynthesizer:
             logger.warning("External LLM response payload failed schema extraction.")
             raise SynthesisError("Malformed response from answer synthesis provider.") from None
 
-        return verify_synthesized_output(
+        prompt_tokens: int | None = None
+        completion_tokens: int | None = None
+        usage = body.get("usage") if isinstance(body, dict) else None
+        if isinstance(usage, dict):
+            raw_pt = usage.get("prompt_tokens")
+            raw_ct = usage.get("completion_tokens")
+            if isinstance(raw_pt, int) and not isinstance(raw_pt, bool) and raw_pt >= 0:
+                prompt_tokens = raw_pt
+            if isinstance(raw_ct, int) and not isinstance(raw_ct, bool) and raw_ct >= 0:
+                completion_tokens = raw_ct
+            tenant_ctx = _tenant_context_var.get()
+            record_llm_tokens(
+                tenant_id=tenant_ctx.tenant_id if tenant_ctx is not None else None,
+                model=self._model,
+                operation="synthesize",
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+            )
+
+        verified = verify_synthesized_output(
             raw_content,
             num_citations=len(citations),
             fence_nonce=spotlighted.fence_nonce,
+        )
+        return SynthesizedDraft(
+            answer=verified.answer,
+            cited_indices=verified.cited_indices,
+            refused=verified.refused,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
         )
 
     async def synthesize_stream(
@@ -456,6 +486,7 @@ class OpenAICompatibleSynthesizer:
             "temperature": 0.0,
             "max_tokens": self._max_tokens,
             "stream": True,
+            "stream_options": {"include_usage": True},
             "messages": [
                 {"role": "system", "content": spotlighted.system_prompt},
                 {"role": "user", "content": spotlighted.datamarked_user_prompt},
@@ -486,6 +517,29 @@ class OpenAICompatibleSynthesizer:
                         break
                     try:
                         chunk_obj = json.loads(data_str)
+                        if isinstance(chunk_obj, dict):
+                            usage = chunk_obj.get("usage")
+                            if isinstance(usage, dict):
+                                raw_pt = usage.get("prompt_tokens")
+                                raw_ct = usage.get("completion_tokens")
+                                tenant_ctx = _tenant_context_var.get()
+                                record_llm_tokens(
+                                    tenant_id=(
+                                        tenant_ctx.tenant_id if tenant_ctx is not None else None
+                                    ),
+                                    model=self._model,
+                                    operation="synthesize",
+                                    prompt_tokens=(
+                                        raw_pt
+                                        if isinstance(raw_pt, int) and not isinstance(raw_pt, bool)
+                                        else None
+                                    ),
+                                    completion_tokens=(
+                                        raw_ct
+                                        if isinstance(raw_ct, int) and not isinstance(raw_ct, bool)
+                                        else None
+                                    ),
+                                )
                         choices = chunk_obj.get("choices")
                         if not isinstance(choices, list) or not choices:
                             continue

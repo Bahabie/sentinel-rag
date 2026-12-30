@@ -404,7 +404,18 @@ RUN_LIVE_HATCHET_TESTS=1 uv run pytest backend/tests worker/tests -v
 
 # 3. Mandatory 8-canary cross-tenant adversarial isolation suite (PROJECT-FALCON vs PROJECT-ORION)
 uv run pytest evals/canaries/ -v
+
+# 4. Real public-standards RAG faithfulness, context recall & refusal evaluation
+uv run python -m evals.rag_quality.run_eval --mode live --enforce-thresholds
 ```
+
+### Multi-Format Ingestion & Observability Baseline (Item #5)
+
+- **Supported Formats**: `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.html`/`.htm`, `.md`/`.markdown`, and `.txt`. Non-OOXML formats reject all archive headers; OOXML formats pass [`backend/app/documents/formats.py`](backend/app/documents/formats.py) (ZIP-bomb caps, no encryption/path-traversal/macros, required `[Content_Types].xml` + root XML, and `<!DOCTYPE`/`<!ENTITY` XXE blocking) before Docling dispatch. All Docling remote/local fetch, image fetch, page/chart render, and redirect flags are pinned off.
+- **PDF OCR Toggle**: Set `WORKER_DO_OCR=true` (and optional `WORKER_OCR_FORCE_FULL_PAGE=true`) for worker-wide defaults, or pass multipart `do_ocr=true` on `POST /api/v1/documents` (checkbox shown in the upload modal for PDFs only).
+- **Structured JSON Logging**: `LOG_FORMAT=json` (default) and `LOG_LEVEL=INFO` emit single-line JSON logs with `trace_id`, `span_id`, and `tenant_id` UUID (never `user_id`, prompts, or PII), redacting accidental `Bearer`/API-key strings and omitting tracebacks in `staging`/`production`.
+- **Prometheus `/metrics`**: `METRICS_ENABLED=true` exposes bounded-cardinality HTTP metrics (matched route templates), concurrency gate saturation/in-flight gauges, semantic cache hit/miss/bypass/error counters, per-stage RAG latency histograms, answer outcomes, and per-tenant LLM prompt/completion tokens. Open in `local`/`test` when `METRICS_AUTH_TOKEN` is unset; fail-closed in `staging`/`production` requiring `METRICS_AUTH_TOKEN` or an `admin` JWT.
+- **OpenTelemetry Tracing**: Opt-in via `OTEL_ENABLED=true` + `OTEL_EXPORTER_OTLP_ENDPOINT` (HTTPS required in `staging`/`production`). Uses `AsyncPGInstrumentor(capture_parameters=False)`, command-name-only Redis tracing, FastAPI probe exclusions, and a sanitizing `SpanExporter` wrapper.
 
 ### Repository Layout
 
@@ -476,6 +487,7 @@ Every major architectural trade-off is documented in MADR v4 format under [`docs
 | **[ADR-007](docs/decisions/ADR-007-qdrant-hybrid-rrf-and-openfga-batchcheck.md)** | Metadata-only Qdrant Dense + BM25 Hybrid RRF indexing, `<type>:<tid>/<id>` OpenFGA `schema 1.1` `BatchCheck`, and post-authz `FORCE RLS` text hydration. |
 | **[ADR-008](docs/decisions/ADR-008-onnx-reranker-parent-expansion-and-acl-semantic-cache.md)** | Bounded CPU ONNX Cross-Encoder reranking, `FORCE RLS` Parent-Child visual grounding expansion, and 4-TAG pure-hex RediSearch `@acl_scope_hash` semantic caching. |
 | **[ADR-009](docs/decisions/ADR-009-spotlighting-synthesis-session-memory-and-authorized-pdf-rendering.md)** | Microsoft-style Spotlighting answer synthesis, Lua-guarded pure-hex Redis session memory, and encrypted PDF page rendering with solid black PII redaction overlays. |
+| **[ADR-012](docs/decisions/ADR-012-multi-format-parsing-and-observability.md)** | Shared safe-OOXML multi-format validation, Docling DOCX/PPTX/XLSX/HTML + OCR toggle, PII-safe JSON logging, Prometheus `/metrics`, OTel tracing, and public-standards RAG quality evaluation. |
 
 </details>
 

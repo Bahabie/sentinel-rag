@@ -7,6 +7,7 @@ import contextlib
 import functools
 import io
 import math
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
@@ -15,6 +16,12 @@ from uuid import UUID
 import pypdfium2 as pdfium
 from PIL import ImageDraw
 
+from backend.app.observability.metrics import (
+    dec_gate_in_flight,
+    inc_gate_in_flight,
+    observe_rag_stage,
+    record_gate_saturation,
+)
 from backend.app.retrieval.expansion import ValidatedBBox
 
 if TYPE_CHECKING:
@@ -207,6 +214,7 @@ class BoundedPdfPageRenderer:
             await asyncio.wait_for(tenant_sem.acquire(), timeout=self._acquire_timeout)
         except TimeoutError:
             self._tenant_gates.release(tenant_id)
+            record_gate_saturation(gate="pdf_render", tenant_scoped=True)
             raise PdfRenderSaturatedError(tenant_scoped=True) from None
         except BaseException:
             self._tenant_gates.release(tenant_id)
@@ -220,6 +228,7 @@ class BoundedPdfPageRenderer:
         except TimeoutError:
             tenant_sem.release()
             self._tenant_gates.release(tenant_id)
+            record_gate_saturation(gate="pdf_render", tenant_scoped=False)
             raise PdfRenderSaturatedError(tenant_scoped=False) from None
         except BaseException:
             tenant_sem.release()
@@ -228,12 +237,16 @@ class BoundedPdfPageRenderer:
 
         loop = asyncio.get_running_loop()
         released = False
+        inc_gate_in_flight("pdf_render")
+        t_start = time.perf_counter()
 
         def _release_gates_on_loop() -> None:
             nonlocal released
             if released:
                 return
             released = True
+            dec_gate_in_flight("pdf_render")
+            observe_rag_stage(stage="pdf_render", duration_seconds=time.perf_counter() - t_start)
             self._global_gate.release()
             tenant_sem.release()
             self._tenant_gates.release(tenant_id)

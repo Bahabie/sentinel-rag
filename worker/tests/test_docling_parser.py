@@ -123,7 +123,11 @@ def test_docling_parser_handles_markdown_plain_text_and_boundary_errors() -> Non
         parser.parse_bytes(b"", filename="empty.txt")
 
     with pytest.raises(DocumentParseError, match="Unsupported MIME"):
-        parser.parse_bytes(b"<html></html>", filename="index.html", mime_type="text/html")
+        parser.parse_bytes(
+            b"MZ\x90\x00",
+            filename="payload.exe",
+            mime_type="application/x-executable",
+        )
 
     with pytest.raises(DocumentParseError, match="Conflicting MIME"):
         parser.parse_bytes(b"plain text", filename="fake.pdf", mime_type="text/plain")
@@ -193,3 +197,116 @@ def test_docling_parser_rejects_zip_smuggling_and_locks_remote_options() -> None
         WorkerSettings(max_file_size_bytes=200 * 1024 * 1024)
     with pytest.raises(ValidationError):
         WorkerSettings(parent_min_tokens=800, parent_target_tokens=512, parent_max_tokens=1024)
+
+
+def test_docling_parser_parses_docx_pptx_xlsx_html_and_locks_options() -> None:
+    """DOCX, PPTX, XLSX, and HTML parse cleanly with all remote/local fetches disabled."""
+    import docx
+    import openpyxl
+    from docling.datamodel.base_models import InputFormat
+    from pptx import Presentation
+
+    parser = DoclingParser()
+
+    # DOCX
+    word_doc = docx.Document()
+    word_doc.add_heading("Security Controls", level=1)
+    word_doc.add_paragraph("All tenant tables enforce PostgreSQL FORCE ROW LEVEL SECURITY.")
+    word_buf = BytesIO()
+    word_doc.save(word_buf)
+    parsed_docx = parser.parse_bytes(
+        word_buf.getvalue(),
+        filename="controls.docx",
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+    assert parsed_docx.page_count is None
+    docx_text = " ".join(el.text for el in parsed_docx.elements)
+    assert "Security Controls" in docx_text
+    assert "FORCE ROW LEVEL SECURITY" in docx_text
+
+    # PPTX
+    pres = Presentation()
+    slide = pres.slides.add_slide(pres.slide_layouts[1])
+    assert slide.shapes.title is not None
+    slide.shapes.title.text = "Zero-Trust Review"
+    slide.placeholders[1].text = "OpenFGA BatchCheck runs before reranking."
+    ppt_buf = BytesIO()
+    pres.save(ppt_buf)
+    parsed_pptx = parser.parse_bytes(
+        ppt_buf.getvalue(),
+        filename="deck.pptx",
+        mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    )
+    assert parsed_pptx.page_count is None
+    pptx_text = " ".join(el.text for el in parsed_pptx.elements)
+    assert "Zero-Trust Review" in pptx_text
+    assert "OpenFGA BatchCheck" in pptx_text
+
+    # XLSX
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    assert ws is not None
+    ws.title = "SLA"
+    ws.append(["Component", "Target"])
+    ws.append(["PgBouncer", "15s timeout"])
+    xlsx_buf = BytesIO()
+    wb.save(xlsx_buf)
+    parsed_xlsx = parser.parse_bytes(
+        xlsx_buf.getvalue(),
+        filename="sla.xlsx",
+        mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    assert parsed_xlsx.page_count is None
+    xlsx_text = " ".join(el.text for el in parsed_xlsx.elements)
+    assert "PgBouncer" in xlsx_text
+    assert "15s timeout" in xlsx_text
+
+    # HTML
+    html_bytes = (
+        b"<!DOCTYPE html><html><head><title>Runbook</title></head>"
+        b"<body><h1>Incident Runbook</h1><p>Rotate keys immediately on alert.</p></body></html>"
+    )
+    parsed_html = parser.parse_bytes(html_bytes, filename="runbook.html", mime_type="text/html")
+    assert parsed_html.page_count is None
+    html_text = " ".join(el.text for el in parsed_html.elements)
+    assert "Incident Runbook" in html_text
+    assert "Rotate keys" in html_text
+
+    # Verify security flags pinned across all new format backends
+    converter = parser._get_converter()
+    html_opt = converter.format_to_options[InputFormat.HTML]
+    assert html_opt.backend_options is not None
+    assert getattr(html_opt.backend_options, "enable_remote_fetch", None) is False
+    assert getattr(html_opt.backend_options, "enable_local_fetch", None) is False
+    assert getattr(html_opt.backend_options, "fetch_images", None) is False
+    assert getattr(html_opt.backend_options, "render_page", None) is False
+    assert getattr(html_opt.backend_options, "max_redirects", None) == 0
+
+    for fmt in (InputFormat.DOCX, InputFormat.PPTX, InputFormat.XLSX):
+        opt = converter.format_to_options[fmt]
+        assert opt.backend_options is not None
+        assert getattr(opt.backend_options, "enable_remote_fetch", None) is False
+        assert getattr(opt.backend_options, "enable_local_fetch", None) is False
+        assert getattr(opt.backend_options, "render_chart_images", None) is False
+
+
+def test_docling_parser_caches_distinct_converters_for_ocr_toggle() -> None:
+    """Per-call do_ocr override caches separate converters without mutating default options."""
+    parser = DoclingParser(ParseOptions(do_ocr=False, ocr_force_full_page=True))
+    conv_no_ocr = parser._get_converter(do_ocr=False)
+    conv_with_ocr = parser._get_converter(do_ocr=True)
+    assert conv_no_ocr is not conv_with_ocr
+    assert parser._get_converter(do_ocr=False) is conv_no_ocr
+    assert parser._get_converter(do_ocr=True) is conv_with_ocr
+    assert parser.options.do_ocr is False
+
+    from docling.datamodel.base_models import InputFormat
+
+    no_ocr_opts = conv_no_ocr.format_to_options[InputFormat.PDF].pipeline_options
+    ocr_opts = conv_with_ocr.format_to_options[InputFormat.PDF].pipeline_options
+    assert no_ocr_opts is not None and getattr(no_ocr_opts, "do_ocr", None) is False
+    assert ocr_opts is not None and getattr(ocr_opts, "do_ocr", None) is True
+    assert getattr(getattr(ocr_opts, "ocr_options", None), "force_full_page_ocr", None) is True
+
+    with pytest.raises(DocumentParseError, match="do_ocr override"):
+        parser.parse_bytes(b"hello", filename="a.txt", do_ocr="yes")  # type: ignore[arg-type]

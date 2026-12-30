@@ -63,6 +63,7 @@ class IngestionMetadata:
     created_by: str
     mime_type: str | None = None
     connector_id: str | None = None
+    do_ocr: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +79,7 @@ class IngestionRequest:
     created_by: str
     mime_type: str | None = None
     connector_id: str | None = None
+    do_ocr: bool | None = None
 
     def to_metadata(self) -> IngestionMetadata:
         """Project validated metadata fields without raw payload bytes."""
@@ -90,6 +92,7 @@ class IngestionRequest:
             created_by=self.created_by,
             mime_type=self.mime_type,
             connector_id=self.connector_id,
+            do_ocr=self.do_ocr,
         )
 
 
@@ -229,6 +232,8 @@ def validate_ingestion_metadata(meta: IngestionMetadata) -> None:
             field_name="connector_id",
             max_len=_MAX_CONNECTOR_ID_LEN,
         )
+    if meta.do_ocr is not None and not isinstance(meta.do_ocr, bool):
+        raise TypeError("do_ocr must be a bool or None.")
 
 
 def validate_ingestion_request(
@@ -500,13 +505,22 @@ class TenantIngestionPipeline:
         content: bytes,
         filename: str,
         mime_type: str | None = None,
+        do_ocr: bool | None = None,
     ) -> ParsedDocument:
         """Run CPU-bound layout parsing strictly outside any PgBouncer database transaction."""
+        if do_ocr is None:
+            return await asyncio.to_thread(
+                self._parser.parse_bytes,
+                content,
+                filename=filename,
+                mime_type=mime_type,
+            )
         return await asyncio.to_thread(
             self._parser.parse_bytes,
             content,
             filename=filename,
             mime_type=mime_type,
+            do_ocr=do_ocr,
         )
 
     async def scrub_and_chunk(

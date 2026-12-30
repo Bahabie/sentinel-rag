@@ -7,7 +7,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +18,7 @@ from backend.app.api.schemas import AuthConfigResponse, OidcPublicConfig
 from backend.app.core.config import Settings, get_settings
 from backend.app.db.models import Document, DocumentTombstone, DocumentVersion
 from backend.app.db.session import get_tenant_db_session
+from backend.app.observability.metrics import render_metrics_payload
 from backend.app.security.context import TenantContext, get_tenant_context
 from backend.app.security.oidc import OidcTokenVerifier, OidcUnavailableError
 
@@ -108,6 +109,38 @@ def extract_sanitized_doc_status_fields(
 async def healthz() -> HealthResponse:
     """Unauthenticated container liveness probe."""
     return HealthResponse(status="ok")
+
+
+@router.get("/metrics")
+async def prometheus_metrics(request: Request) -> Response:
+    """Expose Prometheus metrics gated by METRICS_AUTH_TOKEN or admin JWT in deployed envs."""
+    runtime = getattr(request.app.state, "query_runtime", None)
+    active_settings: Settings = runtime.settings if runtime is not None else get_settings()
+    if not active_settings.metrics_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Metrics endpoint is disabled.",
+        )
+
+    token_authed = bool(getattr(request.state, "metrics_token_authenticated", False))
+    open_local = active_settings.metrics_auth_token is None and active_settings.environment in {
+        "local",
+        "test",
+    }
+    if not token_authed and not open_local:
+        ctx = get_tenant_context()
+        if "admin" not in ctx.roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Caller lacks required role to read metrics.",
+            )
+
+    payload, content_type = render_metrics_payload()
+    return Response(
+        content=payload,
+        media_type=content_type,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get(

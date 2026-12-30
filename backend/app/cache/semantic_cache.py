@@ -36,6 +36,7 @@ from backend.app.core.config import (
     RedisSettings,
     get_redis_settings,
 )
+from backend.app.observability.metrics import record_cache_outcome
 from backend.app.retrieval.embeddings import DEFAULT_DENSE_DIM
 from backend.app.retrieval.expansion import (
     BBoxValidationError,
@@ -651,6 +652,7 @@ class SemanticCacheService:
                 "2",
             )
         except (RedisError, OSError, TimeoutError, ValueError) as exc:
+            record_cache_outcome("error")
             logger.warning(
                 "Semantic cache lookup bypassed due to cache error (%s).",
                 type(exc).__name__,

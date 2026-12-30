@@ -25,6 +25,13 @@ from backend.app.documents.pdf_renderer import BoundedPdfPageRenderer
 from backend.app.documents.staging import EncryptedStagingStore
 from backend.app.generation.service import AnswerService
 from backend.app.memory.conversation_store import ConversationStore
+from backend.app.observability.logging import configure_logging
+from backend.app.observability.metrics import PrometheusMetricsMiddleware
+from backend.app.observability.tracing import (
+    instrument_fastapi_app,
+    setup_tracing,
+    shutdown_tracing,
+)
 from backend.app.retrieval.query_service import GroundedQueryService
 from backend.app.security.auth import ZeroTrustJWTMiddleware
 from backend.app.security.oidc import OidcTokenVerifier
@@ -42,6 +49,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         if isinstance(verifier, OidcTokenVerifier):
             await verifier.aclose()
     await dispose_runtime_engine()
+    if getattr(application.state, "owns_tracer_provider", False):
+        shutdown_tracing(getattr(application.state, "tracer_provider", None))
 
 
 def create_app(
@@ -61,6 +70,12 @@ def create_app(
 ) -> FastAPI:
     """Construct FastAPI application wrapped with ZeroTrustJWTMiddleware and outermost CORS."""
     active_settings = settings or get_settings()
+    configure_logging(
+        service_name=active_settings.otel_service_name,
+        environment=active_settings.environment,
+        log_format=active_settings.log_format,
+        log_level=active_settings.log_level,
+    )
     is_production = active_settings.environment == "production"
 
     application = FastAPI(
@@ -143,6 +158,23 @@ def create_app(
     application.include_router(tenant_router)
     if is_local_demo:
         application.include_router(demo_router)
+
+    if active_settings.metrics_enabled:
+        application.add_middleware(PrometheusMetricsMiddleware)
+
+    application.state.tracer_provider = None
+    application.state.owns_tracer_provider = False
+    if active_settings.otel_enabled:
+        tracer_provider = setup_tracing(
+            service_name=active_settings.otel_service_name,
+            environment=active_settings.environment,
+            otlp_endpoint=active_settings.otel_exporter_otlp_endpoint,
+            sampler_ratio=active_settings.otel_traces_sampler_ratio,
+        )
+        instrument_fastapi_app(application, tracer_provider=tracer_provider)
+        application.state.tracer_provider = tracer_provider
+        application.state.owns_tracer_provider = True
+
     return application
 
 

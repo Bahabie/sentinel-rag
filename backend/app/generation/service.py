@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import time
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -26,6 +27,8 @@ from backend.app.memory.session_memory import (
     SessionMemoryStore,
     SessionOwnershipError,
 )
+from backend.app.observability.metrics import observe_rag_stage, record_answer_outcome
+from backend.app.observability.tracing import get_tracer
 from backend.app.retrieval.expansion import ExpandedCitation
 from backend.app.retrieval.query_service import GroundedQueryOutcome, GroundedQueryService
 from backend.app.retrieval.service import _validate_query_text
@@ -228,15 +231,17 @@ class AnswerService:
     ) -> str:
         if not prior_turns:
             return cleaned_query
-        if self._query_condenser is not None:
-            return await self._query_condenser.condense(
+        tracer = get_tracer("sentinel-rag.generation")
+        with tracer.start_as_current_span("rag.condense"):
+            if self._query_condenser is not None:
+                return await self._query_condenser.condense(
+                    current_query=cleaned_query,
+                    prior_turns=prior_turns,
+                )
+            return compose_contextual_retrieval_query(
                 current_query=cleaned_query,
                 prior_turns=prior_turns,
             )
-        return compose_contextual_retrieval_query(
-            current_query=cleaned_query,
-            prior_turns=prior_turns,
-        )
 
     async def _persist_turn(
         self,
@@ -399,6 +404,12 @@ class AnswerService:
                 synthesizer_model=outcome.synthesizer_model,
                 session_id=outcome.session_id,
             )
+            record_answer_outcome(
+                endpoint="answer_stream",
+                refused=True,
+                spotlighting_applied=False,
+                cache_hit=outcome.cache_hit,
+            )
             yield AnswerStreamDone(outcome=outcome)
             return
 
@@ -418,17 +429,23 @@ class AnswerService:
             fence_nonce=spotlighted.fence_nonce,
         )
         aborted = False
-        async for raw_piece in self._synthesizer.synthesize_stream(
-            query=prepared.cleaned_query,
-            citations=retrieval.citations,
-            spotlighted=spotlighted,
-            prior_turns=prepared.prior_turns,
-        ):
-            chunks, aborted = verifier.push(raw_piece)
-            for chunk in chunks:
-                yield AnswerStreamDelta(text=chunk.text, cited_indices=chunk.cited_indices)
-            if aborted:
-                break
+        tracer = get_tracer("sentinel-rag.generation")
+        t_synth = time.perf_counter()
+        with tracer.start_as_current_span("rag.synthesize") as synth_span:
+            synth_span.set_attribute("sentinel.synthesizer_model", self._synthesizer.model_id)
+            synth_span.set_attribute("sentinel.spotlighting_applied", True)
+            async for raw_piece in self._synthesizer.synthesize_stream(
+                query=prepared.cleaned_query,
+                citations=retrieval.citations,
+                spotlighted=spotlighted,
+                prior_turns=prepared.prior_turns,
+            ):
+                chunks, aborted = verifier.push(raw_piece)
+                for chunk in chunks:
+                    yield AnswerStreamDelta(text=chunk.text, cited_indices=chunk.cited_indices)
+                if aborted:
+                    break
+        observe_rag_stage(stage="synthesize", duration_seconds=time.perf_counter() - t_synth)
 
         tail_chunks, final_check = verifier.finish()
         if not final_check.aborted_for_safety:
@@ -449,6 +466,12 @@ class AnswerService:
                 session_id=prepared.session_id,
                 turn_id=None,
                 condensed_query=condensed,
+            )
+            record_answer_outcome(
+                endpoint="answer_stream",
+                refused=True,
+                spotlighting_applied=True,
+                cache_hit=retrieval.cache_hit,
             )
             yield AnswerStreamDone(outcome=outcome)
             return
@@ -479,6 +502,12 @@ class AnswerService:
             session_id=prepared.session_id,
             turn_id=turn_id,
             condensed_query=condensed,
+        )
+        record_answer_outcome(
+            endpoint="answer_stream",
+            refused=False,
+            spotlighting_applied=True,
+            cache_hit=retrieval.cache_hit,
         )
         yield AnswerStreamDone(outcome=outcome)
 
@@ -511,6 +540,12 @@ class AnswerService:
         )
 
         if retrieval.confidence_refused or not retrieval.citations or prepared.spotlighted is None:
+            record_answer_outcome(
+                endpoint="answer",
+                refused=True,
+                spotlighting_applied=False,
+                cache_hit=retrieval.cache_hit,
+            )
             return GroundedAnswerOutcome(
                 answer=CANONICAL_REFUSAL_TEXT,
                 citations=(),
@@ -525,14 +560,26 @@ class AnswerService:
                 condensed_query=condensed,
             )
 
-        draft = await self._synthesizer.synthesize(
-            query=prepared.cleaned_query,
-            citations=retrieval.citations,
-            spotlighted=prepared.spotlighted,
-            prior_turns=prepared.prior_turns,
-        )
+        tracer = get_tracer("sentinel-rag.generation")
+        t_synth = time.perf_counter()
+        with tracer.start_as_current_span("rag.synthesize") as synth_span:
+            synth_span.set_attribute("sentinel.synthesizer_model", self._synthesizer.model_id)
+            synth_span.set_attribute("sentinel.spotlighting_applied", True)
+            draft = await self._synthesizer.synthesize(
+                query=prepared.cleaned_query,
+                citations=retrieval.citations,
+                spotlighted=prepared.spotlighted,
+                prior_turns=prepared.prior_turns,
+            )
+        observe_rag_stage(stage="synthesize", duration_seconds=time.perf_counter() - t_synth)
 
         if draft.refused or not draft.cited_indices:
+            record_answer_outcome(
+                endpoint="answer",
+                refused=True,
+                spotlighting_applied=True,
+                cache_hit=retrieval.cache_hit,
+            )
             return GroundedAnswerOutcome(
                 answer=CANONICAL_REFUSAL_TEXT,
                 citations=(),
@@ -562,6 +609,12 @@ class AnswerService:
             ip_address=prepared.ip_address,
         )
 
+        record_answer_outcome(
+            endpoint="answer",
+            refused=False,
+            spotlighting_applied=True,
+            cache_hit=retrieval.cache_hit,
+        )
         return GroundedAnswerOutcome(
             answer=draft.answer,
             citations=retrieval.citations,
